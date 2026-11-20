@@ -40,6 +40,16 @@ class OllamaClient:
             response.raise_for_status()
             return response.json()["message"]["content"]
 
+    async def chat_tools(self, model: str, messages: list[dict], tools: list[dict]) -> dict:
+        """One stateless turn. An empty `tools` list makes the model answer without calling anything."""
+        payload: dict = {"model": model, "stream": False, "messages": messages, "options": {"temperature": 0}}
+        if tools:
+            payload["tools"] = tools
+        async with httpx.AsyncClient(timeout=120) as client:
+            response = await client.post(f"{self.base_url}/api/chat", json=payload)
+            response.raise_for_status()
+            return response.json()["message"]
+
     async def summarize_conversation(self, existing_summary: str, transcript: str) -> str | None:
         model, _ = await self.choose_chat_model()
         if not model:

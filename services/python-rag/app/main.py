@@ -79,7 +79,7 @@ async def query(payload: QueryRequest, user: AuthenticatedUser = Depends(require
         )
     if missing_document:
         raise HTTPException(404, "Document not found")
-    return await run_query(payload.question, user.id, payload.document_ids, payload.strategy)
+    return await run_query(payload.question, user.id, payload.document_ids, payload.strategy, mode=payload.mode)
 
 
 @app.post("/rag/index")
@@ -314,6 +314,7 @@ async def send_message(
                 result.answer,
                 result.citations,
                 result.confidence,
+                [step.model_dump() for step in result.trace],
             )
         if context.messages_to_summarize:
             transcript = "\n".join(

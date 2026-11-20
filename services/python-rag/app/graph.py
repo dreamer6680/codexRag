@@ -2,10 +2,11 @@
 from typing import TypedDict
 from uuid import UUID
 from langgraph.graph import END, START, StateGraph
-from .models import Citation, QueryResponse
+from .agent import AgentRunner
+from .models import AgentStep, Citation, QueryResponse
 from .ollama import OllamaClient
 from .context import ContextBuilder
-from .evidence import EvidencePolicy
+from .evidence import policy_from_settings
 from .retrieval import CatalogUnavailableError, MultiStrategyRetriever
 from .settings import settings
 
@@ -34,12 +35,7 @@ async def retrieve(state: RAGState) -> RAGState:
             state.get("document_ids"),
             state.get("strategy"),
         )
-        decision = EvidencePolicy(
-            min_score=settings.retrieval_min_evidence_score,
-            max_evidence=settings.retrieval_max_evidence,
-            medium_score=settings.retrieval_medium_confidence_score,
-            high_score=settings.retrieval_high_confidence_score,
-        ).filter(candidates, question=state["question"])
+        decision = policy_from_settings().filter(candidates, question=state["question"])
         return {
             "citations": decision.citations,
             "confidence": decision.confidence,
@@ -94,12 +90,7 @@ async def answer(state: RAGState) -> RAGState:
     model, error = await client.choose_chat_model()
     if not model:
         return {"status": "unavailable", "answer": "本地模型当前不可用。", "confidence": "none", "reason": error or "ollama_unavailable"}
-    confidence = EvidencePolicy(
-        min_score=settings.retrieval_min_evidence_score,
-        max_evidence=settings.retrieval_max_evidence,
-        medium_score=settings.retrieval_medium_confidence_score,
-        high_score=settings.retrieval_high_confidence_score,
-    ).confidence_for(citations)
+    confidence = policy_from_settings().confidence_for(citations)
     system = "你是严格的本地知识库助手。只能根据给定证据回答；不能补充外部知识；每项结论都要标记 [编号]。"
     history = state.get("prompt_history", "").strip()
     prompt = ""
@@ -133,13 +124,13 @@ def build_graph():
     return graph.compile()
 
 
-async def run_query(
+async def _run_pipeline(
     question: str,
     owner_id: UUID,
-    document_ids: list[str] | None = None,
-    strategy: str | None = None,
-    retrieval_query: str | None = None,
-    prompt_history: str | None = None,
+    document_ids: list[str] | None,
+    strategy: str | None,
+    retrieval_query: str | None,
+    prompt_history: str | None,
 ) -> QueryResponse:
     result = await build_graph().ainvoke(
         {
@@ -158,4 +149,29 @@ async def run_query(
         confidence=result.get("confidence", "none"),
         model=result.get("model"),
         reason=result.get("reason"),
+        mode="pipeline",
     )
+
+
+async def run_query(
+    question: str,
+    owner_id: UUID,
+    document_ids: list[str] | None = None,
+    strategy: str | None = None,
+    retrieval_query: str | None = None,
+    prompt_history: str | None = None,
+    mode: str | None = None,
+) -> QueryResponse:
+    """Dispatch to the agentic loop or the fixed pipeline.
+
+    The agent is an added capability, never a single point of failure: any failure
+    inside the loop degrades to the deterministic pipeline instead of an error.
+    """
+    if (mode or settings.rag_default_mode or "pipeline").lower() != "agent":
+        return await _run_pipeline(question, owner_id, document_ids, strategy, retrieval_query, prompt_history)
+    try:
+        return await AgentRunner().run(question, owner_id, document_ids, strategy, prompt_history or "")
+    except Exception:
+        result = await _run_pipeline(question, owner_id, document_ids, strategy, retrieval_query, prompt_history)
+        result.trace = [AgentStep(round=0, note="pipeline_fallback")]
+        return result

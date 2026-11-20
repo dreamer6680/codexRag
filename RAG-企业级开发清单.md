@@ -13,7 +13,7 @@
 
 ### 0.1 文档与版本数据模型
 
-- [ ] 在 MySQL/PostgreSQL 建立 `documents` 表：`tenant_id`、`workspace_id`、`document_id`、文件名、类型、当前版本、状态、创建/更新时间。
+- [ ] 在 PostgreSQL 建立 `documents` 表：`tenant_id`、`workspace_id`、`document_id`、文件名、类型、当前版本、状态、创建/更新时间。
 - [ ] 建立 `document_versions` 表：版本号、文件哈希、解析状态、索引状态、知识库修订号 `knowledge_base_revision`。
 - [ ] 新版本完成索引后，原版本立即设为 `is_current=false`；检索只允许 `is_current=true`。
 - [ ] 删除文档或撤销授权后，立即使其逻辑不可检索；异步清理向量、对象存储文件和缓存。

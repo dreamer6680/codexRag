@@ -31,6 +31,7 @@ export function ChatPanel({ messages, input, sending, documents, selectedDocumen
           <p className="mb-2 text-xs font-medium text-zinc-500">{message.role === "user" ? "你" : "知见助手"}</p>
           {message.status === "pending" ? <p className="text-sm text-zinc-500">正在检索个人资料并核验证据…</p> : message.status === "failed" ? <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{message.error || "回答失败，请重新发送问题"}</div> : <p className="whitespace-pre-wrap text-sm leading-7">{message.content}</p>}
           {message.role === "assistant" && message.status === "completed" && <EvidenceNotice message={message} />}
+          {message.role === "assistant" && message.status === "completed" && <RetrievalTrace message={message} />}
           {message.citations?.length > 0 && <div className="mt-4 space-y-2 border-l-2 border-blue-500 pl-3">{message.citations.map((citation, index) => <details key={`${citation.document_id}-${index}`} className="text-xs"><summary className="cursor-pointer font-medium text-blue-700">[{index + 1}] {citation.document_name}{citation.page ? ` · 第 ${citation.page} 页` : ""}</summary><p className="mt-2 leading-5 text-zinc-600">{citation.excerpt}</p></details>)}</div>}
         </article>)}
       </div>
@@ -46,4 +47,27 @@ function EvidenceNotice({ message }: { message: ChatMessage }) {
   const banner = evidenceBanner(message.confidence ?? "none", message.citations?.length ?? 0);
   if (!banner) return null;
   return <div className={`mt-3 rounded-md border px-3 py-2 text-xs ${banner.className}`}>{banner.label}</div>;
+}
+
+const TRACE_NOTES: Record<string, string> = {
+  no_new_evidence: "连续检索没有新资料，已用现有资料作答",
+  budget_exhausted: "检索次数已用完，已用现有资料作答",
+  pipeline_fallback: "Agent 不可用，已降级为固定流程",
+};
+
+function RetrievalTrace({ message }: { message: ChatMessage }) {
+  const steps = message.trace ?? [];
+  if (!steps.length) return null;
+  const searches = steps.reduce((total, step) => total + step.queries.length, 0);
+  return <details className="mt-3 rounded-md border bg-zinc-50 px-3 py-2 text-xs">
+    <summary className="cursor-pointer font-medium text-zinc-600">检索过程 · {searches} 次检索</summary>
+    <ol className="mt-2 space-y-2">
+      {steps.map((step, index) => <li key={index} className="border-l-2 border-zinc-300 pl-2">
+        <p className="font-medium text-zinc-700">第 {step.round} 轮{step.new_evidence ? ` · 新增 ${step.new_evidence} 条证据` : ""}</p>
+        {step.thought && <p className="mt-1 whitespace-pre-wrap text-zinc-500">{step.thought}</p>}
+        {step.queries.length > 0 && <p className="mt-1 text-zinc-500">查询：{step.queries.join("；")}</p>}
+        {step.note && TRACE_NOTES[step.note] && <p className="mt-1 text-amber-700">{TRACE_NOTES[step.note]}</p>}
+      </li>)}
+    </ol>
+  </details>;
 }

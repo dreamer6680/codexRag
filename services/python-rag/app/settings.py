@@ -3,12 +3,16 @@ from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
+def _env_file() -> Path | None:
+    """Repository-root .env.local in local dev; the container image has no such file."""
+    parents = Path(__file__).resolve().parents
+    candidate = parents[3] / ".env.local" if len(parents) > 3 else None
+    return candidate if candidate and candidate.is_file() else None
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=REPOSITORY_ROOT / ".env.local",
+        env_file=_env_file(),
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -27,6 +31,10 @@ class Settings(BaseSettings):
     minio_secure: bool = False
     rag_host: str = "127.0.0.1"
     rag_port: int = 8001
+    rag_default_mode: str = "agent"
+    agent_max_tool_calls: int = 6
+    agent_tool_result_chars: int = 2000
+    agent_stop_after_empty_searches: int = 2
     retrieval_strategy: str = "vector"
     retrieval_top_k: int = 12
     retrieval_score_threshold: float = 0.35

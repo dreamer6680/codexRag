@@ -54,4 +54,32 @@ describe("ChatPanel evidence confidence", () => {
     expect(container.textContent).not.toContain("高相关证据");
     act(() => root.unmount());
   });
+
+  it("shows each persisted agent round and why the loop stopped", () => {
+    const root = createRoot(container);
+    act(() => root.render(
+      <ChatPanel
+        messages={[{
+          ...message,
+          trace: [
+            { round: 1, thought: "先查发布流程", queries: ["发布流程"], new_evidence: 2, evidence_total: 2, note: null },
+            { round: 2, queries: [], new_evidence: 0, evidence_total: 2, note: "budget_exhausted" },
+          ],
+        }]}
+        input=""
+        sending={false}
+        documents={[]}
+        selectedDocumentIds={[]}
+        filterSaving={false}
+        onInput={() => undefined}
+        onSend={() => undefined}
+        onFilter={() => undefined}
+      />,
+    ));
+
+    expect(container.textContent).toContain("检索过程 · 1 次检索");
+    expect(container.textContent).toContain("先查发布流程");
+    expect(container.textContent).toContain("检索次数已用完，已用现有资料作答");
+    act(() => root.unmount());
+  });
 });

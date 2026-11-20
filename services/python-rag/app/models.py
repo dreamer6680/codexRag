@@ -14,11 +14,23 @@ class Citation(BaseModel):
     confidence: float = Field(ge=0, le=1)
 
 
+class AgentStep(BaseModel):
+    """One observable round of the ReAct loop, persisted for later inspection."""
+
+    round: int
+    thought: str | None = None
+    queries: list[str] = Field(default_factory=list)
+    new_evidence: int = 0
+    evidence_total: int = 0
+    note: str | None = None
+
+
 class QueryRequest(BaseModel):
     question: str = Field(min_length=1, max_length=4000)
     document_ids: list[str] = Field(default_factory=list)
     conversation_id: str | None = None
     strategy: Literal["vector", "mqe", "hyde", "hybrid"] | None = None
+    mode: Literal["pipeline", "agent"] | None = None
 
 
 class QueryResponse(BaseModel):
@@ -28,6 +40,8 @@ class QueryResponse(BaseModel):
     confidence: Literal["high", "medium", "low", "none"] = "none"
     model: str | None = None
     reason: str | None = None
+    mode: Literal["pipeline", "agent"] = "pipeline"
+    trace: list[AgentStep] = Field(default_factory=list)
 
 
 class ChunkInput(BaseModel):
@@ -131,6 +145,7 @@ class ChatMessage(BaseModel):
     status: Literal["pending", "completed", "failed"]
     citations: list[Citation] = Field(default_factory=list)
     confidence: Literal["high", "medium", "low", "none"] = "none"
+    trace: list[AgentStep] = Field(default_factory=list)
     error: str | None = None
     created_at: datetime
 

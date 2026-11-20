@@ -8,6 +8,15 @@ export type Citation = {
   confidence: number;
 };
 
+export type AgentStep = {
+  round: number;
+  thought?: string | null;
+  queries: string[];
+  new_evidence: number;
+  evidence_total: number;
+  note?: string | null;
+};
+
 export type ChatMessage = {
   id: string;
   conversation_id: string;
@@ -16,6 +25,7 @@ export type ChatMessage = {
   status: "pending" | "completed" | "failed";
   citations: Citation[];
   confidence?: "high" | "medium" | "low" | "none";
+  trace?: AgentStep[];
   error?: string | null;
   created_at: string;
 };

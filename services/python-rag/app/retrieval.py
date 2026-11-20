@@ -11,7 +11,7 @@ class CatalogUnavailableError(RuntimeError):
     """The active document-version scope could not be loaded safely."""
 
 
-def _key(citation: Citation) -> tuple[str, int, int | None, str | None, str]:
+def citation_key(citation: Citation) -> tuple[str, int, int | None, str | None, str]:
     return (
         citation.document_id,
         citation.version,
@@ -77,7 +77,7 @@ class MultiStrategyRetriever:
         items: dict[tuple[str, int, int | None, str | None, str], Citation] = {}
         for ranked in ranked_lists:
             for rank, item in enumerate(ranked):
-                key = _key(item)
+                key = citation_key(item)
                 scores[key] = scores.get(key, 0.0) + 1.0 / (60 + rank + 1)
                 items.setdefault(key, item)
         ordered = sorted(items, key=scores.get, reverse=True)

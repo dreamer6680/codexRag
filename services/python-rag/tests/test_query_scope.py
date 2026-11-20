@@ -35,7 +35,7 @@ def test_query_defaults_to_active_catalog_documents(monkeypatch):
     captured = {}
     catalog = ActiveCatalog()
 
-    async def fake_run_query(question, owner_id, document_ids, strategy):
+    async def fake_run_query(question, owner_id, document_ids, strategy, mode=None):
         captured["document_ids"] = document_ids
         return QueryResponse(status="refused", answer="no evidence", reason="insufficient_evidence")
 
@@ -53,7 +53,7 @@ def test_query_excludes_requested_documents_that_are_not_active(monkeypatch):
     captured = {}
     catalog = ActiveCatalog()
 
-    async def fake_run_query(question, owner_id, document_ids, strategy):
+    async def fake_run_query(question, owner_id, document_ids, strategy, mode=None):
         captured["document_ids"] = document_ids
         return QueryResponse(status="refused", answer="no evidence", reason="insufficient_evidence")
 
@@ -90,4 +90,6 @@ def test_query_fails_closed_when_catalog_is_unavailable(monkeypatch):
         "confidence": "none",
         "model": None,
         "reason": "catalog_unavailable",
+        "mode": "pipeline",
+        "trace": [],
     }

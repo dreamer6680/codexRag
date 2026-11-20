@@ -4,6 +4,7 @@ import re
 from typing import Literal
 
 from .models import Citation
+from .settings import settings
 
 ConfidenceLevel = Literal["high", "medium", "low", "none"]
 
@@ -66,3 +67,12 @@ class EvidencePolicy:
         else:
             confidence = "low"
         return confidence
+
+
+def policy_from_settings() -> EvidencePolicy:
+    return EvidencePolicy(
+        min_score=settings.retrieval_min_evidence_score,
+        max_evidence=settings.retrieval_max_evidence,
+        medium_score=settings.retrieval_medium_confidence_score,
+        high_score=settings.retrieval_high_confidence_score,
+    )

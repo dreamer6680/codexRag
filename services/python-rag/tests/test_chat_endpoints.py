@@ -13,6 +13,7 @@ from app.models import (
     QueryResponse,
 )
 from app.retrieval import CatalogUnavailableError
+from app.settings import settings
 
 
 OWNER = UUID("11111111-1111-1111-1111-111111111111")
@@ -56,10 +57,11 @@ class FakeChatCatalog:
         assert question == "发布需要哪些材料？"
         return summary("发布需要哪些材料？"), message("user", "completed", question), message("assistant", "pending")
 
-    def finish_turn(self, assistant_id, owner_id, content, citations, confidence="none"):
+    def finish_turn(self, assistant_id, owner_id, content, citations, confidence="none", trace=None):
         assert owner_id == OWNER
         self.saved_citations = citations
         self.saved_confidence = confidence
+        self.saved_trace = trace
         return ChatMessage(
             id=assistant_id,
             conversation_id=CONVERSATION_ID,
@@ -123,6 +125,7 @@ def test_catalog_failure_marks_conversation_turn_unavailable(monkeypatch):
 
     monkeypatch.setattr("app.main.chat_catalog", catalog)
     monkeypatch.setattr("app.graph.MultiStrategyRetriever.retrieve", unavailable_retrieval)
+    monkeypatch.setattr(settings, "rag_default_mode", "pipeline")
     app.dependency_overrides[require_user] = lambda: USER
     try:
         response = TestClient(app).post(

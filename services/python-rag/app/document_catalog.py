@@ -7,6 +7,12 @@ from .models import DocumentRecord
 from .settings import settings
 
 
+def apply_migrations(conn) -> None:
+    """Every .sql file in migrations/ is idempotent and runs in name order."""
+    for migration in sorted((Path(__file__).resolve().parents[1] / "migrations").glob("*.sql")):
+        conn.execute(migration.read_text(encoding="utf-8"))
+
+
 class DocumentCatalog:
     def _connect(self):
         import psycopg
@@ -15,9 +21,8 @@ class DocumentCatalog:
         return psycopg.connect(settings.postgres_dsn, row_factory=dict_row)
 
     def ensure_schema(self) -> None:
-        migration = Path(__file__).resolve().parents[1] / "migrations" / "001_user_chat.sql"
         with self._connect() as conn:
-            conn.execute(migration.read_text(encoding="utf-8"))
+            apply_migrations(conn)
 
     def upsert_user(self, user: AuthenticatedUser) -> None:
         self.ensure_schema()
