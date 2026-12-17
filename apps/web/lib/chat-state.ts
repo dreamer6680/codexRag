@@ -8,12 +8,35 @@ export type Citation = {
   confidence: number;
 };
 
+export type TokenUsage = {
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  estimated?: boolean;
+};
+
+export type ToolInvocation = {
+  id?: string;
+  name: string;
+  arguments: Record<string, unknown>;
+  result: string;
+  status?: "ok" | "error";
+  duration_ms?: number;
+  hits?: number;
+};
+
 export type AgentStep = {
   round: number;
+  kind?: "agent_round" | "rag_retrieve" | "llm_answer" | "status";
+  title?: string | null;
+  model?: string | null;
+  duration_ms?: number;
   thought?: string | null;
   queries: string[];
   new_evidence: number;
   evidence_total: number;
+  usage?: TokenUsage | null;
+  tool_calls?: ToolInvocation[];
   note?: string | null;
 };
 
