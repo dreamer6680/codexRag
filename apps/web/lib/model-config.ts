@@ -1,4 +1,5 @@
 export type ChannelProvider = "ollama" | "openai_compatible";
+export type ModelCapability = "chat" | "embedding" | "rerank";
 
 export type ModelChannel = {
   id: string;
@@ -60,6 +61,16 @@ export type ChannelFormState = {
   provider: ChannelProvider;
   base_url: string;
   api_key: string;
+  test_model_id?: string;
+};
+
+export type ModelFormState = {
+  channel_id: string;
+  model_id: string;
+  display_name: string;
+  chat: boolean;
+  embedding: boolean;
+  rerank: boolean;
 };
 
 export type ChannelPreset = {
@@ -76,6 +87,25 @@ export type ChannelProbeState =
   | { status: "testing" }
   | { status: "ok"; latencyMs: number; endpoint: string; models: DiscoveredModel[] }
   | { status: "error"; latencyMs: number; endpoint: string; statusCode: number | null; detail: string };
+
+export const IDLE_PROBE: ChannelProbeState = { status: "idle" };
+
+export const INITIAL_CHANNEL_FORM: ChannelFormState = {
+  name: "",
+  provider: "ollama",
+  base_url: "http://localhost:11434",
+  api_key: "",
+  test_model_id: "",
+};
+
+export const INITIAL_MODEL_FORM: ModelFormState = {
+  channel_id: "",
+  model_id: "",
+  display_name: "",
+  chat: true,
+  embedding: false,
+  rerank: false,
+};
 
 export const CHANNEL_PRESETS: readonly ChannelPreset[] = [
   {
@@ -209,6 +239,23 @@ export function formatModelSize(sizeBytes?: number | null): string {
     return `${Math.round(sizeBytes / kilobyte)} KB`;
   }
   return `${Math.round(sizeBytes)} B`;
+}
+
+export function capabilityLabels(model: Pick<DiscoveredModel, "chat" | "embedding" | "rerank">): string[] {
+  const labels: string[] = [];
+  if (model.chat) labels.push("问答");
+  if (model.embedding) labels.push("向量");
+  if (model.rerank) labels.push("重排");
+  return labels;
+}
+
+export function primaryCapability(
+  model: Pick<DiscoveredModel, "chat" | "embedding" | "rerank">,
+): ModelCapability {
+  if (model.chat) return "chat";
+  if (model.embedding) return "embedding";
+  if (model.rerank) return "rerank";
+  return "chat";
 }
 
 export function formatProbeNotice(label: string, state: ChannelProbeState): string {

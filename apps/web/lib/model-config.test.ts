@@ -1,15 +1,20 @@
 import { describe, expect, it } from "vitest";
 import {
   CHANNEL_PRESETS,
+  IDLE_PROBE,
+  INITIAL_CHANNEL_FORM,
+  INITIAL_MODEL_FORM,
   type CatalogModel,
   type ChannelDiscoveryResult,
   type ModelChannel,
   type ModelSettings,
   canSaveModelSettings,
+  capabilityLabels,
   formatModelSize,
   formatProbeNotice,
   isModelInCatalog,
   normalizeDiscoveredModels,
+  primaryCapability,
   resolveSelectedChannelId,
   toProbeState,
 } from "./model-config";
@@ -195,5 +200,35 @@ describe("model-config", () => {
     expect(formatModelSize(0)).toBe("");
     expect(formatModelSize(Math.round(1.1 * 1024 ** 3))).toBe("1.1 GB");
     expect(formatModelSize(680 * 1024 ** 2)).toBe("680 MB");
+  });
+
+  it("derives capability labels and primary capability in chat -> embedding -> rerank order", () => {
+    expect(capabilityLabels({ chat: true, embedding: false, rerank: false })).toEqual(["问答"]);
+    expect(capabilityLabels({ chat: true, embedding: true, rerank: true })).toEqual(["问答", "向量", "重排"]);
+    expect(capabilityLabels({ chat: false, embedding: false, rerank: false })).toEqual([]);
+
+    expect(primaryCapability({ chat: true, embedding: true, rerank: false })).toBe("chat");
+    expect(primaryCapability({ chat: false, embedding: true, rerank: true })).toBe("embedding");
+    expect(primaryCapability({ chat: false, embedding: false, rerank: true })).toBe("rerank");
+    expect(primaryCapability({ chat: false, embedding: false, rerank: false })).toBe("chat");
+  });
+
+  it("exports shared default probe and form states", () => {
+    expect(IDLE_PROBE).toEqual({ status: "idle" });
+    expect(INITIAL_CHANNEL_FORM).toEqual({
+      name: "",
+      provider: "ollama",
+      base_url: "http://localhost:11434",
+      api_key: "",
+      test_model_id: "",
+    });
+    expect(INITIAL_MODEL_FORM).toEqual({
+      channel_id: "",
+      model_id: "",
+      display_name: "",
+      chat: true,
+      embedding: false,
+      rerank: false,
+    });
   });
 });

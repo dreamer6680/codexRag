@@ -331,4 +331,118 @@ describe("ModelsView", () => {
     });
     act(() => root.unmount());
   });
+
+  it("tests an individual catalog model and renders inline latency on success and diagnostics on failure", async () => {
+    let attempt = 0;
+    const fetchMock = mockApi("database", (url, init) => {
+      if (url === "/api/model-channels/test" && init?.method === "POST") {
+        attempt += 1;
+        if (attempt === 1) {
+          return new Response(
+            JSON.stringify({
+              reachable: true,
+              latency_ms: 84,
+              endpoint: "http://localhost:11434/api/chat",
+              models: ["qwen3:4b"],
+              detail: "ok",
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            reachable: false,
+            latency_ms: 15,
+            endpoint: "http://localhost:11434/api/chat",
+            status_code: 404,
+            models: [],
+            detail: "model 'qwen3:4b' not found, try running `ollama pull qwen3:4b`",
+          }),
+          { status: 200 },
+        );
+      }
+      return null;
+    });
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(<ModelsView onNotice={() => undefined} />);
+    });
+
+    const modelTbody = container.querySelectorAll("tbody")[1];
+    const testButton = findButton(modelTbody, "测试");
+
+    await act(async () => {
+      testButton.click();
+    });
+
+    const testCall = fetchMock.mock.calls.find(([url]) => url === "/api/model-channels/test");
+    expect(testCall).toBeDefined();
+    expect(JSON.parse(String(testCall?.[1]?.body))).toEqual({
+      channel_id: "ch-1",
+      provider: "ollama",
+      base_url: "http://localhost:11434",
+      model_id: "qwen3:4b",
+      capability: "chat",
+    });
+    expect(modelTbody.textContent).toContain("已连通 · 84 ms");
+
+    await act(async () => {
+      findButton(modelTbody, "测试").click();
+    });
+
+    expect(modelTbody.textContent).toContain("失败");
+    expect(modelTbody.textContent).toContain("HTTP 404");
+    expect(modelTbody.textContent).toContain("ollama pull qwen3:4b");
+    act(() => root.unmount());
+  });
+
+  it("sends optional test model_id when testing a channel draft", async () => {
+    const fetchMock = mockApi("database", (url, init) => {
+      if (url === "/api/model-channels/test" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            reachable: true,
+            latency_ms: 112,
+            endpoint: "https://relay.example.com/v1/chat/completions",
+            models: ["deepseek-chat"],
+            detail: "ok",
+          }),
+          { status: 200 },
+        );
+      }
+      return null;
+    });
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(<ModelsView onNotice={() => undefined} />);
+    });
+
+    const channelForm = container.querySelectorAll("form")[0];
+    const urlInput = channelForm.querySelector('input[placeholder*="localhost:11434"]') as HTMLInputElement;
+    const testModelInput = channelForm.querySelector('input[aria-label="测试模型 ID"]') as HTMLInputElement;
+
+    await act(async () => {
+      setNativeInputValue(urlInput, "https://relay.example.com/v1");
+      setNativeInputValue(testModelInput, "deepseek-chat");
+    });
+
+    await act(async () => {
+      findButton(channelForm, "测试连通性").click();
+    });
+
+    const testCall = fetchMock.mock.calls.find(([url]) => url === "/api/model-channels/test");
+    expect(testCall).toBeDefined();
+    expect(JSON.parse(String(testCall?.[1]?.body))).toEqual({
+      provider: "ollama",
+      base_url: "https://relay.example.com/v1",
+      api_key: "",
+      channel_id: null,
+      model_id: "deepseek-chat",
+    });
+    expect(container.textContent).toContain("已连通 · 112 ms");
+    expect(container.textContent).toContain("deepseek-chat");
+    act(() => root.unmount());
+  });
 });
