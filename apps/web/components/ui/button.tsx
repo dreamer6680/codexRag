@@ -1,6 +1,24 @@
 import { ButtonHTMLAttributes } from "react";
 import { cn } from "@/lib/utils";
-export function Button({ className, variant = "default", ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: "default" | "outline" | "ghost" }) {
-  const variants = { default: "bg-primary text-primary-foreground hover:bg-primary/90", outline: "border border-input bg-background hover:bg-accent", ghost: "hover:bg-accent" };
-  return <button className={cn("inline-flex h-9 items-center justify-center rounded-md px-3 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50", variants[variant], className)} {...props} />;
+
+export function Button({
+  className,
+  variant = "default",
+  ...props
+}: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: "default" | "outline" | "ghost" }) {
+  const variants = {
+    default: "bg-[#187a6e] text-white hover:bg-[#13665c]",
+    outline: "border border-[#d7e5e0] bg-white text-[#162422] hover:bg-[#f2f7f5]",
+    ghost: "text-[#5b6e6a] hover:bg-[#e8f2ef] hover:text-[#162422]",
+  };
+  return (
+    <button
+      className={cn(
+        "inline-flex h-9 items-center justify-center rounded-lg px-3.5 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#187a6e]/25 disabled:pointer-events-none disabled:opacity-50",
+        variants[variant],
+        className,
+      )}
+      {...props}
+    />
+  );
 }
