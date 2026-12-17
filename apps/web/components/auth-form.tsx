@@ -14,17 +14,73 @@ export function AuthForm() {
   const state = mode === "sign-in" ? signInState : signUpState;
   const pending = mode === "sign-in" ? signInPending : signUpPending;
 
-  return <div>
-    <div className="mb-7 flex rounded-lg bg-zinc-100 p-1 text-sm">
-      <button type="button" onClick={() => setMode("sign-in")} className={`flex-1 rounded-md px-3 py-2 ${mode === "sign-in" ? "bg-white font-medium shadow-sm" : "text-zinc-500"}`}>登录</button>
-      <button type="button" onClick={() => setMode("sign-up")} className={`flex-1 rounded-md px-3 py-2 ${mode === "sign-up" ? "bg-white font-medium shadow-sm" : "text-zinc-500"}`}>注册</button>
+  return (
+    <div>
+      <div className="mb-6 grid grid-cols-2 rounded-xl bg-[#f2f7f5] p-1 text-sm">
+        <button
+          type="button"
+          onClick={() => setMode("sign-in")}
+          className={`rounded-lg border px-3 py-1.5 transition-colors ${
+            mode === "sign-in"
+              ? "border-[#dfeae6] bg-white font-medium text-[#162422]"
+              : "border-transparent text-[#5b6e6a] hover:text-[#162422]"
+          }`}
+        >
+          登录
+        </button>
+        <button
+          type="button"
+          onClick={() => setMode("sign-up")}
+          className={`rounded-lg border px-3 py-1.5 transition-colors ${
+            mode === "sign-up"
+              ? "border-[#dfeae6] bg-white font-medium text-[#162422]"
+              : "border-transparent text-[#5b6e6a] hover:text-[#162422]"
+          }`}
+        >
+          注册
+        </button>
+      </div>
+      <form action={mode === "sign-in" ? signInAction : signUpAction} className="space-y-4">
+        <label className="block text-sm font-medium text-[#162422]">
+          邮箱
+          <Input
+            name="email"
+            type="email"
+            autoComplete="email"
+            required
+            className="mt-1.5 h-10"
+            placeholder="输入你的邮箱"
+          />
+        </label>
+        <label className="block text-sm font-medium text-[#162422]">
+          密码
+          <Input
+            name="password"
+            type="password"
+            autoComplete={mode === "sign-in" ? "current-password" : "new-password"}
+            minLength={6}
+            required
+            className="mt-1.5 h-10"
+            placeholder="至少 6 位"
+          />
+        </label>
+        {state.error && (
+          <p
+            role="alert"
+            className="rounded-lg border border-[#f0cfd1] bg-[#fdf2f2] px-3 py-2 text-sm text-[#c4363c]"
+          >
+            {state.error}
+          </p>
+        )}
+        {state.notice && (
+          <p className="rounded-lg border border-[#c6e3dc] bg-[#edf7f4] px-3 py-2 text-sm text-[#14554d]">
+            {state.notice}
+          </p>
+        )}
+        <Button className="h-10 w-full" disabled={pending}>
+          {pending ? "处理中…" : mode === "sign-in" ? "进入知识库" : "创建账户"}
+        </Button>
+      </form>
     </div>
-    <form action={mode === "sign-in" ? signInAction : signUpAction} className="space-y-4">
-      <label className="block text-sm font-medium">邮箱<Input name="email" type="email" autoComplete="email" required className="mt-2" placeholder="name@example.com" /></label>
-      <label className="block text-sm font-medium">密码<Input name="password" type="password" autoComplete={mode === "sign-in" ? "current-password" : "new-password"} minLength={6} required className="mt-2" placeholder="至少 6 位" /></label>
-      {state.error && <p role="alert" className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{state.error}</p>}
-      {state.notice && <p className="rounded-md border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-800">{state.notice}</p>}
-      <Button className="w-full" disabled={pending}>{pending ? "处理中…" : mode === "sign-in" ? "进入知识库" : "创建账户"}</Button>
-    </form>
-  </div>;
+  );
 }
