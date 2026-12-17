@@ -211,22 +211,22 @@ export function ModelsView({ onNotice }: { onNotice: (message: string | null) =>
   }
 
   if (!settings) {
-    return <div className="py-10 text-center text-sm text-zinc-500">正在加载模型配置…</div>;
+    return <div className="py-16 text-center text-sm text-[#5b6e6a]">正在加载模型配置…</div>;
   }
 
   return (
-    <div>
-      <div className="flex flex-wrap items-end justify-between gap-4">
+    <div className="space-y-8 text-[#162422]">
+      <header className="flex flex-wrap items-end justify-between gap-4 border-b border-[#edf3f1] pb-5">
         <div>
-          <p className="font-mono text-xs tracking-[.16em] text-blue-600">RUNTIME CONFIGURATION</p>
-          <h1 className="mt-2 text-3xl font-semibold tracking-tight">API 与模型渠道</h1>
-          <p className="mt-2 text-sm text-zinc-500">
-            配置自定义 API 渠道与本地 Ollama 服务，支持保存前连通性测试、单模型探测与即时切换生效模型。
+          <h1 className="text-[22px] font-semibold tracking-tight text-[#162422]">API 与模型</h1>
+          <p className="mt-1 text-sm text-[#5b6e6a]">
+            管理自定义 API 渠道与本地 Ollama，测试连通性后即可切换生效模型。
           </p>
         </div>
         {settings.source === "env" && (
           <Button
             variant="outline"
+            className="h-9 rounded-lg border-[#c7e4dc] bg-[#f3faf8] px-3.5 text-sm font-medium text-[#145e55] hover:border-[#a7d5c8] hover:bg-[#e6f4f1]"
             disabled={busy}
             onClick={() =>
               void act(
@@ -238,7 +238,7 @@ export function ModelsView({ onNotice }: { onNotice: (message: string | null) =>
             从 .env 导入为可编辑配置
           </Button>
         )}
-      </div>
+      </header>
 
       <ActiveModelsCard
         settings={settings}

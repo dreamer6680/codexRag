@@ -3,8 +3,14 @@
 import { type FormEvent, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import {
   CHANNEL_PRESETS,
   IDLE_PROBE,
@@ -16,6 +22,7 @@ import {
   type ModelChannel,
   formatModelSize,
 } from "@/lib/model-config";
+import { cn } from "@/lib/utils";
 
 export type ChannelDraftPayload = {
   name: string;
@@ -39,6 +46,9 @@ type ChannelEditorCardProps = {
   onTest: (label: string, payload: ChannelTestPayload) => Promise<ChannelProbeState>;
   onSave: (payload: ChannelDraftPayload, editingChannelId: string | null) => Promise<boolean>;
 };
+
+const FIELD_CLASS =
+  "h-9 rounded-lg border-[#d7e5e0] bg-white text-sm text-[#162422] placeholder:text-[#8fa39f] focus-visible:border-[#187a6e] focus-visible:ring-[#187a6e]/20";
 
 function initialFormFor(channel: ModelChannel | null): ChannelFormState {
   if (!channel) return INITIAL_CHANNEL_FORM;
@@ -120,45 +130,81 @@ export function ChannelEditorCard({
         : "API Key（可选，本地兼容网关可留空）";
 
   return (
-    <Card className="mt-6 bg-zinc-50/60 p-5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs font-medium text-zinc-500">快速预设</span>
-          {CHANNEL_PRESETS.map(preset => (
-            <Button
-              key={preset.id}
-              type="button"
-              variant={!editingChannel && selectedPresetId === preset.id ? "default" : "outline"}
-              className="h-7 px-2.5 text-xs"
-              disabled={busy}
-              onClick={() => applyPreset(preset)}
-            >
-              {preset.label}
-            </Button>
-          ))}
+    <section className="rounded-xl border border-[#e3edea] bg-[#f6faf8] p-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <h2 className="text-[15px] font-semibold text-[#162422]">
+            {editingChannel ? "编辑渠道" : "添加新渠道"}
+          </h2>
+          {editingChannel ? (
+            <div className="flex items-center gap-2 text-xs text-[#145e55]">
+              <span className="rounded-full border border-[#c7e4dc] bg-[#e6f4f1] px-2.5 py-0.5 font-medium">
+                正在编辑渠道「{editingChannel.name}」
+              </span>
+              <Button
+                type="button"
+                variant="ghost"
+                className="h-7 rounded-md px-2 text-xs text-[#5b6e6a] hover:bg-[#edf5f2] hover:text-[#162422]"
+                onClick={onCancelEdit}
+              >
+                取消编辑
+              </Button>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {CHANNEL_PRESETS.map(preset => {
+                const active = selectedPresetId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => applyPreset(preset)}
+                    className={cn(
+                      "rounded-full border px-3 py-1 text-xs transition-colors disabled:pointer-events-none disabled:opacity-50",
+                      active
+                        ? "border-[#187a6e] bg-[#e6f4f1] font-medium text-[#135c53]"
+                        : "border-[#d7e5e0] bg-white text-[#526662] hover:border-[#b7d6cc] hover:text-[#162422]",
+                    )}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
+
         {editingChannel && (
-          <div className="flex items-center gap-2 text-xs text-blue-700">
-            <span>正在编辑渠道「{editingChannel.name}」</span>
-            <Button type="button" variant="ghost" className="h-7 px-2 text-xs" onClick={onCancelEdit}>
-              取消编辑
-            </Button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {CHANNEL_PRESETS.map(preset => (
+              <button
+                key={preset.id}
+                type="button"
+                disabled={busy}
+                onClick={() => applyPreset(preset)}
+                className="rounded-full border border-[#d7e5e0] bg-white px-2.5 py-1 text-xs text-[#526662] transition-colors hover:border-[#b7d6cc] hover:text-[#162422] disabled:pointer-events-none disabled:opacity-50"
+              >
+                {preset.label}
+              </button>
+            ))}
           </div>
         )}
       </div>
 
-      <form onSubmit={event => void handleSubmit(event)} className="mt-3 space-y-3">
-        <div className="grid gap-3 md:grid-cols-[1fr,1fr,1.6fr,1.4fr]">
+      <form onSubmit={event => void handleSubmit(event)} className="mt-4 space-y-3.5">
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <Input
             value={form.name}
             onChange={event => updateForm({ name: event.target.value })}
             placeholder="渠道名称"
             maxLength={80}
+            className={FIELD_CLASS}
           />
-          <select
+          <Select
             value={form.provider}
-            onChange={event => {
-              const provider = event.target.value as ChannelProvider;
+            onValueChange={next => {
+              const provider = next as ChannelProvider;
               updateForm({
                 provider,
                 base_url: editingChannel
@@ -168,37 +214,44 @@ export function ChannelEditorCard({
                     : "https://api.openai.com/v1",
               });
             }}
-            className="rounded-md border bg-white px-2 py-2 text-sm"
-            aria-label="协议类型"
           >
-            <option value="ollama">本地 Ollama</option>
-            <option value="openai_compatible">OpenAI 兼容接口</option>
-          </select>
+            <SelectTrigger aria-label="协议类型">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="ollama">本地 Ollama</SelectItem>
+              <SelectItem value="openai_compatible">OpenAI 兼容接口</SelectItem>
+            </SelectContent>
+          </Select>
           <Input
             value={form.base_url}
             onChange={event => updateForm({ base_url: event.target.value })}
             placeholder="http://localhost:11434 或 https://…/v1"
+            className={cn(FIELD_CLASS, "font-mono text-xs")}
           />
           <Input
             value={form.api_key}
             onChange={event => updateForm({ api_key: event.target.value })}
             placeholder={apiKeyPlaceholder}
+            className={cn(FIELD_CLASS, "font-mono text-xs")}
           />
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          <div className="min-w-[260px] flex-1">
+          <div className="min-w-[240px] flex-1">
             <Input
               value={form.test_model_id ?? ""}
               onChange={event => updateForm({ test_model_id: event.target.value })}
               placeholder="测试模型 ID（可选，留空则拉取模型列表）"
               aria-label="测试模型 ID"
+              className={cn(FIELD_CLASS, "font-mono text-xs")}
             />
           </div>
           <div className="flex items-center gap-2">
             <Button
               type="button"
               variant="outline"
+              className="h-9 rounded-lg border-[#c7e4dc] bg-white px-3.5 text-sm font-medium text-[#145e55] hover:border-[#a7d5c8] hover:bg-[#e6f4f1]"
               disabled={busy || draftProbe.status === "testing" || !form.base_url.trim()}
               onClick={() => void handleTest()}
             >
@@ -206,6 +259,7 @@ export function ChannelEditorCard({
             </Button>
             <Button
               type="submit"
+              className="h-9 rounded-lg bg-[#187a6e] px-4 text-sm font-medium text-white hover:bg-[#13665c] focus-visible:ring-[#187a6e]/30"
               disabled={busy || !form.name.trim() || !form.base_url.trim()}
             >
               {editingChannel ? "保存修改" : "添加渠道"}
@@ -215,29 +269,31 @@ export function ChannelEditorCard({
       </form>
 
       {draftProbe.status !== "idle" && (
-        <div className="mt-3">
+        <div className="mt-3.5">
           {draftProbe.status === "testing" && (
-            <div className="rounded-md border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-600">
+            <div className="rounded-lg border border-[#dfeae6] bg-white px-3.5 py-2.5 text-xs text-[#526662]">
               正在测试连通性…
             </div>
           )}
           {draftProbe.status === "ok" && (
-            <div className="rounded-md border border-emerald-200 bg-emerald-50/70 px-3 py-2.5 text-xs text-emerald-900">
+            <div className="rounded-lg border border-[#c4e8d5] bg-[#eaf8f0] px-3.5 py-3 text-xs text-[#156944]">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="font-medium">已连通 · {draftProbe.latencyMs} ms</span>
+                <span className="font-medium tabular-nums">已连通 · {draftProbe.latencyMs} ms</span>
                 {draftProbe.endpoint && (
-                  <span className="font-mono text-emerald-700">{draftProbe.endpoint}</span>
+                  <span className="font-mono text-[#156944]/85">{draftProbe.endpoint}</span>
                 )}
-                <span>发现 {draftProbe.models.length} 个模型</span>
+                <span className="tabular-nums text-[#156944]/90">
+                  发现 {draftProbe.models.length} 个模型
+                </span>
               </div>
               {draftProbe.models.length > 0 ? (
-                <div className="mt-2 flex flex-wrap gap-1.5">
+                <div className="mt-2.5 flex flex-wrap gap-1.5">
                   {draftProbe.models.slice(0, 10).map(item => {
                     const sizeLabel = formatModelSize(item.size_bytes);
                     return (
                       <Badge
                         key={item.model_id}
-                        className="border-emerald-200 bg-white font-mono text-emerald-800"
+                        className="rounded-full border-[#c4e8d5] bg-white px-2.5 py-0.5 font-mono text-[11px] tabular-nums text-[#156944]"
                       >
                         {item.model_id}
                         {item.parameter_size ? ` · ${item.parameter_size}` : ""}
@@ -246,37 +302,37 @@ export function ChannelEditorCard({
                     );
                   })}
                   {draftProbe.models.length > 10 && (
-                    <span className="self-center text-emerald-700">
+                    <span className="self-center tabular-nums text-[#156944]/80">
                       等 {draftProbe.models.length} 个
                     </span>
                   )}
                 </div>
               ) : (
-                <p className="mt-1 text-emerald-700">服务已连通，但暂未返回可用模型列表。</p>
+                <p className="mt-1.5 text-[#156944]/85">服务已连通，但暂未返回可用模型列表。</p>
               )}
             </div>
           )}
           {draftProbe.status === "error" && (
-            <div className="rounded-md border border-rose-200 bg-rose-50/70 px-3 py-2.5 text-xs text-rose-800">
+            <div className="rounded-lg border border-[#f3ced0] bg-[#fdf1f1] px-3.5 py-3 text-xs text-[#9c252b]">
               <div className="flex flex-wrap items-center gap-2 font-medium">
                 <span>连接失败</span>
                 {draftProbe.statusCode && (
-                  <Badge className="border-rose-200 bg-white text-rose-700">
+                  <Badge className="rounded-full border-[#f3ced0] bg-white px-2 py-0.5 text-[11px] tabular-nums text-[#b42c33]">
                     HTTP {draftProbe.statusCode}
                   </Badge>
                 )}
                 {draftProbe.latencyMs > 0 && (
-                  <span className="font-mono text-rose-600">{draftProbe.latencyMs} ms</span>
+                  <span className="tabular-nums text-[#b42c33]">{draftProbe.latencyMs} ms</span>
                 )}
                 {draftProbe.endpoint && (
-                  <span className="font-mono text-rose-600">{draftProbe.endpoint}</span>
+                  <span className="font-mono text-[#b42c33]">{draftProbe.endpoint}</span>
                 )}
               </div>
-              <p className="mt-1">{draftProbe.detail}</p>
+              <p className="mt-1 text-[#9c252b]/90">{draftProbe.detail}</p>
             </div>
           )}
         </div>
       )}
-    </Card>
+    </section>
   );
 }

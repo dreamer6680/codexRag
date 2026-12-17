@@ -3,8 +3,14 @@
 import { Fragment, type FormEvent, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import {
   INITIAL_MODEL_FORM,
   type CatalogModel,
@@ -14,6 +20,7 @@ import {
   type ModelFormState,
   resolveSelectedChannelId,
 } from "@/lib/model-config";
+import { cn } from "@/lib/utils";
 
 const CAPABILITIES: ReadonlyArray<{ key: ModelCapability; label: string }> = [
   { key: "chat", label: "问答" },
@@ -32,19 +39,30 @@ type ModelCatalogCardProps = {
   onCreateModel: (payload: ModelFormState) => Promise<boolean>;
 };
 
+const FIELD_CLASS =
+  "h-9 rounded-lg border-[#d7e5e0] bg-white text-sm text-[#162422] placeholder:text-[#8fa39f] focus-visible:border-[#187a6e] focus-visible:ring-[#187a6e]/20";
+
 function ModelProbeBadge({ probe }: { probe?: ChannelProbeState }) {
   if (!probe || probe.status === "idle") return null;
   if (probe.status === "testing") {
-    return <Badge className="border-zinc-200 bg-zinc-100 text-zinc-600">测试中…</Badge>;
+    return (
+      <Badge className="rounded-full border-[#dfeae6] bg-[#f2f7f5] px-2.5 py-0.5 text-xs font-medium text-[#526662]">
+        测试中…
+      </Badge>
+    );
   }
   if (probe.status === "ok") {
     return (
-      <Badge className="border-emerald-200 bg-emerald-50 text-emerald-700">
+      <Badge className="rounded-full border-[#c4e8d5] bg-[#eaf8f0] px-2.5 py-0.5 text-xs font-medium tabular-nums text-[#156944]">
         已连通 · {probe.latencyMs} ms
       </Badge>
     );
   }
-  return <Badge className="border-rose-200 bg-rose-50 text-rose-700">失败</Badge>;
+  return (
+    <Badge className="rounded-full border-[#f3ced0] bg-[#fdf1f1] px-2.5 py-0.5 text-xs font-medium text-[#b42c33]">
+      失败
+    </Badge>
+  );
 }
 
 export function ModelCatalogCard({
@@ -70,157 +88,209 @@ export function ModelCatalogCard({
   }
 
   return (
-    <Card className="mt-6 overflow-hidden">
-      <div className="border-b px-5 py-4 text-sm font-medium">
-        模型目录 <span className="text-zinc-500">{models.length}</span>
+    <section className="space-y-3">
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <h2 className="text-[15px] font-semibold text-[#162422]">模型目录</h2>
+          <span className="inline-flex items-center rounded-full border border-[#dfeae6] bg-[#f4f8f6] px-2 py-0.5 text-xs font-medium tabular-nums text-[#5b6e6a]">
+            {models.length}
+          </span>
+        </div>
       </div>
-      <div className="overflow-x-auto">
-        <table className="w-full min-w-[820px] text-left text-sm">
-          <thead className="bg-zinc-50 text-xs text-zinc-500">
-            <tr>
-              <th className="px-5 py-3">模型 ID</th>
-              <th className="px-5 py-3">显示名</th>
-              <th className="px-5 py-3">渠道</th>
-              <th className="px-5 py-3">用途</th>
-              <th className="px-5 py-3" />
-            </tr>
-          </thead>
-          <tbody>
-            {models.map(model => {
-              const probe = modelProbes[model.id];
-              return (
-                <Fragment key={model.id}>
-                  <tr className="border-t">
-                    <td className="px-5 py-3">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono text-xs">{model.model_id}</span>
-                        <ModelProbeBadge probe={probe} />
-                      </div>
-                    </td>
-                    <td className="px-5 py-3">
-                      {model.display_name || <span className="text-zinc-400">—</span>}
-                    </td>
-                    <td className="px-5 py-3 text-zinc-500">{model.channel_name}</td>
-                    <td className="px-5 py-3">
-                      <div className="flex gap-3 text-xs">
-                        {CAPABILITIES.map(({ key, label }) => (
-                          <label key={key} className="flex cursor-pointer items-center gap-1">
-                            <input
-                              type="checkbox"
-                              checked={model[key]}
-                              disabled={busy}
-                              onChange={event => onToggleCapability(model, key, event.target.checked)}
-                            />
-                            {label}
-                          </label>
-                        ))}
-                      </div>
-                    </td>
-                    <td className="px-5 py-3 text-right">
-                      <div className="flex justify-end gap-1">
-                        <Button
-                          variant="ghost"
-                          disabled={busy || probe?.status === "testing"}
-                          onClick={() => onTestModel(model)}
-                        >
-                          测试
-                        </Button>
-                        <Button variant="ghost" disabled={busy} onClick={() => onDeleteModel(model)}>
-                          删除
-                        </Button>
-                      </div>
-                    </td>
-                  </tr>
 
-                  {probe?.status === "error" && (
-                    <tr className="border-t bg-rose-50/50">
-                      <td colSpan={5} className="px-5 py-2.5 text-xs text-rose-800">
+      <div className="overflow-hidden rounded-xl border border-[#dfeae6] bg-white">
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[820px] text-left text-sm">
+            <thead className="border-b border-[#e5eeeb] text-xs font-normal text-[#60736f]">
+              <tr>
+                <th className="px-4 py-2.5 font-normal">模型 ID</th>
+                <th className="px-4 py-2.5 font-normal">显示名</th>
+                <th className="px-4 py-2.5 font-normal">渠道</th>
+                <th className="px-4 py-2.5 font-normal">用途</th>
+                <th className="px-4 py-2.5 text-right font-normal">操作</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#edf3f1]">
+              {models.map(model => {
+                const probe = modelProbes[model.id];
+                return (
+                  <Fragment key={model.id}>
+                    <tr className="transition-colors hover:bg-[#f8fbfa]">
+                      <td className="px-4 py-3.5">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-medium">测试失败</span>
-                          {probe.statusCode && (
-                            <Badge className="border-rose-200 bg-white text-rose-700">
-                              HTTP {probe.statusCode}
-                            </Badge>
-                          )}
-                          {probe.endpoint && (
-                            <span className="font-mono text-rose-600">{probe.endpoint}</span>
-                          )}
-                          <span>{probe.detail}</span>
+                          <span className="font-mono text-xs font-medium text-[#162422]">
+                            {model.model_id}
+                          </span>
+                          <ModelProbeBadge probe={probe} />
+                        </div>
+                      </td>
+                      <td className="px-4 py-3.5 text-[#162422]">
+                        {model.display_name || <span className="text-[#8fa39f]">—</span>}
+                      </td>
+                      <td className="px-4 py-3.5 text-[#5b6e6a]">{model.channel_name}</td>
+                      <td className="px-4 py-3.5">
+                        <div className="flex flex-wrap gap-2">
+                          {CAPABILITIES.map(({ key, label }) => {
+                            const active = model[key];
+                            return (
+                              <label
+                                key={key}
+                                className={cn(
+                                  "inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors",
+                                  active
+                                    ? "border-[#b9ddd4] bg-[#e6f4f1] font-medium text-[#135c53]"
+                                    : "border-[#e2ece9] bg-white text-[#60736f] hover:border-[#c7dcd6] hover:text-[#162422]",
+                                  busy && "cursor-not-allowed opacity-60",
+                                )}
+                              >
+                                <input
+                                  type="checkbox"
+                                  className="h-3.5 w-3.5 accent-[#187a6e]"
+                                  checked={active}
+                                  disabled={busy}
+                                  onChange={event =>
+                                    onToggleCapability(model, key, event.target.checked)
+                                  }
+                                />
+                                {label}
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3.5 text-right">
+                        <div className="flex justify-end gap-0.5">
+                          <Button
+                            variant="ghost"
+                            className="h-7 rounded-md px-2 text-xs font-normal text-[#465b57] hover:bg-[#edf5f2] hover:text-[#162422]"
+                            disabled={busy || probe?.status === "testing"}
+                            onClick={() => onTestModel(model)}
+                          >
+                            测试
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            className="h-7 rounded-md px-2 text-xs font-normal text-[#5b6e6a] hover:bg-[#fdf1f1] hover:text-[#b42c33]"
+                            disabled={busy}
+                            onClick={() => onDeleteModel(model)}
+                          >
+                            删除
+                          </Button>
                         </div>
                       </td>
                     </tr>
-                  )}
-                </Fragment>
-              );
-            })}
-            {!models.length && (
-              <tr>
-                <td colSpan={5} className="px-5 py-8 text-center text-sm text-zinc-500">
-                  模型目录为空。点击渠道的「测试连通性」或「同步模型」自动发现，或在下面手动添加。
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
 
-      <form
-        onSubmit={event => void handleSubmit(event)}
-        className="grid gap-3 border-t bg-zinc-50/60 p-4 md:grid-cols-[1.3fr,1.3fr,1fr,auto,auto]"
-      >
-        <select
-          value={selectedChannelId}
-          onChange={event => setForm(current => ({ ...current, channel_id: event.target.value }))}
-          className="rounded-md border bg-white px-2 py-2 text-sm"
-          aria-label="所属渠道"
+                    {probe?.status === "error" && (
+                      <tr className="bg-[#fdf6f6]">
+                        <td colSpan={5} className="px-4 py-2.5 text-xs text-[#9c252b]">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-medium">测试失败</span>
+                            {probe.statusCode && (
+                              <Badge className="rounded-full border-[#f3ced0] bg-white px-2 py-0.5 text-[11px] tabular-nums text-[#b42c33]">
+                                HTTP {probe.statusCode}
+                              </Badge>
+                            )}
+                            {probe.endpoint && (
+                              <span className="font-mono text-[#b42c33]">{probe.endpoint}</span>
+                            )}
+                            <span className="text-[#9c252b]/90">{probe.detail}</span>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                );
+              })}
+              {!models.length && (
+                <tr>
+                  <td colSpan={5} className="px-4 py-10 text-center text-sm text-[#5b6e6a]">
+                    模型目录为空。点击渠道的「测试连通性」或「同步模型」自动发现，或在下面手动添加。
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        <form
+          onSubmit={event => void handleSubmit(event)}
+          className="space-y-3 border-t border-[#e5eeeb] bg-[#f6faf8] p-4"
         >
-          {channels.map(channel => (
-            <option key={channel.id} value={channel.id}>
-              {channel.name}
-            </option>
-          ))}
-        </select>
-        <Input
-          value={form.model_id}
-          onChange={event => setForm(current => ({ ...current, model_id: event.target.value }))}
-          placeholder="模型 ID，例如 qwen3:4b、bge-m3 或 deepseek-chat"
-        />
-        <Input
-          value={form.display_name}
-          onChange={event => setForm(current => ({ ...current, display_name: event.target.value }))}
-          placeholder="显示名（可选）"
-        />
-        <label className="flex items-center gap-1 text-sm">
-          <input
-            type="checkbox"
-            checked={form.chat}
-            onChange={event => setForm(current => ({ ...current, chat: event.target.checked }))}
-          />
-          问答
-        </label>
-        <Button type="submit" disabled={busy || !selectedChannelId || !form.model_id.trim()}>
-          添加模型
-        </Button>
-      </form>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-[1.1fr,1.4fr,1.1fr,auto]">
+            <Select
+              value={selectedChannelId || undefined}
+              disabled={!channels.length}
+              onValueChange={next => setForm(current => ({ ...current, channel_id: next }))}
+            >
+              <SelectTrigger aria-label="所属渠道">
+                <SelectValue placeholder="暂无渠道" />
+              </SelectTrigger>
+              <SelectContent>
+                {channels.map(channel => (
+                  <SelectItem key={channel.id} value={channel.id}>
+                    {channel.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Input
+              value={form.model_id}
+              onChange={event => setForm(current => ({ ...current, model_id: event.target.value }))}
+              placeholder="模型 ID，例如 qwen3:4b、bge-m3 或 deepseek-chat"
+              className={cn(FIELD_CLASS, "font-mono text-xs")}
+            />
+            <Input
+              value={form.display_name}
+              onChange={event =>
+                setForm(current => ({ ...current, display_name: event.target.value }))
+              }
+              placeholder="显示名（可选）"
+              className={FIELD_CLASS}
+            />
+            <Button
+              type="submit"
+              className="h-9 rounded-lg bg-[#187a6e] px-4 text-sm font-medium text-white hover:bg-[#13665c] focus-visible:ring-[#187a6e]/30"
+              disabled={busy || !selectedChannelId || !form.model_id.trim()}
+            >
+              添加模型
+            </Button>
+          </div>
 
-      <div className="flex flex-wrap gap-3 border-t px-4 py-3 text-xs text-zinc-500">
-        <label className="flex items-center gap-1">
-          <input
-            type="checkbox"
-            checked={form.embedding}
-            onChange={event => setForm(current => ({ ...current, embedding: event.target.checked }))}
-          />
-          同时作为向量模型
-        </label>
-        <label className="flex items-center gap-1">
-          <input
-            type="checkbox"
-            checked={form.rerank}
-            onChange={event => setForm(current => ({ ...current, rerank: event.target.checked }))}
-          />
-          同时作为重排模型
-        </label>
+          <div className="flex flex-wrap items-center gap-4 text-xs text-[#526662]">
+            <label className="inline-flex cursor-pointer items-center gap-1.5">
+              <input
+                type="checkbox"
+                className="h-3.5 w-3.5 accent-[#187a6e]"
+                checked={form.chat}
+                onChange={event => setForm(current => ({ ...current, chat: event.target.checked }))}
+              />
+              问答
+            </label>
+            <label className="inline-flex cursor-pointer items-center gap-1.5">
+              <input
+                type="checkbox"
+                className="h-3.5 w-3.5 accent-[#187a6e]"
+                checked={form.embedding}
+                onChange={event =>
+                  setForm(current => ({ ...current, embedding: event.target.checked }))
+                }
+              />
+              同时作为向量模型
+            </label>
+            <label className="inline-flex cursor-pointer items-center gap-1.5">
+              <input
+                type="checkbox"
+                className="h-3.5 w-3.5 accent-[#187a6e]"
+                checked={form.rerank}
+                onChange={event =>
+                  setForm(current => ({ ...current, rerank: event.target.checked }))
+                }
+              />
+              同时作为重排模型
+            </label>
+          </div>
+        </form>
       </div>
-    </Card>
+    </section>
   );
 }

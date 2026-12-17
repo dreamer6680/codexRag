@@ -64,6 +64,15 @@ describe("ModelsView", () => {
 
   beforeEach(() => {
     (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    if (!HTMLElement.prototype.hasPointerCapture) {
+      HTMLElement.prototype.hasPointerCapture = () => false;
+    }
+    if (!HTMLElement.prototype.releasePointerCapture) {
+      HTMLElement.prototype.releasePointerCapture = () => undefined;
+    }
+    if (!HTMLElement.prototype.scrollIntoView) {
+      HTMLElement.prototype.scrollIntoView = () => undefined;
+    }
     container = document.createElement("div");
     document.body.appendChild(container);
   });
@@ -97,7 +106,7 @@ describe("ModelsView", () => {
     });
 
     expect(container.textContent).toContain("数据库配置生效中");
-    expect(container.querySelector("select")?.getAttribute("disabled")).toBeNull();
+    expect(container.querySelector('button[role="combobox"][aria-label="问答模型"]')?.getAttribute("disabled")).toBeNull();
     act(() => root.unmount());
   });
 
@@ -308,9 +317,17 @@ describe("ModelsView", () => {
     const saveButton = findButton(container, "保存选择");
     expect(saveButton.disabled).toBe(true);
 
-    const chatSelect = container.querySelector("select") as HTMLSelectElement;
+    const chatTrigger = container.querySelector('button[role="combobox"][aria-label="问答模型"]') as HTMLButtonElement;
     await act(async () => {
-      setNativeInputValue(chatSelect, "m-1");
+      chatTrigger.focus();
+      chatTrigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    const option = Array.from(document.body.querySelectorAll('[role="option"]')).find(item =>
+      item.textContent?.includes("问答模型"),
+    ) as HTMLElement | undefined;
+    if (!option) throw new Error("Select option for 问答模型 not found");
+    await act(async () => {
+      option.click();
     });
 
     expect(saveButton.disabled).toBe(false);
