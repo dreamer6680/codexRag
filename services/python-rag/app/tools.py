@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from .evidence import policy_from_settings
 from .models import Citation
 from .reports import ReportKind, render_report
-from .retrieval import MultiStrategyRetriever
+from .retrieval import MultiStrategyRetriever, RetrievalReport
 from .settings import settings
 
 SEARCH_TOOL_NAME = "search_knowledge"
@@ -229,6 +229,7 @@ def build_tools() -> list[StructuredTool]:
 class KnowledgeSearchTool:
     def __init__(self, retriever: MultiStrategyRetriever | None = None) -> None:
         self.retriever = retriever or MultiStrategyRetriever()
+        self.last_report: RetrievalReport | None = None
 
     async def search(
         self,
@@ -241,6 +242,8 @@ class KnowledgeSearchTool:
         candidates = await self.retriever.retrieve(
             query, owner_id, document_ids, strategy, knowledge_base_ids
         )
+        report = getattr(self.retriever, "last_report", None)
+        self.last_report = report if isinstance(report, RetrievalReport) else None
         # Screening against the sub-query instead of the full question is what keeps
         # comparison answers above threshold; the full question dilutes every part.
         return policy_from_settings().filter(candidates, question=query).citations

@@ -4,9 +4,30 @@ from qdrant_client import QdrantClient
 from qdrant_client.http.models import Distance, FieldCondition, Filter, MatchValue, PointStruct, VectorParams
 from .models import Citation, DocumentChunkDetail, IndexRequest
 from .embeddings import BaseEmbedding, OllamaEmbedding
+from .keyword_search import KeywordDoc, bm25_search
 from .settings import settings
 
 COLLECTION = "document_chunks"
+MAX_KEYWORD_SCROLL_CHUNKS = 5000
+KEYWORD_SCROLL_PAGE_SIZE = 500
+
+
+def _scope_filter(owner_id: UUID, document_scope: list[tuple[str, int]] | None) -> Filter:
+    must = [FieldCondition(key="owner_id", match=MatchValue(value=str(owner_id)))]
+    return Filter(
+        must=must,
+        should=[
+            Filter(
+                must=[
+                    FieldCondition(key="document_id", match=MatchValue(value=document_id)),
+                    FieldCondition(key="version", match=MatchValue(value=version)),
+                ]
+            )
+            for document_id, version in document_scope
+        ]
+        if document_scope is not None
+        else None,
+    )
 
 
 class VectorStore:
@@ -68,19 +89,7 @@ class VectorStore:
         if document_scope is not None and not document_scope:
             return []
         vector = (await self.embedding.embed([question]))[0]
-        must = [FieldCondition(key="owner_id", match=MatchValue(value=str(owner_id)))]
-        query_filter = Filter(
-            must=must,
-            should=[
-                Filter(
-                    must=[
-                        FieldCondition(key="document_id", match=MatchValue(value=document_id)),
-                        FieldCondition(key="version", match=MatchValue(value=version)),
-                    ]
-                )
-                for document_id, version in document_scope
-            ] if document_scope is not None else None,
-        )
+        query_filter = _scope_filter(owner_id, document_scope)
         hits = self.client.query_points(
             COLLECTION,
             query=vector,
@@ -89,3 +98,52 @@ class VectorStore:
             score_threshold=settings.retrieval_score_threshold,
         ).points
         return [Citation(document_id=p.payload["document_id"], document_name=p.payload["document_name"], version=p.payload["version"], page=p.payload.get("page"), section=p.payload.get("section"), excerpt=p.payload["text"], confidence=min(1, max(0, p.score))) for p in hits if p.payload.get("confidence", 1) >= .7]
+
+    async def keyword_search(
+        self,
+        question: str,
+        owner_id: UUID,
+        document_scope: list[tuple[str, int]] | None = None,
+        limit: int | None = None,
+    ) -> list[Citation]:
+        if document_scope is not None and not document_scope:
+            return []
+        scroll_filter = _scope_filter(owner_id, document_scope)
+        docs: list[KeywordDoc] = []
+        next_offset = None
+        while len(docs) < MAX_KEYWORD_SCROLL_CHUNKS:
+            batch_limit = min(KEYWORD_SCROLL_PAGE_SIZE, MAX_KEYWORD_SCROLL_CHUNKS - len(docs))
+            points, next_offset = self.client.scroll(
+                COLLECTION,
+                scroll_filter=scroll_filter,
+                limit=batch_limit,
+                offset=next_offset,
+                with_payload=True,
+                with_vectors=False,
+            )
+            if not points:
+                break
+            for point in points:
+                payload = getattr(point, "payload", None) or {}
+                text = payload.get("text")
+                document_id = payload.get("document_id")
+                document_name = payload.get("document_name")
+                version = payload.get("version")
+                if not isinstance(text, str) or not text.strip():
+                    continue
+                if document_id is None or document_name is None or version is None:
+                    continue
+                docs.append(
+                    KeywordDoc(
+                        document_id=str(document_id),
+                        document_name=str(document_name),
+                        version=int(version),
+                        text=text,
+                        page=payload.get("page"),
+                        section=payload.get("section"),
+                        chunk_confidence=float(payload.get("confidence", 1.0)),
+                    )
+                )
+            if next_offset is None:
+                break
+        return bm25_search(question, docs, limit=limit or settings.retrieval_top_k)

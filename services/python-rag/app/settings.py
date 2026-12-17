@@ -42,7 +42,11 @@ class Settings(BaseSettings):
     # Base URL of the project platform; its tool stays disabled until set.
     agent_project_platform_url: str = ""
     agent_project_platform_token: str = ""
-    retrieval_strategy: str = "vector"
+    retrieval_strategy: str = "hybrid"
+    retrieval_enable_query_expansion: bool = False
+    retrieval_rrf_k: int = 60
+    retrieval_vector_weight: float = 1.0
+    retrieval_keyword_weight: float = 1.0
     retrieval_top_k: int = 12
     retrieval_score_threshold: float = 0.35
     retrieval_min_evidence_score: float = 0.52

@@ -1,0 +1,287 @@
+"""Weighted Reciprocal Rank Fusion (RRF) and hybrid model/lexical reranking."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+import time
+from typing import Any, Literal
+
+import httpx
+
+from .channel_probe import normalize_ollama_base, normalize_openai_base
+from .keyword_search import exact_phrase_ratio, tokenize
+from .model_catalog import ModelCatalog
+from .model_ref import ModelRef
+from .models import Citation
+
+
+def citation_key(citation: Citation) -> tuple[str, int, int | None, str | None, str]:
+    return (
+        citation.document_id,
+        citation.version,
+        citation.page,
+        citation.section,
+        citation.excerpt,
+    )
+
+
+@dataclass(frozen=True)
+class FusedCandidate:
+    citation: Citation
+    sources: tuple[str, ...]
+    rrf_score: float
+    best_score: float
+
+
+@dataclass(frozen=True)
+class RerankOutcome:
+    citations: list[Citation]
+    strategy: Literal["model_rerank", "hybrid_lexical"]
+    model: str | None = None
+    duration_ms: int = 0
+    fallback_reason: str | None = None
+
+
+def fuse_rrf(
+    channels: Mapping[str, list[Citation]],
+    *,
+    weights: Mapping[str, float] | None = None,
+    k: int = 60,
+    key_fn: Callable[[Citation], Any] = citation_key,
+) -> list[FusedCandidate]:
+    """Fuse multi-channel ranked lists via weighted Reciprocal Rank Fusion."""
+    rrf_scores: dict[Any, float] = {}
+    best_citations: dict[Any, Citation] = {}
+    sources_map: dict[Any, list[str]] = {}
+
+    for channel_name, items in channels.items():
+        weight = float(weights.get(channel_name, 1.0)) if weights is not None else 1.0
+        if weight <= 0.0:
+            continue
+        seen_in_channel: set[Any] = set()
+        rank = 0
+        for item in items:
+            key = key_fn(item)
+            if key in seen_in_channel:
+                continue
+            seen_in_channel.add(key)
+            rrf_scores[key] = rrf_scores.get(key, 0.0) + weight * (1.0 / (k + rank + 1))
+            rank += 1
+            existing = best_citations.get(key)
+            if existing is None or item.confidence > existing.confidence:
+                best_citations[key] = item
+            sources = sources_map.setdefault(key, [])
+            if channel_name not in sources:
+                sources.append(channel_name)
+
+    fused = [
+        FusedCandidate(
+            citation=best_citations[key],
+            sources=tuple(sources_map[key]),
+            rrf_score=rrf_scores[key],
+            best_score=best_citations[key].confidence,
+        )
+        for key in best_citations
+    ]
+    fused.sort(key=lambda item: (item.rrf_score, item.best_score), reverse=True)
+    return fused
+
+
+def _default_rerank_ref_provider() -> ModelRef | None:
+    try:
+        return ModelCatalog().active_ref("rerank")
+    except Exception:
+        return None
+
+
+def _parse_rerank_scores(payload: Any, candidate_count: int) -> list[tuple[int, float]]:
+    if not isinstance(payload, dict):
+        raise ValueError("rerank response must be a JSON object")
+    raw_items = payload.get("results")
+    if raw_items is None:
+        raw_items = payload.get("data")
+    if not isinstance(raw_items, list):
+        raise ValueError("rerank response missing results/data list")
+
+    parsed: dict[int, float] = {}
+    for entry in raw_items:
+        if not isinstance(entry, dict):
+            continue
+        index = entry.get("index")
+        raw_score = entry.get("relevance_score")
+        if raw_score is None:
+            raw_score = entry.get("score")
+        if (
+            isinstance(index, bool)
+            or not isinstance(index, int)
+            or index < 0
+            or index >= candidate_count
+        ):
+            continue
+        if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+            continue
+        score = float(raw_score)
+        if index not in parsed or score > parsed[index]:
+            parsed[index] = score
+
+    if not parsed:
+        raise ValueError("rerank response contained no valid scored indices")
+    return sorted(parsed.items(), key=lambda pair: pair[1], reverse=True)
+
+
+def _lexical_signal(query: str, text: str) -> float:
+    q_tokens = set(tokenize(query, remove_fillers=True))
+    if not q_tokens:
+        return 0.0
+    doc_tokens = set(tokenize(text, remove_fillers=False))
+    coverage = len(q_tokens & doc_tokens) / len(q_tokens)
+    phrase = exact_phrase_ratio(query, text)
+    return 0.7 * coverage + 0.3 * phrase
+
+
+class HybridReranker:
+    """Rerank fused candidates using an active rerank model with local hybrid fallback."""
+
+    def __init__(
+        self,
+        *,
+        rerank_ref_provider: Callable[[], ModelRef | None] | None = None,
+        client_factory=httpx.AsyncClient,
+        timeout: float = 12.0,
+    ) -> None:
+        self._rerank_ref_provider = rerank_ref_provider or _default_rerank_ref_provider
+        self._client_factory = client_factory
+        self._timeout = timeout
+
+    def _resolve_rerank_ref(self) -> ModelRef | None:
+        try:
+            return self._rerank_ref_provider()
+        except Exception:
+            return None
+
+    async def _call_model_rerank(
+        self,
+        ref: ModelRef,
+        query: str,
+        candidates: list[FusedCandidate],
+        top_k: int,
+    ) -> list[tuple[int, float]]:
+        if ref.provider == "openai_compatible":
+            endpoint = f"{normalize_openai_base(ref.base_url)}/rerank"
+        elif ref.provider == "ollama":
+            endpoint = f"{normalize_ollama_base(ref.base_url)}/api/rerank"
+        else:
+            raise ValueError(f"unsupported rerank provider: {ref.provider}")
+
+        headers: dict[str, str] = {}
+        api_key = (ref.api_key or "").strip()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        payload = {
+            "model": ref.model_id,
+            "query": query,
+            "documents": [candidate.citation.excerpt for candidate in candidates],
+            "top_n": min(top_k, len(candidates)),
+        }
+        async with self._client_factory(timeout=self._timeout) as client:
+            response = await client.post(endpoint, headers=headers, json=payload)
+            response.raise_for_status()
+            data = response.json()
+        return _parse_rerank_scores(data, len(candidates))
+
+    def _local_hybrid_rerank(
+        self,
+        query: str,
+        candidates: list[FusedCandidate],
+        top_k: int,
+        *,
+        duration_ms: int,
+        fallback_reason: str | None = None,
+    ) -> RerankOutcome:
+        max_rrf = max((candidate.rrf_score for candidate in candidates), default=0.0)
+        scored: list[tuple[float, float, float, Citation]] = []
+
+        for candidate in candidates:
+            best = candidate.best_score
+            rrf_norm = (candidate.rrf_score / max_rrf) if max_rrf > 0.0 else 0.0
+            lexical = _lexical_signal(query, candidate.citation.excerpt)
+            multi_source = len(candidate.sources) >= 2
+
+            if not multi_source and best < 0.52:
+                # Single-channel weak noise below the evidence floor must never
+                # be artificially inflated past 0.52.
+                if lexical <= 0.0:
+                    confidence = best
+                else:
+                    confidence = min(best + 0.03 * lexical, 0.519)
+            else:
+                consensus_bonus = 0.06 if multi_source else 0.0
+                rank_bonus = (0.04 if multi_source else 0.02) * rrf_norm
+                lexical_bonus = 0.08 * lexical
+                confidence = best + consensus_bonus + rank_bonus + lexical_bonus
+
+            confidence = min(1.0, max(0.0, round(confidence, 4)))
+            updated = candidate.citation.model_copy(update={"confidence": confidence})
+            scored.append((confidence, candidate.rrf_score, best, updated))
+
+        scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        return RerankOutcome(
+            citations=[item[3] for item in scored[:top_k]],
+            strategy="hybrid_lexical",
+            model=None,
+            duration_ms=duration_ms,
+            fallback_reason=fallback_reason,
+        )
+
+    async def rerank(
+        self,
+        query: str,
+        candidates: list[FusedCandidate],
+        *,
+        top_k: int,
+    ) -> RerankOutcome:
+        if not candidates or top_k <= 0:
+            return RerankOutcome([], "hybrid_lexical", None, 0)
+
+        started = time.perf_counter()
+
+        def elapsed_ms() -> int:
+            return max(0, int((time.perf_counter() - started) * 1000))
+
+        ref = self._resolve_rerank_ref()
+        if ref is None:
+            return self._local_hybrid_rerank(query, candidates, top_k, duration_ms=elapsed_ms())
+
+        try:
+            ranked_pairs = await self._call_model_rerank(ref, query, candidates, top_k)
+            max_rrf = max((candidate.rrf_score for candidate in candidates), default=0.0)
+            blended_items: list[tuple[float, float, Citation]] = []
+            for index, model_score in ranked_pairs:
+                candidate = candidates[index]
+                rrf_norm = (candidate.rrf_score / max_rrf) if max_rrf > 0.0 else 0.0
+                blended = min(1.0, max(0.0, round(0.75 * model_score + 0.25 * rrf_norm, 4)))
+                blended_items.append(
+                    (
+                        blended,
+                        model_score,
+                        candidate.citation.model_copy(update={"confidence": blended}),
+                    )
+                )
+            blended_items.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            return RerankOutcome(
+                citations=[item[2] for item in blended_items[:top_k]],
+                strategy="model_rerank",
+                model=ref.model_id,
+                duration_ms=elapsed_ms(),
+            )
+        except Exception as exc:
+            reason = f"{type(exc).__name__}: {exc}"
+            return self._local_hybrid_rerank(
+                query,
+                candidates,
+                top_k,
+                duration_ms=elapsed_ms(),
+                fallback_reason=reason,
+            )
