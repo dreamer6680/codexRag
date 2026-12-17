@@ -1,6 +1,7 @@
 """Evidence-first LangGraph pipeline. Retrieval is intentionally injectable for tests."""
 from typing import TypedDict
 from uuid import UUID
+from langchain_core.prompts import ChatPromptTemplate
 from langgraph.graph import END, START, StateGraph
 from .agent import AgentRunner
 from .models import AgentStep, Citation, QueryResponse
@@ -11,10 +12,17 @@ from .retrieval import CatalogUnavailableError, MultiStrategyRetriever
 from .settings import settings
 
 
+ANSWER_PROMPT = ChatPromptTemplate.from_messages([
+    ("system", "你是严格的本地知识库助手。只能根据给定证据回答；不能补充外部知识；每项结论都要标记 [编号]。"),
+    ("human", "{history}{question}\n\n证据：\n{evidence}"),
+])
+
+
 class RAGState(TypedDict, total=False):
     question: str
     owner_id: UUID
     document_ids: list[str]
+    knowledge_base_ids: list[str]
     citations: list[Citation]
     answer: str
     status: str
@@ -34,6 +42,7 @@ async def retrieve(state: RAGState) -> RAGState:
             state["owner_id"],
             state.get("document_ids"),
             state.get("strategy"),
+            state.get("knowledge_base_ids"),
         )
         decision = policy_from_settings().filter(candidates, question=state["question"])
         return {
@@ -91,13 +100,13 @@ async def answer(state: RAGState) -> RAGState:
     if not model:
         return {"status": "unavailable", "answer": "本地模型当前不可用。", "confidence": "none", "reason": error or "ollama_unavailable"}
     confidence = policy_from_settings().confidence_for(citations)
-    system = "你是严格的本地知识库助手。只能根据给定证据回答；不能补充外部知识；每项结论都要标记 [编号]。"
     history = state.get("prompt_history", "").strip()
-    prompt = ""
-    if history:
-        prompt += f"对话上下文：\n{history}\n\n"
-    prompt += f"当前问题：{state['question']}\n\n证据：\n{evidence}"
-    text = await client.chat(model, system, prompt)
+    messages = ANSWER_PROMPT.format_messages(
+        history=f"对话上下文：\n{history}\n\n" if history else "",
+        question=f"当前问题：{state['question']}",
+        evidence=evidence,
+    )
+    text = await client.chat(model, messages[0].content, messages[1].content)
     return {"status": "answered", "answer": text, "citations": citations, "confidence": confidence, "model": model, "reason": error}
 
 
@@ -131,12 +140,14 @@ async def _run_pipeline(
     strategy: str | None,
     retrieval_query: str | None,
     prompt_history: str | None,
+    knowledge_base_ids: list[str] | None = None,
 ) -> QueryResponse:
     result = await build_graph().ainvoke(
         {
             "question": question,
             "owner_id": owner_id,
             "document_ids": document_ids or [],
+            "knowledge_base_ids": knowledge_base_ids or [],
             "strategy": strategy or settings.retrieval_strategy,
             "retrieval_query": retrieval_query or question,
             "prompt_history": prompt_history or "",
@@ -161,6 +172,7 @@ async def run_query(
     retrieval_query: str | None = None,
     prompt_history: str | None = None,
     mode: str | None = None,
+    knowledge_base_ids: list[str] | None = None,
 ) -> QueryResponse:
     """Dispatch to the agentic loop or the fixed pipeline.
 
@@ -168,10 +180,28 @@ async def run_query(
     inside the loop degrades to the deterministic pipeline instead of an error.
     """
     if (mode or settings.rag_default_mode or "pipeline").lower() != "agent":
-        return await _run_pipeline(question, owner_id, document_ids, strategy, retrieval_query, prompt_history)
+        return await _run_pipeline(
+            question,
+            owner_id,
+            document_ids,
+            strategy,
+            retrieval_query,
+            prompt_history,
+            knowledge_base_ids,
+        )
     try:
-        return await AgentRunner().run(question, owner_id, document_ids, strategy, prompt_history or "")
+        return await AgentRunner().run(
+            question, owner_id, document_ids, strategy, prompt_history or "", knowledge_base_ids
+        )
     except Exception:
-        result = await _run_pipeline(question, owner_id, document_ids, strategy, retrieval_query, prompt_history)
+        result = await _run_pipeline(
+            question,
+            owner_id,
+            document_ids,
+            strategy,
+            retrieval_query,
+            prompt_history,
+            knowledge_base_ids,
+        )
         result.trace = [AgentStep(round=0, note="pipeline_fallback")]
         return result

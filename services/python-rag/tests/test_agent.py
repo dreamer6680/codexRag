@@ -39,7 +39,7 @@ class FakeTool:
         self.results = list(results)
         self.queries = []
 
-    async def search(self, query, owner_id, document_ids=None, strategy=None):
+    async def search(self, query, owner_id, document_ids=None, strategy=None, knowledge_base_ids=None):
         self.queries.append(query)
         return self.results.pop(0) if self.results else []
 
@@ -111,7 +111,7 @@ def test_agent_failure_degrades_to_the_fixed_pipeline(monkeypatch):
     async def broken_agent(*_args, **_kwargs):
         raise RuntimeError("model does not support tools")
 
-    async def fake_retrieve(self, question, owner_id, document_ids=None, strategy=None):
+    async def fake_retrieve(self, question, owner_id, document_ids=None, strategy=None, knowledge_base_ids=None):
         return [citation("发布前必须提交检查表")]
 
     async def fake_choose(self):

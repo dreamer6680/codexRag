@@ -63,14 +63,63 @@ SUPABASE_JWT_AUDIENCE=authenticated
 
 RAG API 会使用 Supabase JWKS 再次验证访问令牌。令牌的 `sub` 是本地数据唯一的所有者 ID：
 
-- 本地 PostgreSQL 保存用户映射、文档元数据、聊天、消息、滚动摘要和会话文档范围。
+- 本地 PostgreSQL 保存用户映射、知识库、文档元数据、聊天、消息、滚动摘要、会话文档范围与会话知识库授权。
 - MinIO 对象键以 `users/{user_id}/documents/` 开头。
 - Qdrant 向量 payload 保存 `owner_id`，每次检索都强制按该字段过滤。
-- 不属于当前用户的文档或会话统一返回 404，未登录 API 返回 401。
+- 不属于当前用户的文档、知识库或会话统一返回 404，未登录 API 返回 401。
 
-首次访问受保护接口时，服务会自动执行 `services/python-rag/migrations/001_user_chat.sql`。迁移前没有 `owner_id` 的旧文档会保留为不可见数据，不会自动归属给任何新用户；开发环境可清理旧数据后重新上传。
+首次访问受保护接口时，服务会自动执行 `services/python-rag/migrations/` 下按文件名排序的迁移。迁移前没有 `owner_id` 的旧文档会保留为不可见数据，不会自动归属给任何新用户；开发环境可清理旧数据后重新上传。`003_knowledge_bases.sql` 会为每个已有用户创建“默认知识库”，并把已有文档归档进去。
 
-聊天默认检索当前用户的全部已就绪文档，也可为每个会话选择文档子集。上下文保留最近 6 轮原文，更早内容压缩为滚动摘要，并保存每条回答当时使用的引用快照。
+聊天默认检索当前用户有权访问的全部知识库，也可为每个会话限定知识库和文档子集。上下文保留最近 6 轮原文，更早内容压缩为滚动摘要，并保存每条回答当时使用的引用快照。
+
+## 知识库与访问控制
+
+每份资料归属一个知识库，每个聊天单独配置 AI 可访问哪些知识库：
+
+- `GET/POST /rag/knowledge-bases`：列出、创建知识库；
+- `PATCH/DELETE /rag/knowledge-bases/{id}`：重命名或删除（库内仍有资料时拒绝删除）；
+- `POST /rag/upload`、`POST /rag/index`：通过 `knowledge_base_id` 指定归属，缺省写入默认知识库；
+- `PATCH /rag/documents/{id}`：把资料移动到另一个知识库；
+- `PATCH /rag/conversations/{id}`：传 `knowledge_base_ids` 设置该聊天的访问范围，空数组表示全部知识库。
+
+权限在检索层强制执行，而不是靠提示词：`DocumentCatalog.ready_document_scopes()` 会把
+`owner_id`、会话授权的知识库、可选的文档子集求交集，得到唯一允许检索的
+`(document_id, version)` 列表；不在列表中的向量不会被召回。跨用户的知识库 ID 会在
+写入会话授权或发起查询时直接返回 404。
+
+前端「我的文档」支持把文件或整个文件夹拖到页面上批量上传，也可以用「上传文件夹」按钮选择目录；
+文件夹会递归展开，自动跳过隐藏目录和 `node_modules`，且单次最多处理 100 个文件。
+不支持的类型会在上传前被过滤并提示。文件夹内的相对路径会作为资料显示名（例如
+`项目资料/平台组/blue.md`），但对象键仍使用安全的文件名。每份资料可以在列表中直接下拉切换知识库。
+
+## 模型与渠道（运行时配置）
+
+像 ccswitch / FastGPT 一样，模型和接口渠道在页面里管理，配置存在本地 PostgreSQL，改完即时生效，不用改 `.env` 或重启。入口在左侧「模型与渠道」。
+
+- **渠道**：`ollama`（本地）或 `openai_compatible`（任何 OpenAI 兼容网关，例如 DeepSeek、vLLM、NVIDIA NIM）。填写名称和 Base URL，密钥只在列表里显示后四位；更新时留空表示保持原密钥。
+- **模型**：点渠道上的「同步模型」自动发现并入库，也可以手动添加。每个模型可标记问答 / 向量 / 重排用途、显示名、启用状态和优先级。
+- **当前选择**：问答、备用问答、向量、重排模型分别选择，保存在 `model_runtime_settings`；所有问答和嵌入调用都从这里解析渠道地址、类型和密钥。
+
+数据库里还没有选择记录时，系统继续使用原有 `.env` 行为（`OLLAMA_BASE_URL`、`CHAT_MODEL`、`FALLBACK_CHAT_MODEL`、`EMBEDDING_MODEL`，以及新增的 `OPENAI_API_KEY`），所以旧部署升级后不会突然变配置。页面会提示「从 .env 导入为可编辑配置」，把这些值一次性写成渠道和模型记录。
+
+相关 API：
+
+```
+GET/POST    /rag/model-channels
+PATCH/DELETE /rag/model-channels/{id}
+POST        /rag/model-channels/{id}/discover   # 检测连接并列出远端模型
+POST        /rag/model-channels/{id}/sync       # 把发现的模型写入目录
+GET/POST    /rag/models
+PATCH/DELETE /rag/models/{id}
+GET/PATCH   /rag/model-settings
+POST        /rag/model-settings/bootstrap       # 从 .env 导入一次
+```
+
+注意：
+
+1. API Key 以明文存在本地数据库，仅在 API 响应中打码；不要在公网暴露这个服务。
+2. 切换**向量模型**后，已有向量仍是旧模型的维度和分布，需要重新上传资料，否则检索效果会异常。
+3. 重排模型目前只作为配置记录保存，尚未接入检索重排阶段。
 
 ## 开发模式
 
@@ -88,8 +137,8 @@ Ollama 不可用，请确认本机 Ollama 已启动并允许 Docker 访问；必
 
 ## RAG API
 
-- `POST /rag/index`：写入已经解析、切块后的文档片段，并登记为可检索文档。
-- `POST /rag/upload`：上传 PDF、TXT 或 Markdown；PDF 由 MinerU 解析并自动写入向量库。
+- `POST /rag/index`：写入已经解析、切块后的文档片段，并登记为可检索文档；可用 `knowledge_base_id` 指定知识库。
+- `POST /rag/upload`：上传 PDF、TXT 或 Markdown；PDF 由 MinerU 解析并自动写入向量库；可用 `knowledge_base_id` 指定知识库，用 `relative_path` 保留文件夹内的相对路径作为显示名。
 
 PDF 上传前，Next.js 上传代理会使用
 [`@firecrawl/pdf-inspector`](https://github.com/firecrawl/pdf-inspector) 在本地检测 PDF
@@ -100,7 +149,9 @@ PDF 上传前，Next.js 上传代理会使用
 
 ## Agent 型 RAG
 
-聊天默认走 Agent 模式（`RAG_DEFAULT_MODE=agent`）：模型在 ReAct 循环里自行决定检索几次、
+聊天默认走 Agent 模式（`RAG_DEFAULT_MODE=agent`）：由 LangGraph `StateGraph`
+（`call_model ↔ run_tools → finish`）驱动 ReAct，工具是 LangChain `StructuredTool`，
+模型调用和 Prompt 渲染走 `ChatOllama` / `ChatPromptTemplate`。模型自行决定检索几次、
 每次查什么，而检索工具内部仍是固定流程（召回、融合、阈值、排序参数不交给模型猜）。
 
 程序强制的边界，而不是只写在提示词里：
@@ -113,5 +164,32 @@ PDF 上传前，Next.js 上传代理会使用
 每条回答的思考、查询和停止原因保存在 `chat_messages.trace`，界面“检索过程”可展开查看，
 `POST /rag/query` 传 `mode=pipeline` 可对单次请求使用固定流程。设计说明见
 [RAG 服务设计](./services/python-rag/ARCHITECTURE.md)。
+
+## 日报 / 周报工作流
+
+独立的 LangGraph 图 `draft_report → review → finalize`，支持人工反馈后续写：
+
+```http
+POST /rag/workflows/report
+{"kind":"daily","period":"2026-11-20","question":"整理今天的进展"}
+
+→ {"thread_id":"<owner_id>:<uuid>","status":"awaiting_feedback","draft":"# 日报 · ..."}
+
+POST /rag/workflows/{thread_id}/resume
+{"feedback":"把第一项改成……"}      # 或 "确认" 直接通过
+
+→ {"thread_id":"...","status":"completed","report":"# 日报 · ..."}
+```
+
+模型只填结构化字段，最终 Markdown 由 `app/reports.py` 的固定模板渲染，格式不受模型发挥影响。
+工具由 `ToolRegistry` 统一管理：
+
+- `search_knowledge`：查当前用户的知识库（强制 `owner_id` 隔离）；
+- `call_api`：调用白名单域名接口，需配置 `AGENT_API_ALLOWLIST`（逗号分隔），留空即禁用；
+- `project_platform`：调用项目平台接口，配置 `AGENT_PROJECT_PLATFORM_URL` / `AGENT_PROJECT_PLATFORM_TOKEN` 后启用；
+- `write_report`：按固定格式输出日报/周报。
+
+当前检查点存在进程内 `MemorySaver`，适合单进程本地开发；服务重启会丢失未完成的草稿，
+多 worker 部署需换 Postgres checkpointer。thread_id 以 `owner_id:` 开头，接口会校验归属。
 
 详细分层与扩展方式见 [RAG 服务设计](./services/python-rag/ARCHITECTURE.md)。

@@ -13,16 +13,29 @@ export function DocumentMarkdown({ markdown }: { markdown: string }) {
 function renderBlocks(markdown: string): ReactNode[] {
   const lines = markdown.split(/\r?\n/);
   const nodes: ReactNode[] = [];
+  const paragraph: string[] = [];
   let index = 0;
+
+  // Consecutive plain lines are one paragraph; soft line breaks stay visible.
+  const flushParagraph = () => {
+    if (!paragraph.length) return;
+    const content = paragraph.splice(0).map((line, lineIndex) => <React.Fragment key={lineIndex}>
+      {lineIndex > 0 && <br />}
+      {inlineMarkdown(line)}
+    </React.Fragment>);
+    nodes.push(<p key={nodes.length} className="whitespace-pre-wrap text-zinc-700">{content}</p>);
+  };
 
   while (index < lines.length) {
     const line = lines[index];
     if (!line.trim()) {
+      flushParagraph();
       index += 1;
       continue;
     }
 
     if (line.startsWith("```")) {
+      flushParagraph();
       const code: string[] = [];
       index += 1;
       while (index < lines.length && !lines[index].startsWith("```")) {
@@ -39,6 +52,7 @@ function renderBlocks(markdown: string): ReactNode[] {
     }
 
     if (isTableHeader(line, lines[index + 1])) {
+      flushParagraph();
       const tableLines = [line];
       index += 2;
       while (index < lines.length && lines[index].includes("|") && lines[index].trim()) {
@@ -51,6 +65,7 @@ function renderBlocks(markdown: string): ReactNode[] {
 
     const heading = line.match(/^(#{1,4})\s+(.*)$/);
     if (heading) {
+      flushParagraph();
       const content = inlineMarkdown(heading[2]);
       const key = nodes.length;
       const level = heading[1].length;
@@ -63,6 +78,7 @@ function renderBlocks(markdown: string): ReactNode[] {
     }
 
     if (/^[-*]\s+/.test(line)) {
+      flushParagraph();
       const items: string[] = [];
       while (index < lines.length && /^[-*]\s+/.test(lines[index])) {
         items.push(lines[index].replace(/^[-*]\s+/, ""));
@@ -77,6 +93,7 @@ function renderBlocks(markdown: string): ReactNode[] {
     }
 
     if (/^\d+\.\s+/.test(line)) {
+      flushParagraph();
       const items: string[] = [];
       while (index < lines.length && /^\d+\.\s+/.test(lines[index])) {
         items.push(lines[index].replace(/^\d+\.\s+/, ""));
@@ -91,6 +108,7 @@ function renderBlocks(markdown: string): ReactNode[] {
     }
 
     if (line.startsWith(">")) {
+      flushParagraph();
       nodes.push(
         <blockquote key={nodes.length} className="border-l-2 border-amber-400 bg-amber-50 px-4 py-2 text-amber-950">
           {inlineMarkdown(line.replace(/^>\s?/, ""))}
@@ -101,15 +119,17 @@ function renderBlocks(markdown: string): ReactNode[] {
     }
 
     if (/^---+$/.test(line.trim())) {
+      flushParagraph();
       nodes.push(<hr key={nodes.length} className="border-zinc-200" />);
       index += 1;
       continue;
     }
 
-    nodes.push(<p key={nodes.length} className="text-zinc-700">{inlineMarkdown(line)}</p>);
+    paragraph.push(line);
     index += 1;
   }
 
+  flushParagraph();
   return nodes;
 }
 
@@ -145,13 +165,36 @@ function splitTableRow(line: string) {
   return line.trim().replace(/^\||\|$/g, "").split("|").map(cell => cell.trim());
 }
 
+const INLINE_PATTERN = /(`[^`]+`|\[[^\]]+\]\([^)]+\)|\*\*[^*]+\*\*|\*[^*\n]+\*)/g;
+
+// Only allow schemes that cannot execute script. Unsafe links keep their label
+// as plain text instead of becoming an anchor.
+function safeHref(value: string): string | null {
+  const url = value.trim();
+  if (/^(https?:\/\/|mailto:)/i.test(url)) return url;
+  if (!url.startsWith("//") && /^(\/|\.\/|\.\.\/|#)/.test(url)) return url;
+  return null;
+}
+
 function inlineMarkdown(text: string): ReactNode[] {
-  return text.split(/(`[^`]+`|\*\*[^*]+\*\*)/g).filter(Boolean).map((part, index) => {
+  return text.split(INLINE_PATTERN).filter(Boolean).map((part, index) => {
     if (part.startsWith("`") && part.endsWith("`")) {
       return <code key={index} className="rounded bg-zinc-100 px-1 py-0.5 font-mono text-xs">{part.slice(1, -1)}</code>;
     }
+    if (part.startsWith("[") && part.endsWith(")")) {
+      const link = part.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+      if (link) {
+        const href = safeHref(link[2]);
+        return href
+          ? <a key={index} href={href} target="_blank" rel="noopener noreferrer" className="text-blue-700 underline decoration-blue-300 underline-offset-2">{link[1]}</a>
+          : <span key={index}>{link[1]}</span>;
+      }
+    }
     if (part.startsWith("**") && part.endsWith("**")) {
       return <strong key={index}>{part.slice(2, -2)}</strong>;
+    }
+    if (part.startsWith("*") && part.endsWith("*")) {
+      return <em key={index}>{part.slice(1, -1)}</em>;
     }
     return <span key={index}>{part}</span>;
   });

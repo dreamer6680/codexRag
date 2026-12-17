@@ -1,10 +1,22 @@
 """Vector, MQE, HyDE and hybrid retrieval with reciprocal-rank fusion."""
 from uuid import UUID
+from langchain_core.prompts import ChatPromptTemplate
 from .document_catalog import DocumentCatalog
 from .models import Citation
 from .ollama import OllamaClient
 from .settings import settings
 from .vector_store import VectorStore
+
+
+EXPAND_PROMPT = ChatPromptTemplate.from_messages([
+    ("system", "你是检索查询改写器。"),
+    ("human", "为下面的问题生成 3 个语义不同、适合知识库检索的中文查询。每行一个，只输出查询文本。\n问题：{question}"),
+])
+
+HYDE_PROMPT = ChatPromptTemplate.from_messages([
+    ("system", "你负责生成假设性检索文档。"),
+    ("human", "写一段可能回答该问题的简短知识库正文，用于向量检索，不要声称它是真实答案：\n{question}"),
+])
 
 
 class CatalogUnavailableError(RuntimeError):
@@ -36,19 +48,16 @@ class MultiStrategyRetriever:
         model, _ = await self.llm.choose_chat_model()
         if not model:
             return []
-        prompt = (
-            "为下面的问题生成 3 个语义不同、适合知识库检索的中文查询。"
-            "每行一个，只输出查询文本。\n问题：" + question
-        )
-        text = await self.llm.chat(model, "你是检索查询改写器。", prompt)
+        messages = EXPAND_PROMPT.format_messages(question=question)
+        text = await self.llm.chat(model, messages[0].content, messages[1].content)
         return [line.strip(" -0123456789.、") for line in text.splitlines() if line.strip()][:3]
 
     async def _hyde(self, question: str) -> list[str]:
         model, _ = await self.llm.choose_chat_model()
         if not model:
             return []
-        prompt = "写一段可能回答该问题的简短知识库正文，用于向量检索，不要声称它是真实答案：\n" + question
-        return [await self.llm.chat(model, "你负责生成假设性检索文档。", prompt)]
+        messages = HYDE_PROMPT.format_messages(question=question)
+        return [await self.llm.chat(model, messages[0].content, messages[1].content)]
 
     async def retrieve(
         self,
@@ -56,6 +65,7 @@ class MultiStrategyRetriever:
         owner_id: UUID,
         document_ids: list[str] | None = None,
         strategy: str | None = None,
+        knowledge_base_ids: list[str] | None = None,
     ) -> list[Citation]:
         selected = strategy or settings.retrieval_strategy
         queries = [question]
@@ -69,7 +79,9 @@ class MultiStrategyRetriever:
             pass
 
         try:
-            document_scope = self.catalog.ready_document_scopes(owner_id, document_ids)
+            document_scope = self.catalog.ready_document_scopes(
+                owner_id, document_ids, knowledge_base_ids
+            )
         except Exception as exc:
             raise CatalogUnavailableError("document catalog unavailable") from exc
         ranked_lists = [await self.store.search(query, owner_id, document_scope) for query in queries]

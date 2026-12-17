@@ -42,6 +42,14 @@ export async function POST(request: NextRequest) {
     }
     const upstreamForm = new FormData();
     upstreamForm.append("file", file, file.name);
+    const knowledgeBaseId = form.get("knowledge_base_id");
+    if (typeof knowledgeBaseId === "string" && knowledgeBaseId) {
+      upstreamForm.append("knowledge_base_id", knowledgeBaseId);
+    }
+    const relativePath = form.get("relative_path");
+    if (typeof relativePath === "string" && relativePath) {
+      upstreamForm.append("relative_path", relativePath);
+    }
     if (extractedMarkdown) {
       upstreamForm.append("extracted_markdown", extractedMarkdown);
       upstreamForm.append("parser", "pdf-inspector");

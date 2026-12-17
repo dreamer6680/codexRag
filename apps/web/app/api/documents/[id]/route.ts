@@ -18,3 +18,12 @@ export async function GET(_request: NextRequest, context: { params: Promise<{ id
     return NextResponse.json({ detail: "无法连接本地 RAG 文档详情服务" }, { status: 503 });
   }
 }
+
+export async function PATCH(request: NextRequest, context: { params: Promise<{ id: string }> }) {
+  const { id } = await context.params;
+  return ragFetch(`/rag/documents/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(await request.json().catch(() => ({}))),
+  });
+}

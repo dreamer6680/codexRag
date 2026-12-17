@@ -1,13 +1,16 @@
-"""Agentic RAG: a ReAct loop whose only variable is the plan.
+"""Agentic RAG: a LangGraph ReAct loop whose only variable is the plan.
 
-Retrieval stays a fixed tool. The loop limits are enforced in code, not in the
-prompt: models demonstrably ignore "stop when you have enough" and keep spending
-tokens. Prompt = soft guidance, budget = hard guarantee.
+Retrieval stays a fixed tool. The loop limits are enforced by graph edges, not
+by the prompt: models demonstrably ignore "stop when you have enough" and keep
+spending tokens. Prompt = soft guidance, graph routing = hard guarantee.
 """
 
 import asyncio
 import json
+from typing import TypedDict
 from uuid import UUID
+
+from langgraph.graph import END, START, StateGraph
 
 from .context import ContextBuilder
 from .evidence import policy_from_settings
@@ -22,7 +25,7 @@ SYSTEM_PROMPT = """你是本地知识库问答助手。回答前先用 search_kn
 规则：
 1. 只依据工具返回的资料回答，不使用外部知识，不编造。
 2. 资料足够回答时立即停止检索并直接给出答案，不为细节继续查。
-3. 同一检索角度最多查两次。工具提示“没有新资料”时，换一个角度或直接作答。
+3. 同一检索角度最多查两次。工具提示"没有新资料"时，换一个角度或直接作答。
 4. 答案中的每项结论都标注证据编号，例如 [2]。
 5. 资料不足以支撑答案时，直接说明知识库中没有找到相关内容。"""
 
@@ -50,6 +53,29 @@ def _render(index: int, citation: Citation) -> str:
     return f"[{index}] {' · '.join(location)}\n{' '.join(citation.excerpt.split())}"
 
 
+class AgentState(TypedDict, total=False):
+    question: str
+    owner_id: UUID
+    document_ids: list[str]
+    knowledge_base_ids: list[str]
+    strategy: str
+    prompt_history: str
+    model: str
+    model_error: str | None
+    messages: list[dict]
+    evidence: dict
+    order: list[Citation]
+    steps: list[AgentStep]
+    used: int
+    empty_streak: int
+    content: str
+    answer: str
+    queries: list[str]
+    tool_calls: list[dict]
+    note: str | None
+    response: QueryResponse
+
+
 class AgentRunner:
     def __init__(self, client: OllamaClient | None = None, tool: KnowledgeSearchTool | None = None) -> None:
         self.client = client or OllamaClient()
@@ -62,6 +88,7 @@ class AgentRunner:
         document_ids: list[str] | None = None,
         strategy: str | None = None,
         prompt_history: str = "",
+        knowledge_base_ids: list[str] | None = None,
     ) -> QueryResponse:
         model, model_error = await self.client.choose_chat_model()
         if not model:
@@ -76,29 +103,66 @@ class AgentRunner:
         system = SYSTEM_PROMPT
         if prompt_history.strip():
             system += f"\n\n对话上下文（用于理解指代，不作为证据）：\n{prompt_history.strip()}"
-        messages: list[dict] = [
-            {"role": "system", "content": system},
-            {"role": "user", "content": question},
-        ]
-        evidence: dict[tuple, Citation] = {}
-        order: list[Citation] = []
-        steps: list[AgentStep] = []
-        used = 0
-        empty_streak = 0
 
-        while True:
-            allowed = used < settings.agent_max_tool_calls
-            message = await self.client.chat_tools(model, messages, [SEARCH_TOOL] if allowed else [])
+        initial: AgentState = {
+            "question": question,
+            "owner_id": owner_id,
+            "document_ids": document_ids or [],
+            "knowledge_base_ids": knowledge_base_ids or [],
+            "strategy": strategy or "",
+            "prompt_history": prompt_history,
+            "model": model,
+            "model_error": model_error,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": question},
+            ],
+            "evidence": {},
+            "order": [],
+            "steps": [],
+            "used": 0,
+            "empty_streak": 0,
+            "content": "",
+            "answer": "",
+            "queries": [],
+            "tool_calls": [],
+            "note": None,
+        }
+        result = await self._graph().ainvoke(initial)
+        return result["response"]
+
+    def _graph(self):
+        graph = StateGraph(AgentState)
+
+        async def call_model(state: AgentState) -> dict:
+            allowed = state["used"] < settings.agent_max_tool_calls
+            message = await self.client.chat_tools(
+                state["model"], state["messages"], [SEARCH_TOOL] if allowed else []
+            )
             content = (message.get("content") or "").strip()
-            calls = (message.get("tool_calls") or [])[: max(0, settings.agent_max_tool_calls - used)]
+            calls = (message.get("tool_calls") or [])[: max(0, settings.agent_max_tool_calls - state["used"])]
+            queries = [_parse_query(call, state["question"]) for call in calls]
+            return {
+                **state,
+                "content": content,
+                "answer": content,
+                "queries": queries,
+                "tool_calls": calls,
+                "used": state["used"] + len(calls),
+                "note": None,
+            }
 
-            if not calls:
-                return await self._finish(model, messages, order, steps, content, model_error, None)
-
-            queries = [_parse_query(call, question) for call in calls]
-            used += len(calls)
+        async def run_tools(state: AgentState) -> dict:
+            queries = state["queries"]
             outcomes = await asyncio.gather(
-                *(self.tool.search(query, owner_id, document_ids, strategy) for query in queries),
+                *(self.tool.search(
+                    query,
+                    state["owner_id"],
+                    state["document_ids"] or None,
+                    state["strategy"] or None,
+                    state["knowledge_base_ids"] or None,
+                )
+                  for query in queries),
                 return_exceptions=True,
             )
 
@@ -108,10 +172,14 @@ class AgentRunner:
                 if isinstance(outcome, CatalogUnavailableError):
                     raise outcome
 
+            evidence = dict(state["evidence"])
+            order = list(state["order"])
+            messages = list(state["messages"])
             tool_messages: list[dict] = []
             new = 0
             result_budget = settings.agent_tool_result_chars
-            for outcome in outcomes:
+            round_number = len(state["steps"]) + 1
+            for index, outcome in enumerate(outcomes):
                 lines: list[str] = []
                 found = 0
                 if isinstance(outcome, BaseException):
@@ -131,37 +199,71 @@ class AgentRunner:
                     if not found:
                         lines.append("本次检索没有新资料，请换一个角度或直接作答。")
                 new += found
-                tool_messages.append(
-                    {
-                        "role": "tool",
-                        "tool_name": SEARCH_TOOL["function"]["name"],
-                        "content": "\n\n".join(lines) + f"\n\n（累计证据 {len(order)} 条）",
-                    }
-                )
+                tool_messages.append({
+                    "role": "tool",
+                    "tool_name": SEARCH_TOOL["function"]["name"],
+                    "tool_call_id": f"call_{round_number}_{index}",
+                    "content": "\n\n".join(lines) + f"\n\n（累计证据 {len(order)} 条）",
+                })
 
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": content,
-                    "tool_calls": [{"function": {"name": SEARCH_TOOL["function"]["name"], "arguments": {"query": query}}} for query in queries],
-                }
-            )
+            messages.append({
+                "role": "assistant",
+                "content": state["content"],
+                "tool_calls": [{
+                    "function": {"name": SEARCH_TOOL["function"]["name"], "arguments": {"query": query}},
+                    "id": f"call_{round_number}_{index}",
+                } for index, query in enumerate(queries)],
+            })
             messages.extend(tool_messages)
-            empty_streak = 0 if new else empty_streak + 1
-            steps.append(
-                AgentStep(
-                    round=len(steps) + 1,
-                    thought=content or None,
-                    queries=queries,
-                    new_evidence=new,
-                    evidence_total=len(order),
-                    note="no_new_evidence" if not new else None,
-                )
-            )
+
+            empty_streak = 0 if new else state["empty_streak"] + 1
+            steps = list(state["steps"])
+            steps.append(AgentStep(
+                round=round_number,
+                thought=state["content"] or None,
+                queries=queries,
+                new_evidence=new,
+                evidence_total=len(order),
+                note="no_new_evidence" if not new else None,
+            ))
             if empty_streak >= settings.agent_stop_after_empty_searches:
-                return await self._finish(model, messages, order, steps, "", model_error, "no_new_evidence")
-            if used >= settings.agent_max_tool_calls:
-                return await self._finish(model, messages, order, steps, "", model_error, "budget_exhausted")
+                note = "no_new_evidence"
+            elif state["used"] >= settings.agent_max_tool_calls:
+                note = "budget_exhausted"
+            else:
+                note = None
+            return {
+                **state,
+                "evidence": evidence,
+                "order": order,
+                "messages": messages,
+                "steps": steps,
+                "empty_streak": empty_streak,
+                "answer": "" if note else state["answer"],
+                "note": note,
+            }
+
+        async def finish(state: AgentState) -> dict:
+            response = await self._finish(
+                state["model"], state["messages"], state["order"], state["steps"],
+                state["answer"], state["model_error"], state["note"],
+            )
+            return {**state, "response": response}
+
+        def route_after_model(state: AgentState) -> str:
+            return "run_tools" if state["queries"] else "finish"
+
+        def route_after_tools(state: AgentState) -> str:
+            return "finish" if state["note"] else "call_model"
+
+        graph.add_node("call_model", call_model)
+        graph.add_node("run_tools", run_tools)
+        graph.add_node("finish", finish)
+        graph.add_edge(START, "call_model")
+        graph.add_conditional_edges("call_model", route_after_model, {"run_tools": "run_tools", "finish": "finish"})
+        graph.add_conditional_edges("run_tools", route_after_tools, {"call_model": "call_model", "finish": "finish"})
+        graph.add_edge("finish", END)
+        return graph.compile()
 
     async def _finish(
         self,

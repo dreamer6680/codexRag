@@ -17,7 +17,7 @@ def test_graph_compiles_without_state_key_collision():
 
 
 def test_retrieve_drops_low_relevance_candidates_before_evidence_gate(monkeypatch):
-    async def fake_retrieve(self, question, owner_id, document_ids=None, strategy=None):
+    async def fake_retrieve(self, question, owner_id, document_ids=None, strategy=None, knowledge_base_ids=None):
         return [
             Citation(
                 document_id="doc-1",

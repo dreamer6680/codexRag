@@ -40,6 +40,7 @@ export type ConversationListItem = {
 export type ConversationDetail = ConversationListItem & {
   summary: string;
   selected_document_ids: string[];
+  knowledge_base_ids: string[];
   messages: ChatMessage[];
 };
 

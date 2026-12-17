@@ -14,10 +14,10 @@ export function ChatSidebar({
 }: {
   conversations: ConversationListItem[];
   activeId: string | null;
-  view: "chat" | "documents" | "detail";
+  view: "chat" | "documents" | "detail" | "models";
   onNew: () => void;
   onSelect: (id: string) => void;
-  onView: (view: "chat" | "documents") => void;
+  onView: (view: "chat" | "documents" | "models") => void;
 }) {
   return <aside className="border-b bg-zinc-950 text-white lg:fixed lg:inset-y-0 lg:w-72 lg:border-b-0 lg:border-r lg:border-white/10">
     <div className="flex h-full flex-col p-4">
@@ -25,9 +25,10 @@ export function ChatSidebar({
         <span className="grid h-8 w-8 place-items-center rounded-lg bg-white text-sm text-zinc-950">知</span>知见
       </button>
       <Button type="button" onClick={onNew} className="mt-6 w-full justify-start bg-white text-zinc-950 hover:bg-zinc-200">＋ 新建聊天</Button>
-      <nav className="mt-5 grid grid-cols-2 gap-1 lg:grid-cols-1">
+      <nav className="mt-5 grid grid-cols-3 gap-1 lg:grid-cols-1">
         <button onClick={() => onView("chat")} className={`rounded-md px-3 py-2 text-left text-sm ${view === "chat" ? "bg-white/10 text-white" : "text-zinc-400 hover:bg-white/5"}`}>知识问答</button>
-        <button onClick={() => onView("documents")} className={`rounded-md px-3 py-2 text-left text-sm ${view !== "chat" ? "bg-white/10 text-white" : "text-zinc-400 hover:bg-white/5"}`}>我的文档</button>
+        <button onClick={() => onView("documents")} className={`rounded-md px-3 py-2 text-left text-sm ${view === "documents" || view === "detail" ? "bg-white/10 text-white" : "text-zinc-400 hover:bg-white/5"}`}>我的文档</button>
+        <button onClick={() => onView("models")} className={`rounded-md px-3 py-2 text-left text-sm ${view === "models" ? "bg-white/10 text-white" : "text-zinc-400 hover:bg-white/5"}`}>API 与模型</button>
       </nav>
       <div className="mt-7 hidden min-h-0 flex-1 lg:block">
         <p className="px-2 font-mono text-[10px] tracking-[.18em] text-zinc-500">CHAT HISTORY</p>

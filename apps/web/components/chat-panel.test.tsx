@@ -55,6 +55,60 @@ describe("ChatPanel evidence confidence", () => {
     act(() => root.unmount());
   });
 
+  it("renders assistant answers as Markdown instead of raw markers", () => {
+    const root = createRoot(container);
+    act(() => root.render(
+      <ChatPanel
+        messages={[{
+          ...message,
+          confidence: "none",
+          citations: [],
+          content: "## 结论\n\n- 第一点\n- 第二点\n\n**重点**和[参考](https://example.com)",
+        }]}
+        input=""
+        sending={false}
+        documents={[]}
+        selectedDocumentIds={[]}
+        filterSaving={false}
+        onInput={() => undefined}
+        onSend={() => undefined}
+        onFilter={() => undefined}
+      />,
+    ));
+
+    expect(container.querySelector("h2")?.textContent).toBe("结论");
+    expect(container.querySelectorAll("li")).toHaveLength(2);
+    expect(container.querySelector("strong")?.textContent).toBe("重点");
+    expect(container.querySelector("a")?.getAttribute("href")).toBe("https://example.com");
+    expect(container.textContent).not.toContain("## 结论");
+    act(() => root.unmount());
+  });
+
+  it("keeps user messages as literal text", () => {
+    const root = createRoot(container);
+    act(() => root.render(
+      <ChatPanel
+        messages={[{
+          ...message,
+          role: "user",
+          content: "**不要加粗**",
+        }]}
+        input=""
+        sending={false}
+        documents={[]}
+        selectedDocumentIds={[]}
+        filterSaving={false}
+        onInput={() => undefined}
+        onSend={() => undefined}
+        onFilter={() => undefined}
+      />,
+    ));
+
+    expect(container.textContent).toContain("**不要加粗**");
+    expect(container.querySelector("strong")).toBeNull();
+    act(() => root.unmount());
+  });
+
   it("shows each persisted agent round and why the loop stopped", () => {
     const root = createRoot(container);
     act(() => root.render(

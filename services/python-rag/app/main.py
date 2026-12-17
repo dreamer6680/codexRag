@@ -25,6 +25,12 @@ if __package__ in (None, ""):
     from app.chat_catalog import ChatCatalog
     from app.chat_context import ChatContextBuilder
     from app.models import ConversationDetail, ConversationListResponse, ConversationSummary, CreateConversationRequest, SendMessageRequest, SendMessageResponse, UpdateConversationRequest
+    from app.models import StartWorkflowRequest, WorkflowStartResponse, ResumeWorkflowRequest, WorkflowResultResponse
+    from app.models import CreateKnowledgeBaseRequest, KnowledgeBase, KnowledgeBaseListResponse, MoveDocumentRequest, UpdateKnowledgeBaseRequest
+    from app.models import CatalogModel, CatalogModelListResponse, ChannelDiscoveryResponse, CreateCatalogModelRequest, CreateModelChannelRequest, ModelChannel, ModelChannelListResponse, ModelSettings, TestModelChannelRequest, UpdateCatalogModelRequest, UpdateModelChannelRequest, UpdateModelSettingsRequest
+    from app.workflow import ReportWorkflow
+    from app.knowledge_base_catalog import KnowledgeBaseCatalog, KnowledgeBaseInUse, KnowledgeBaseNotFound
+    from app.model_catalog import ModelCatalog
 else:
     from .graph import run_query
     from .document_processor import DocumentProcessor
@@ -38,11 +44,54 @@ else:
     from .chat_catalog import ChatCatalog
     from .chat_context import ChatContextBuilder
     from .models import ConversationDetail, ConversationListResponse, ConversationSummary, CreateConversationRequest, SendMessageRequest, SendMessageResponse, UpdateConversationRequest
+    from .models import StartWorkflowRequest, WorkflowStartResponse, ResumeWorkflowRequest, WorkflowResultResponse
+    from .models import CreateKnowledgeBaseRequest, KnowledgeBase, KnowledgeBaseListResponse, MoveDocumentRequest, UpdateKnowledgeBaseRequest
+    from .models import CatalogModel, CatalogModelListResponse, ChannelDiscoveryResponse, CreateCatalogModelRequest, CreateModelChannelRequest, ModelChannel, ModelChannelListResponse, ModelSettings, TestModelChannelRequest, UpdateCatalogModelRequest, UpdateModelChannelRequest, UpdateModelSettingsRequest
+    from .workflow import ReportWorkflow
+    from .knowledge_base_catalog import KnowledgeBaseCatalog, KnowledgeBaseInUse, KnowledgeBaseNotFound
+    from .model_catalog import ModelCatalog
 
 app = FastAPI(title="Local RAG AI service", version="0.1.0")
 object_storage = ObjectStorage()
 document_catalog = DocumentCatalog()
 chat_catalog = ChatCatalog()
+knowledge_base_catalog = KnowledgeBaseCatalog()
+report_workflow = ReportWorkflow()
+model_catalog = ModelCatalog()
+
+
+def _resolve_knowledge_base(owner_id: UUID, knowledge_base_id: str | None) -> str | None:
+    """Resolve a requested base, falling back to the owner's default.
+
+    Uses `getattr` so lightweight test catalogs that predate knowledge bases keep
+    working; production always has the full `DocumentCatalog`.
+    """
+    if not knowledge_base_id:
+        ensure_default = getattr(document_catalog, "ensure_default_knowledge_base", None)
+        return str(ensure_default(owner_id)) if ensure_default else None
+    exists = getattr(document_catalog, "knowledge_base_exists", None)
+    if exists is not None and not exists(knowledge_base_id, owner_id):
+        raise HTTPException(404, "知识库不存在")
+    return knowledge_base_id
+
+
+def _granted_knowledge_bases(owner_id: UUID, requested: list[str]) -> list[str]:
+    """Validate explicit grants and return canonical string ids."""
+    if not requested:
+        return []
+    return [str(item) for item in knowledge_base_catalog.ensure_owned(owner_id, requested)]
+
+
+def _display_name(relative_path: str | None, fallback: str) -> str:
+    """Readable name for a folder upload, with traversal segments removed."""
+    if not relative_path:
+        return fallback
+    parts = [
+        part
+        for part in relative_path.replace("\\", "/").split("/")
+        if part and part not in {".", ".."}
+    ]
+    return ("/".join(parts) or fallback)[:255]
 
 
 @app.get("/health", response_model=list[ServiceHealth])
@@ -70,6 +119,9 @@ async def query(payload: QueryRequest, user: AuthenticatedUser = Depends(require
             not document_catalog.get(document_id, user.id)
             for document_id in payload.document_ids
         )
+        knowledge_base_ids = _granted_knowledge_bases(user.id, payload.knowledge_base_ids)
+    except KnowledgeBaseNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
     except Exception:
         return QueryResponse(
             status="unavailable",
@@ -79,13 +131,23 @@ async def query(payload: QueryRequest, user: AuthenticatedUser = Depends(require
         )
     if missing_document:
         raise HTTPException(404, "Document not found")
-    return await run_query(payload.question, user.id, payload.document_ids, payload.strategy, mode=payload.mode)
+    return await run_query(
+        payload.question,
+        user.id,
+        payload.document_ids,
+        payload.strategy,
+        mode=payload.mode,
+        knowledge_base_ids=knowledge_base_ids,
+    )
 
 
 @app.post("/rag/index")
 async def index(payload: IndexRequest, user: AuthenticatedUser = Depends(require_user)):
     document_catalog.upsert_user(user)
-    payload = payload.model_copy(update={"owner_id": user.id})
+    knowledge_base_id = _resolve_knowledge_base(user.id, payload.knowledge_base_id)
+    payload = payload.model_copy(
+        update={"owner_id": user.id, "knowledge_base_id": knowledge_base_id}
+    )
     reserved = document_catalog.reserve_index_version(
         user.id, payload.document_id, payload.document_name, payload.version
     )
@@ -106,6 +168,7 @@ async def index(payload: IndexRequest, user: AuthenticatedUser = Depends(require
             version=payload.version,
             content_type="text/markdown",
             parser="api-index",
+            knowledge_base_id=knowledge_base_id,
             page_count=len(pages) or None,
             chunk_count=count,
             original_object_key=original_key,
@@ -126,6 +189,8 @@ async def upload(
     parser: str | None = Form(default=None),
     page_count: int | None = Form(default=None),
     pdf_type: str | None = Form(default=None),
+    knowledge_base_id: str | None = Form(default=None),
+    relative_path: str | None = Form(default=None),
     user: AuthenticatedUser = Depends(require_user),
 ):
     """Parse, chunk, embed and index one user-uploaded document."""
@@ -133,6 +198,7 @@ async def upload(
     suffix = Path(filename).suffix.lower()
     if not filename or suffix not in {".pdf", ".txt", ".md"}:
         raise HTTPException(415, "当前仅支持 PDF、TXT 和 Markdown 文件")
+    document_name = _display_name(relative_path, filename)
 
     raw = await file.read()
     if not raw:
@@ -168,11 +234,14 @@ async def upload(
     document_id = str(uuid4())
     version = 1
     document_catalog.upsert_user(user)
+    knowledge_base_id = _resolve_knowledge_base(user.id, knowledge_base_id)
     original_key = f"users/{user.id}/documents/{document_id}/v{version}/original/{filename}"
     markdown_key = f"users/{user.id}/documents/{document_id}/v{version}/parsed.md"
     processor = DocumentProcessor()
-    document = processor.from_text(document_id, filename, content)
-    request = processor.to_index_request(document).model_copy(update={"owner_id": user.id})
+    document = processor.from_text(document_id, document_name, content)
+    request = processor.to_index_request(document).model_copy(
+        update={"owner_id": user.id, "knowledge_base_id": knowledge_base_id}
+    )
     try:
         object_storage.put_bytes(original_key, raw, file.content_type or "application/octet-stream")
         object_storage.put_bytes(markdown_key, content.encode("utf-8"), "text/markdown; charset=utf-8")
@@ -183,10 +252,11 @@ async def upload(
         DocumentRecord(
             owner_id=user.id,
             document_id=document_id,
-            document_name=filename,
+            document_name=document_name,
             version=version,
             content_type=file.content_type or "application/octet-stream",
             parser=parser_used,
+            knowledge_base_id=knowledge_base_id,
             page_count=page_count,
             pdf_type=pdf_type,
             chunk_count=count,
@@ -197,7 +267,7 @@ async def upload(
     )
     return UploadResponse(
         document_id=document_id,
-        document_name=filename,
+        document_name=document_name,
         version=version,
         indexed_chunks=count,
         parser=parser_used,
@@ -205,9 +275,227 @@ async def upload(
 
 
 @app.get("/rag/documents", response_model=DocumentListResponse)
-async def documents(user: AuthenticatedUser = Depends(require_user)):
+async def documents(
+    knowledge_base_id: str | None = None,
+    user: AuthenticatedUser = Depends(require_user),
+):
     document_catalog.upsert_user(user)
-    return DocumentListResponse(documents=document_catalog.list_documents(user.id))
+    return DocumentListResponse(
+        documents=document_catalog.list_documents(user.id, knowledge_base_id)
+    )
+
+
+@app.patch("/rag/documents/{document_id}", response_model=DocumentRecord)
+async def move_document(
+    document_id: str,
+    payload: MoveDocumentRequest,
+    user: AuthenticatedUser = Depends(require_user),
+):
+    """Move one owned document to another owned knowledge base."""
+    try:
+        record = document_catalog.move_document(
+            document_id, user.id, payload.knowledge_base_id
+        )
+    except (LookupError, ValueError) as exc:
+        raise HTTPException(404, str(exc)) from exc
+    if not record:
+        raise HTTPException(404, "Document not found")
+    return record
+
+
+@app.get("/rag/knowledge-bases", response_model=KnowledgeBaseListResponse)
+async def knowledge_bases(user: AuthenticatedUser = Depends(require_user)):
+    document_catalog.upsert_user(user)
+    knowledge_base_catalog.ensure_default(user.id)
+    return KnowledgeBaseListResponse(
+        knowledge_bases=knowledge_base_catalog.list(user.id)
+    )
+
+
+@app.post("/rag/knowledge-bases", response_model=KnowledgeBase, status_code=201)
+async def create_knowledge_base(
+    payload: CreateKnowledgeBaseRequest,
+    user: AuthenticatedUser = Depends(require_user),
+):
+    document_catalog.upsert_user(user)
+    try:
+        return knowledge_base_catalog.create(user.id, payload.name, payload.description)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.patch("/rag/knowledge-bases/{knowledge_base_id}", response_model=KnowledgeBase)
+async def update_knowledge_base(
+    knowledge_base_id: str,
+    payload: UpdateKnowledgeBaseRequest,
+    user: AuthenticatedUser = Depends(require_user),
+):
+    try:
+        base = knowledge_base_catalog.update(
+            knowledge_base_id, user.id, payload.name, payload.description
+        )
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not base:
+        raise HTTPException(404, "知识库不存在")
+    return base
+
+
+@app.delete("/rag/knowledge-bases/{knowledge_base_id}", status_code=204)
+async def delete_knowledge_base(
+    knowledge_base_id: str,
+    user: AuthenticatedUser = Depends(require_user),
+):
+    try:
+        deleted = knowledge_base_catalog.delete(knowledge_base_id, user.id)
+    except KnowledgeBaseInUse as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not deleted:
+        raise HTTPException(404, "知识库不存在")
+    return Response(status_code=204)
+
+
+# -- Model channels, model catalog and runtime selection -------------------
+
+
+@app.get("/rag/model-channels", response_model=ModelChannelListResponse)
+async def model_channels(user: AuthenticatedUser = Depends(require_user)):
+    return ModelChannelListResponse(channels=model_catalog.list_channels())
+
+
+@app.post("/rag/model-channels", response_model=ModelChannel, status_code=201)
+async def create_model_channel(
+    payload: CreateModelChannelRequest,
+    user: AuthenticatedUser = Depends(require_user),
+):
+    return model_catalog.create_channel(payload)
+
+
+@app.patch("/rag/model-channels/{channel_id}", response_model=ModelChannel)
+async def update_model_channel(
+    channel_id: UUID,
+    payload: UpdateModelChannelRequest,
+    user: AuthenticatedUser = Depends(require_user),
+):
+    channel = model_catalog.update_channel(channel_id, payload)
+    if not channel:
+        raise HTTPException(404, "渠道不存在")
+    return channel
+
+
+@app.delete("/rag/model-channels/{channel_id}", status_code=204)
+async def delete_model_channel(
+    channel_id: UUID,
+    user: AuthenticatedUser = Depends(require_user),
+):
+    if not model_catalog.delete_channel(channel_id):
+        raise HTTPException(404, "渠道不存在")
+    return Response(status_code=204)
+
+
+@app.post("/rag/model-channels/test", response_model=ChannelDiscoveryResponse)
+async def test_model_channel(
+    payload: TestModelChannelRequest,
+    user: AuthenticatedUser = Depends(require_user),
+):
+    try:
+        result = await model_catalog.probe_target(payload)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return ChannelDiscoveryResponse(**result.model_dump())
+
+
+@app.post("/rag/model-channels/{channel_id}/discover", response_model=ChannelDiscoveryResponse)
+async def discover_models(
+    channel_id: UUID,
+    user: AuthenticatedUser = Depends(require_user),
+):
+    try:
+        result = await model_catalog.probe_channel_by_id(channel_id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return ChannelDiscoveryResponse(**result.model_dump())
+
+
+@app.post("/rag/model-channels/{channel_id}/sync", response_model=CatalogModelListResponse)
+async def sync_models(
+    channel_id: UUID,
+    user: AuthenticatedUser = Depends(require_user),
+):
+    try:
+        models = await model_catalog.sync_models(channel_id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    return CatalogModelListResponse(models=models)
+
+
+@app.get("/rag/models", response_model=CatalogModelListResponse)
+async def catalog_models(
+    channel_id: UUID | None = None,
+    user: AuthenticatedUser = Depends(require_user),
+):
+    return CatalogModelListResponse(models=model_catalog.list_models(channel_id))
+
+
+@app.post("/rag/models", response_model=CatalogModel, status_code=201)
+async def create_catalog_model(
+    payload: CreateCatalogModelRequest,
+    user: AuthenticatedUser = Depends(require_user),
+):
+    if not model_catalog.get_channel(payload.channel_id):
+        raise HTTPException(404, "渠道不存在")
+    try:
+        return model_catalog.create_model(payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.patch("/rag/models/{model_id}", response_model=CatalogModel)
+async def update_catalog_model(
+    model_id: UUID,
+    payload: UpdateCatalogModelRequest,
+    user: AuthenticatedUser = Depends(require_user),
+):
+    model = model_catalog.update_model(model_id, payload)
+    if not model:
+        raise HTTPException(404, "模型不存在")
+    return model
+
+
+@app.delete("/rag/models/{model_id}", status_code=204)
+async def delete_catalog_model(
+    model_id: UUID,
+    user: AuthenticatedUser = Depends(require_user),
+):
+    if not model_catalog.delete_model(model_id):
+        raise HTTPException(404, "模型不存在")
+    return Response(status_code=204)
+
+
+@app.get("/rag/model-settings", response_model=ModelSettings)
+async def get_model_settings(user: AuthenticatedUser = Depends(require_user)):
+    return ModelSettings(**model_catalog.settings_payload())
+
+
+@app.patch("/rag/model-settings", response_model=ModelSettings)
+async def update_model_settings(
+    payload: UpdateModelSettingsRequest,
+    user: AuthenticatedUser = Depends(require_user),
+):
+    try:
+        return ModelSettings(**model_catalog.save_settings(payload))
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/rag/model-settings/bootstrap", response_model=ModelSettings)
+async def bootstrap_model_settings(user: AuthenticatedUser = Depends(require_user)):
+    """Import the current .env model values into editable database rows once."""
+    return ModelSettings(**model_catalog.bootstrap_from_env())
 
 
 @app.get("/rag/documents/{document_id}", response_model=DocumentDetailResponse)
@@ -266,6 +554,7 @@ async def update_conversation(
             user.id,
             payload.title,
             payload.document_ids,
+            payload.knowledge_base_ids,
         )
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from exc
@@ -300,6 +589,7 @@ async def send_message(
             before.selected_document_ids,
             retrieval_query=context.retrieval_query,
             prompt_history=context.prompt_history,
+            knowledge_base_ids=before.knowledge_base_ids,
         )
         if result.status == "unavailable":
             assistant_message = chat_catalog.fail_turn(
@@ -343,6 +633,33 @@ async def send_message(
         user_message=user_message,
         assistant_message=assistant_message,
     )
+
+
+@app.post("/rag/workflows/report", response_model=WorkflowStartResponse)
+async def start_report_workflow(payload: StartWorkflowRequest, user: AuthenticatedUser = Depends(require_user)):
+    """Draft a daily/weekly report, then pause for human feedback."""
+    conversation_id = payload.conversation_id or str(uuid4())
+    thread_id = ReportWorkflow.thread_id(user.id, conversation_id)
+    result = await report_workflow.start(
+        user.id, payload.kind, payload.period, payload.question, thread_id
+    )
+    return WorkflowStartResponse(**result)
+
+
+@app.post("/rag/workflows/{thread_id}/resume", response_model=WorkflowResultResponse)
+async def resume_report_workflow(
+    thread_id: str,
+    payload: ResumeWorkflowRequest,
+    user: AuthenticatedUser = Depends(require_user),
+):
+    """Resume a paused report workflow. Thread ids are owner-scoped."""
+    if not thread_id.startswith(f"{user.id}:"):
+        raise HTTPException(status_code=404, detail="工作流不存在")
+    try:
+        result = await report_workflow.resume(thread_id, payload.feedback)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="工作流不存在或已结束") from exc
+    return WorkflowResultResponse(**result)
 
 
 if __name__ == "__main__":

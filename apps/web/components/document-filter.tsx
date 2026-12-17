@@ -1,6 +1,6 @@
 "use client";
 
-export type FilterDocument = { document_id: string; document_name: string; status: string };
+export type FilterDocument = { document_id: string; document_name: string; status: string; knowledge_base_id?: string | null };
 
 export function DocumentFilter({ documents, selected, saving, onChange }: {
   documents: FilterDocument[];

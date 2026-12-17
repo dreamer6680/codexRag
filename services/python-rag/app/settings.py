@@ -17,6 +17,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
     ollama_base_url: str = "http://localhost:11434"
+    openai_api_key: str = ""
     chat_model: str = "gemma3:latest"
     fallback_chat_model: str = "qwen2.5:7b"
     embedding_model: str = "bge-m3"
@@ -35,6 +36,12 @@ class Settings(BaseSettings):
     agent_max_tool_calls: int = 6
     agent_tool_result_chars: int = 2000
     agent_stop_after_empty_searches: int = 2
+    # Comma-separated hostnames the generic HTTP tool may call. Empty = tool disabled.
+    agent_api_allowlist: str = ""
+    agent_api_timeout_seconds: int = 20
+    # Base URL of the project platform; its tool stays disabled until set.
+    agent_project_platform_url: str = ""
+    agent_project_platform_token: str = ""
     retrieval_strategy: str = "vector"
     retrieval_top_k: int = 12
     retrieval_score_threshold: float = 0.35

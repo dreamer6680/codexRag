@@ -81,11 +81,17 @@ class ChatCatalog:
                 WHERE conversation_id = %s AND owner_id = %s ORDER BY document_id""",
                 (conversation_id, owner_id),
             ).fetchall()
+            knowledge_base_rows = conn.execute(
+                """SELECT knowledge_base_id::text FROM conversation_knowledge_bases
+                WHERE conversation_id = %s AND owner_id = %s ORDER BY knowledge_base_id""",
+                (conversation_id, owner_id),
+            ).fetchall()
         messages = [ChatMessage(**message) for message in message_rows]
         return ConversationDetail(
             **row,
             messages=messages,
             selected_document_ids=[item["document_id"] for item in document_rows],
+            knowledge_base_ids=[item["knowledge_base_id"] for item in knowledge_base_rows],
         )
 
     def update_conversation(
@@ -94,6 +100,7 @@ class ChatCatalog:
         owner_id: UUID,
         title: str | None = None,
         document_ids: list[str] | None = None,
+        knowledge_base_ids: list[str] | None = None,
     ) -> ConversationDetail | None:
         self.ensure_schema()
         with self._connect() as conn:
@@ -126,6 +133,31 @@ class ChatCatalog:
                         """INSERT INTO conversation_documents (conversation_id, document_id, owner_id)
                         VALUES (%s, %s, %s)""",
                         (conversation_id, document_id, owner_id),
+                    )
+            if knowledge_base_ids is not None:
+                unique_bases = list(dict.fromkeys(knowledge_base_ids))
+                if unique_bases:
+                    from uuid import UUID as _UUID
+
+                    try:
+                        requested = [_UUID(str(item)) for item in unique_bases]
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError("包含无效的知识库") from exc
+                    owned = conn.execute(
+                        "SELECT id FROM knowledge_bases WHERE owner_id = %s AND id = ANY(%s)",
+                        (owner_id, requested),
+                    ).fetchall()
+                    if {row["id"] for row in owned} != set(requested):
+                        raise ValueError("包含无权访问的知识库")
+                conn.execute(
+                    "DELETE FROM conversation_knowledge_bases WHERE conversation_id = %s AND owner_id = %s",
+                    (conversation_id, owner_id),
+                )
+                for knowledge_base_id in unique_bases:
+                    conn.execute(
+                        """INSERT INTO conversation_knowledge_bases
+                        (conversation_id, knowledge_base_id, owner_id) VALUES (%s, %s, %s)""",
+                        (conversation_id, knowledge_base_id, owner_id),
                     )
         return self.get_conversation(conversation_id, owner_id)
 

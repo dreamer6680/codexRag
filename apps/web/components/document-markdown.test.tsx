@@ -19,6 +19,27 @@ describe("DocumentMarkdown", () => {
     expect(html).not.toContain("# 标题");
   });
 
+  it("renders safe inline links and keeps dangerous schemes as text", () => {
+    const html = renderToStaticMarkup(
+      <DocumentMarkdown markdown={"[官网](https://example.com) · [脚本](javascript:alert(1)) · *强调*"} />,
+    );
+
+    expect(html).toContain('href="https://example.com"');
+    expect(html).toContain('rel="noopener noreferrer"');
+    expect(html).toContain("<em>强调</em>");
+    expect(html).toContain("脚本");
+    expect(html).not.toContain("javascript:");
+  });
+
+  it("keeps soft line breaks inside one paragraph", () => {
+    const html = renderToStaticMarkup(<DocumentMarkdown markdown={"第一行\n第二行"} />);
+
+    expect(html.match(/<p/g)).toHaveLength(1);
+    expect(html).toContain("<br/>");
+    expect(html).toContain("第一行");
+    expect(html).toContain("第二行");
+  });
+
   it("escapes document HTML instead of injecting it", () => {
     const html = renderToStaticMarkup(
       <DocumentMarkdown markdown={'<img src=x onerror="alert(1)">'} />,
