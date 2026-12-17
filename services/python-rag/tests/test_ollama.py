@@ -15,6 +15,7 @@ def test_chat_model_name_without_tag_resolves_installed_latest_tag(monkeypatch):
     async def fake_tags():
         return {"gemma3:latest", "qwen2.5:7b"}
 
+    monkeypatch.setattr(client, "_catalog", lambda: None)
     monkeypatch.setattr(client, "tags", fake_tags)
     monkeypatch.setattr(settings, "chat_model", "gemma3")
     monkeypatch.setattr(settings, "fallback_chat_model", "qwen2.5:7b")

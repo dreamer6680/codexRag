@@ -1,21 +1,47 @@
 """Evidence-first LangGraph pipeline. Retrieval is intentionally injectable for tests."""
+import time
 from typing import TypedDict
 from uuid import UUID
 from langchain_core.prompts import ChatPromptTemplate
 from langgraph.graph import END, START, StateGraph
 from .agent import AgentRunner
-from .models import AgentStep, Citation, QueryResponse
+from .models import AgentStep, Citation, QueryResponse, TokenUsage, ToolInvocation
 from .ollama import OllamaClient
 from .context import ContextBuilder
 from .evidence import policy_from_settings
-from .retrieval import CatalogUnavailableError, MultiStrategyRetriever
+from .retrieval import (
+    CatalogUnavailableError,
+    MultiStrategyRetriever,
+    RetrievalReport,
+    format_retrieval_summary,
+)
 from .settings import settings
 
+MAX_TRACE_RESULT_CHARS = 4000
 
 ANSWER_PROMPT = ChatPromptTemplate.from_messages([
     ("system", "你是严格的本地知识库助手。只能根据给定证据回答；不能补充外部知识；每项结论都要标记 [编号]。"),
     ("human", "{history}{question}\n\n证据：\n{evidence}"),
 ])
+
+
+def _format_retrieve_result(citations: list[Citation], reason: str | None) -> str:
+    if not citations:
+        return f"未命中满足证据门控的资料（{reason or 'insufficient_evidence'}）"
+    blocks: list[str] = []
+    for index, citation in enumerate(citations, start=1):
+        location = [citation.document_name]
+        if citation.page is not None:
+            location.append(f"第 {citation.page} 页")
+        if citation.section:
+            location.append(citation.section)
+        location.append(f"置信度 {citation.confidence:.2f}")
+        snippet = " ".join(citation.excerpt.split())
+        blocks.append(f"[{index}] {' · '.join(location)}\n{snippet}")
+    rendered = "\n\n".join(blocks)
+    if len(rendered) > MAX_TRACE_RESULT_CHARS:
+        return rendered[: MAX_TRACE_RESULT_CHARS - 1] + "…"
+    return rendered
 
 
 class RAGState(TypedDict, total=False):
@@ -32,40 +58,131 @@ class RAGState(TypedDict, total=False):
     confidence: str
     retrieval_query: str
     prompt_history: str
+    trace: list[AgentStep]
 
 
 async def retrieve(state: RAGState) -> RAGState:
     # Low-confidence/OCR-uncertain chunks are filtered by the store before evidence gating.
+    query = state.get("retrieval_query") or state["question"]
+    selected = state.get("strategy") or settings.retrieval_strategy
+    doc_ids = list(state.get("document_ids") or [])
+    kb_ids = list(state.get("knowledge_base_ids") or [])
+    arguments = {
+        "query": query,
+        "strategy": selected,
+        "document_ids": doc_ids,
+        "knowledge_base_ids": kb_ids,
+    }
+    started = time.perf_counter()
     try:
-        candidates = await MultiStrategyRetriever().retrieve(
-            state.get("retrieval_query") or state["question"],
+        retriever = MultiStrategyRetriever()
+        candidates = await retriever.retrieve(
+            query,
             state["owner_id"],
             state.get("document_ids"),
             state.get("strategy"),
             state.get("knowledge_base_ids"),
         )
+        raw_report = getattr(retriever, "last_report", None)
+        report = raw_report if isinstance(raw_report, RetrievalReport) else None
         decision = policy_from_settings().filter(candidates, question=state["question"])
+        elapsed_ms = max(0, int((time.perf_counter() - started) * 1000))
+        result_text = _format_retrieve_result(decision.citations, decision.reason)
+        if report is not None:
+            arguments["channels"] = dict(report.channels)
+            arguments["rerank_strategy"] = report.rerank_strategy
+            arguments["rerank_model"] = report.rerank_model
+            summary = format_retrieval_summary(report)
+            if summary:
+                result_text = f"{summary}\n\n{result_text}"
+                if len(result_text) > MAX_TRACE_RESULT_CHARS:
+                    result_text = result_text[: MAX_TRACE_RESULT_CHARS - 1] + "…"
+        invocation = ToolInvocation(
+            id="rag_retrieve_1",
+            name=f"rag_retrieve ({selected})",
+            arguments=arguments,
+            result=result_text,
+            status="ok",
+            duration_ms=elapsed_ms,
+            hits=len(decision.citations),
+        )
+        step = AgentStep(
+            round=1,
+            kind="rag_retrieve",
+            title="知识库检索与证据过滤",
+            duration_ms=elapsed_ms,
+            queries=[query],
+            new_evidence=len(decision.citations),
+            evidence_total=len(decision.citations),
+            tool_calls=[invocation],
+            note=decision.reason,
+        )
         return {
             "citations": decision.citations,
             "confidence": decision.confidence,
             "reason": decision.reason,
+            "trace": [step],
         }
     except CatalogUnavailableError:
+        elapsed_ms = max(0, int((time.perf_counter() - started) * 1000))
+        invocation = ToolInvocation(
+            id="rag_retrieve_1",
+            name=f"rag_retrieve ({selected})",
+            arguments=arguments,
+            result="文档目录当前不可用。",
+            status="error",
+            duration_ms=elapsed_ms,
+            hits=0,
+        )
+        step = AgentStep(
+            round=1,
+            kind="rag_retrieve",
+            title="知识库检索与证据过滤",
+            duration_ms=elapsed_ms,
+            queries=[query],
+            new_evidence=0,
+            evidence_total=0,
+            tool_calls=[invocation],
+            note="catalog_unavailable",
+        )
         return {
             "status": "unavailable",
             "answer": "文档目录当前不可用。",
             "citations": [],
             "confidence": "none",
             "reason": "catalog_unavailable",
+            "trace": [step],
         }
     except Exception:
         # An unavailable vector database must never cause fabricated output.
+        elapsed_ms = max(0, int((time.perf_counter() - started) * 1000))
+        invocation = ToolInvocation(
+            id="rag_retrieve_1",
+            name=f"rag_retrieve ({selected})",
+            arguments=arguments,
+            result="检索服务当前不可用。",
+            status="error",
+            duration_ms=elapsed_ms,
+            hits=0,
+        )
+        step = AgentStep(
+            round=1,
+            kind="rag_retrieve",
+            title="知识库检索与证据过滤",
+            duration_ms=elapsed_ms,
+            queries=[query],
+            new_evidence=0,
+            evidence_total=0,
+            tool_calls=[invocation],
+            note="retrieval_unavailable",
+        )
         return {
             "status": "unavailable",
             "answer": "检索服务当前不可用。",
             "citations": [],
             "confidence": "none",
             "reason": "retrieval_unavailable",
+            "trace": [step],
         }
 
 
@@ -92,13 +209,27 @@ async def refuse(state: RAGState) -> RAGState:
 async def answer(state: RAGState) -> RAGState:
     # Reserve half of the configured prompt budget for ranked evidence. The
     # remaining space is shared by recent conversation, summary and output.
+    existing_trace = list(state.get("trace") or [])
     evidence, citations = ContextBuilder(max(1000, settings.context_max_chars // 2)).build(state["citations"])
     if not citations:
         return await refuse({**state, "citations": [], "reason": "empty_context"})
     client = OllamaClient()
     model, error = await client.choose_chat_model()
     if not model:
-        return {"status": "unavailable", "answer": "本地模型当前不可用。", "confidence": "none", "reason": error or "ollama_unavailable"}
+        step = AgentStep(
+            round=len(existing_trace) + 1,
+            kind="status",
+            title="本地模型不可用",
+            evidence_total=len(citations),
+            note=error or "ollama_unavailable",
+        )
+        return {
+            "status": "unavailable",
+            "answer": "本地模型当前不可用。",
+            "confidence": "none",
+            "reason": error or "ollama_unavailable",
+            "trace": [*existing_trace, step],
+        }
     confidence = policy_from_settings().confidence_for(citations)
     history = state.get("prompt_history", "").strip()
     messages = ANSWER_PROMPT.format_messages(
@@ -106,8 +237,30 @@ async def answer(state: RAGState) -> RAGState:
         question=f"当前问题：{state['question']}",
         evidence=evidence,
     )
+    started = time.perf_counter()
     text = await client.chat(model, messages[0].content, messages[1].content)
-    return {"status": "answered", "answer": text, "citations": citations, "confidence": confidence, "model": model, "reason": error}
+    elapsed_ms = max(0, int((time.perf_counter() - started) * 1000))
+    raw_usage = getattr(client, "last_usage", None)
+    usage = raw_usage if isinstance(raw_usage, TokenUsage) else None
+    step = AgentStep(
+        round=len(existing_trace) + 1,
+        kind="llm_answer",
+        title="基于证据生成回答",
+        model=str(model),
+        duration_ms=elapsed_ms,
+        evidence_total=len(citations),
+        usage=usage,
+        note=error,
+    )
+    return {
+        "status": "answered",
+        "answer": text,
+        "citations": citations,
+        "confidence": confidence,
+        "model": model,
+        "reason": error,
+        "trace": [*existing_trace, step],
+    }
 
 
 def build_graph():
@@ -161,6 +314,7 @@ async def _run_pipeline(
         model=result.get("model"),
         reason=result.get("reason"),
         mode="pipeline",
+        trace=result.get("trace", []),
     )
 
 
@@ -203,5 +357,13 @@ async def run_query(
             prompt_history,
             knowledge_base_ids,
         )
-        result.trace = [AgentStep(round=0, note="pipeline_fallback")]
+        result.trace = [
+            AgentStep(
+                round=0,
+                kind="status",
+                title="Agent 异常，已降级为 RAG 流程",
+                note="pipeline_fallback",
+            ),
+            *result.trace,
+        ]
         return result

@@ -9,6 +9,8 @@ need to know which framework is behind them.
 """
 
 import json
+import time
+from typing import Any
 
 import httpx
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -19,12 +21,91 @@ from langchain_ollama import ChatOllama, OllamaEmbeddings
 
 from .channel_probe import normalize_ollama_base
 from .model_ref import ModelRef
+from .models import TokenUsage
 from .settings import settings
 
 SUMMARY_PROMPT = ChatPromptTemplate.from_messages([
     ("system", "{instruction}"),
     ("human", "{transcript}"),
 ])
+
+
+def _is_cjk(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        0x4E00 <= code <= 0x9FFF
+        or 0x3400 <= code <= 0x4DBF
+        or 0x3000 <= code <= 0x303F
+        or 0xFF00 <= code <= 0xFFEF
+        or 0x3040 <= code <= 0x30FF
+        or 0xAC00 <= code <= 0xD7AF
+    )
+
+
+def estimate_tokens(text: str) -> int:
+    """Estimate token count for mixed CJK/ASCII text when a provider omits usage."""
+    if not text or not text.strip():
+        return 0
+    cjk_chars = 0
+    other_chars = 0
+    for ch in text:
+        if _is_cjk(ch):
+            cjk_chars += 1
+        elif not ch.isspace():
+            other_chars += 1
+    return max(1, cjk_chars + (other_chars + 3) // 4)
+
+
+def _non_negative_int(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return max(0, int(value))
+
+
+def extract_token_usage(ai_message: AIMessage, input_text: str, output_text: str) -> TokenUsage:
+    """Extract measured token usage from LangChain/OpenAI/Ollama metadata, or estimate."""
+    usage_meta = getattr(ai_message, "usage_metadata", None)
+    if isinstance(usage_meta, dict):
+        inp = _non_negative_int(usage_meta.get("input_tokens"))
+        out = _non_negative_int(usage_meta.get("output_tokens"))
+        total = _non_negative_int(usage_meta.get("total_tokens")) or (inp + out)
+        if total > 0:
+            return TokenUsage(input_tokens=inp, output_tokens=out, total_tokens=total, estimated=False)
+
+    response_meta = getattr(ai_message, "response_metadata", None)
+    if isinstance(response_meta, dict):
+        token_usage = response_meta.get("token_usage")
+        if isinstance(token_usage, dict):
+            inp = _non_negative_int(token_usage.get("prompt_tokens") or token_usage.get("input_tokens"))
+            out = _non_negative_int(token_usage.get("completion_tokens") or token_usage.get("output_tokens"))
+            total = _non_negative_int(token_usage.get("total_tokens")) or (inp + out)
+            if total > 0:
+                return TokenUsage(input_tokens=inp, output_tokens=out, total_tokens=total, estimated=False)
+
+        inp = _non_negative_int(response_meta.get("prompt_eval_count"))
+        out = _non_negative_int(response_meta.get("eval_count"))
+        total = inp + out
+        if total > 0:
+            return TokenUsage(input_tokens=inp, output_tokens=out, total_tokens=total, estimated=False)
+
+    est_in = estimate_tokens(input_text)
+    est_out = estimate_tokens(output_text)
+    if est_in > 0 or est_out > 0:
+        return TokenUsage(input_tokens=est_in, output_tokens=est_out, total_tokens=est_in + est_out, estimated=True)
+    return TokenUsage()
+
+
+def _serialize_input_for_estimate(messages: list[dict], tools: list[dict]) -> str:
+    parts: list[str] = []
+    for item in messages:
+        content = item.get("content")
+        if content:
+            parts.append(str(content))
+        if item.get("tool_calls"):
+            parts.append(json.dumps(item["tool_calls"], ensure_ascii=False))
+    if tools:
+        parts.append(json.dumps(tools, ensure_ascii=False))
+    return "\n".join(parts)
 
 
 def _ollama_auth_kwargs(ref: str | ModelRef | None) -> dict:
@@ -36,6 +117,8 @@ def _ollama_auth_kwargs(ref: str | ModelRef | None) -> dict:
 class OllamaClient:
     def __init__(self) -> None:
         self.base_url = normalize_ollama_base(settings.ollama_base_url)
+        self.last_usage: TokenUsage | None = None
+        self.last_duration_ms: int = 0
 
     # -- model discovery (Ollama REST, no LangChain equivalent) -------------
 
@@ -141,25 +224,44 @@ class OllamaClient:
     # -- generation ---------------------------------------------------------
 
     async def chat(self, model: str, system: str, prompt: str) -> str:
-        chain = (
-            ChatPromptTemplate.from_messages([("system", "{system}"), ("human", "{prompt}")])
-            | self.chat_model(model)
-            | StrOutputParser()
-        )
-        return await chain.ainvoke({"system": system, "prompt": prompt})
+        messages = ChatPromptTemplate.from_messages(
+            [("system", "{system}"), ("human", "{prompt}")]
+        ).format_messages(system=system, prompt=prompt)
+        started = time.perf_counter()
+        result: AIMessage = await self.chat_model(model).ainvoke(messages)
+        elapsed_ms = max(0, int((time.perf_counter() - started) * 1000))
+        content = result.content if isinstance(result.content, str) else str(result.content)
+        self.last_usage = extract_token_usage(result, f"{system}\n{prompt}", content)
+        self.last_duration_ms = elapsed_ms
+        return content
 
     async def chat_tools(self, model: str, messages: list[dict], tools: list[dict]) -> dict:
         """One stateless tool-capable turn, in the same dict shape as before."""
         bound = self.chat_model(model).bind_tools(tools) if tools else self.chat_model(model)
+        started = time.perf_counter()
         result: AIMessage = await bound.ainvoke(_to_langchain_messages(messages))
+        elapsed_ms = max(0, int((time.perf_counter() - started) * 1000))
         calls = []
         for call in result.tool_calls or []:
             calls.append({
                 "function": {"name": call.get("name", ""), "arguments": call.get("args", {})},
                 "id": call.get("id"),
             })
-        content = result.content
-        return {"content": content if isinstance(content, str) else "", "tool_calls": calls}
+        content = result.content if isinstance(result.content, str) else ""
+        input_text = _serialize_input_for_estimate(messages, tools)
+        output_parts = [content] if content else []
+        if calls:
+            output_parts.append(json.dumps(calls, ensure_ascii=False))
+        output_text = "\n".join(output_parts)
+        usage = extract_token_usage(result, input_text, output_text)
+        self.last_usage = usage
+        self.last_duration_ms = elapsed_ms
+        return {
+            "content": content,
+            "tool_calls": calls,
+            "usage": usage.model_dump(),
+            "duration_ms": elapsed_ms,
+        }
 
     async def summarize_conversation(self, existing_summary: str, transcript: str) -> str | None:
         model, _ = await self.choose_chat_model()

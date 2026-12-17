@@ -7,18 +7,26 @@ spending tokens. Prompt = soft guidance, graph routing = hard guarantee.
 
 import asyncio
 import json
-from typing import TypedDict
+import time
+from typing import Any, TypedDict
 from uuid import UUID
 
 from langgraph.graph import END, START, StateGraph
 
 from .context import ContextBuilder
 from .evidence import policy_from_settings
-from .models import AgentStep, Citation, QueryResponse
+from .models import AgentStep, Citation, QueryResponse, TokenUsage, ToolInvocation
 from .ollama import OllamaClient
-from .retrieval import CatalogUnavailableError, citation_key
+from .retrieval import (
+    CatalogUnavailableError,
+    RetrievalReport,
+    citation_key,
+    format_retrieval_summary,
+)
 from .settings import settings
 from .tools import SEARCH_TOOL, KnowledgeSearchTool
+
+MAX_TOOL_RESULT_TRACE_CHARS = 4000
 
 SYSTEM_PROMPT = """你是本地知识库问答助手。回答前先用 search_knowledge 检索资料，再依据资料作答。
 
@@ -32,7 +40,7 @@ SYSTEM_PROMPT = """你是本地知识库问答助手。回答前先用 search_kn
 FINAL_PROMPT = "检索阶段已结束。请只依据以上已获得的资料直接作答，不要再调用工具。"
 
 
-def _parse_query(call: dict, fallback: str) -> str:
+def _raw_arguments(call: dict) -> dict[str, Any]:
     function = call.get("function") or {}
     arguments = function.get("arguments")
     if isinstance(arguments, str):
@@ -40,8 +48,47 @@ def _parse_query(call: dict, fallback: str) -> str:
             arguments = json.loads(arguments)
         except ValueError:
             arguments = {"query": arguments}
-    query = (arguments or {}).get("query") if isinstance(arguments, dict) else None
+    return dict(arguments) if isinstance(arguments, dict) else {}
+
+
+def _parse_query(call: dict, fallback: str) -> str:
+    query = _raw_arguments(call).get("query")
     return " ".join(str(query or "").split())[:400] or fallback
+
+
+def _parse_arguments(call: dict, query: str) -> dict[str, Any]:
+    parsed = _raw_arguments(call)
+    parsed["query"] = query
+    return parsed
+
+
+def _parse_tool_name(call: dict) -> str:
+    function = call.get("function") or {}
+    name = function.get("name")
+    return str(name).strip() if name else SEARCH_TOOL["function"]["name"]
+
+
+def _parse_usage(raw: Any) -> TokenUsage | None:
+    if isinstance(raw, TokenUsage):
+        return raw
+    if isinstance(raw, dict):
+        try:
+            return TokenUsage.model_validate(raw)
+        except Exception:
+            return None
+    return None
+
+
+def _parse_duration_ms(raw: Any) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return 0
+    return max(0, int(raw))
+
+
+def _truncate_trace(text: str, limit: int = MAX_TOOL_RESULT_TRACE_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)] + "…"
 
 
 def _render(index: int, citation: Citation) -> str:
@@ -72,6 +119,8 @@ class AgentState(TypedDict, total=False):
     answer: str
     queries: list[str]
     tool_calls: list[dict]
+    last_usage: TokenUsage | None
+    last_duration_ms: int
     note: str | None
     response: QueryResponse
 
@@ -126,6 +175,8 @@ class AgentRunner:
             "answer": "",
             "queries": [],
             "tool_calls": [],
+            "last_usage": None,
+            "last_duration_ms": 0,
             "note": None,
         }
         result = await self._graph().ainvoke(initial)
@@ -148,27 +199,41 @@ class AgentRunner:
                 "answer": content,
                 "queries": queries,
                 "tool_calls": calls,
+                "last_usage": _parse_usage(message.get("usage")),
+                "last_duration_ms": _parse_duration_ms(message.get("duration_ms")),
                 "used": state["used"] + len(calls),
                 "note": None,
             }
 
         async def run_tools(state: AgentState) -> dict:
             queries = state["queries"]
-            outcomes = await asyncio.gather(
-                *(self.tool.search(
-                    query,
-                    state["owner_id"],
-                    state["document_ids"] or None,
-                    state["strategy"] or None,
-                    state["knowledge_base_ids"] or None,
-                )
-                  for query in queries),
-                return_exceptions=True,
-            )
+
+            async def _timed_search(query: str) -> tuple[Any, int, RetrievalReport | None]:
+                started = time.perf_counter()
+                report: RetrievalReport | None = None
+                try:
+                    outcome = await self.tool.search(
+                        query,
+                        state["owner_id"],
+                        state["document_ids"] or None,
+                        state["strategy"] or None,
+                        state["knowledge_base_ids"] or None,
+                    )
+                    raw_report = getattr(self.tool, "last_report", None)
+                    if isinstance(raw_report, RetrievalReport):
+                        report = raw_report
+                except BaseException as exc:
+                    outcome = exc
+                elapsed_ms = max(0, int((time.perf_counter() - started) * 1000))
+                return outcome, elapsed_ms, report
+
+            tools_started = time.perf_counter()
+            timed_outcomes = await asyncio.gather(*(_timed_search(query) for query in queries))
+            tools_ms = max(0, int((time.perf_counter() - tools_started) * 1000))
 
             # The catalog being down is an outage, not "no results". Never let the
             # model paper over it with an answer of its own.
-            for outcome in outcomes:
+            for outcome, _, _ in timed_outcomes:
                 if isinstance(outcome, CatalogUnavailableError):
                     raise outcome
 
@@ -176,13 +241,21 @@ class AgentRunner:
             order = list(state["order"])
             messages = list(state["messages"])
             tool_messages: list[dict] = []
+            invocations: list[ToolInvocation] = []
+            raw_calls = state.get("tool_calls") or []
             new = 0
             result_budget = settings.agent_tool_result_chars
             round_number = len(state["steps"]) + 1
-            for index, outcome in enumerate(outcomes):
+            for index, (outcome, tool_duration_ms, report) in enumerate(timed_outcomes):
+                raw_call = raw_calls[index] if index < len(raw_calls) else {}
+                tool_name = _parse_tool_name(raw_call)
+                call_id = f"call_{round_number}_{index}"
+                invocation_id = str(raw_call.get("id") or call_id)
+                tool_args = _parse_arguments(raw_call, queries[index])
                 lines: list[str] = []
                 found = 0
-                if isinstance(outcome, BaseException):
+                is_error = isinstance(outcome, BaseException)
+                if is_error:
                     lines.append("检索失败，请换一个检索角度重试。")
                 else:
                     for citation in outcome:
@@ -199,18 +272,40 @@ class AgentRunner:
                     if not found:
                         lines.append("本次检索没有新资料，请换一个角度或直接作答。")
                 new += found
+                tool_content = "\n\n".join(lines) + f"\n\n（累计证据 {len(order)} 条）"
+                trace_result = tool_content
+                if report is not None and not is_error:
+                    tool_args["retrieval"] = {
+                        "strategy": report.strategy,
+                        "channels": dict(report.channels),
+                        "fused_candidates": report.fused_candidates,
+                        "rerank_strategy": report.rerank_strategy,
+                        "rerank_model": report.rerank_model,
+                    }
+                    summary = format_retrieval_summary(report)
+                    if summary:
+                        trace_result = f"{summary}\n\n{tool_content}"
                 tool_messages.append({
                     "role": "tool",
-                    "tool_name": SEARCH_TOOL["function"]["name"],
-                    "tool_call_id": f"call_{round_number}_{index}",
-                    "content": "\n\n".join(lines) + f"\n\n（累计证据 {len(order)} 条）",
+                    "tool_name": tool_name,
+                    "tool_call_id": call_id,
+                    "content": tool_content,
                 })
+                invocations.append(ToolInvocation(
+                    id=invocation_id,
+                    name=tool_name,
+                    arguments=tool_args,
+                    result=_truncate_trace(trace_result),
+                    status="error" if is_error else "ok",
+                    duration_ms=tool_duration_ms,
+                    hits=found,
+                ))
 
             messages.append({
                 "role": "assistant",
                 "content": state["content"],
                 "tool_calls": [{
-                    "function": {"name": SEARCH_TOOL["function"]["name"], "arguments": {"query": query}},
+                    "function": {"name": invocations[index].name, "arguments": {"query": query}},
                     "id": f"call_{round_number}_{index}",
                 } for index, query in enumerate(queries)],
             })
@@ -218,12 +313,20 @@ class AgentRunner:
 
             empty_streak = 0 if new else state["empty_streak"] + 1
             steps = list(state["steps"])
+            llm_ms = state.get("last_duration_ms") or 0
+            llm_usage = state.get("last_usage")
             steps.append(AgentStep(
                 round=round_number,
+                kind="agent_round",
+                title=f"第 {round_number} 轮思考与检索",
+                model=str(state["model"]),
+                duration_ms=llm_ms + tools_ms,
                 thought=state["content"] or None,
                 queries=queries,
                 new_evidence=new,
                 evidence_total=len(order),
+                usage=llm_usage,
+                tool_calls=invocations,
                 note="no_new_evidence" if not new else None,
             ))
             if empty_streak >= settings.agent_stop_after_empty_searches:
@@ -239,14 +342,23 @@ class AgentRunner:
                 "messages": messages,
                 "steps": steps,
                 "empty_streak": empty_streak,
+                "last_usage": None,
+                "last_duration_ms": 0,
                 "answer": "" if note else state["answer"],
                 "note": note,
             }
 
         async def finish(state: AgentState) -> dict:
             response = await self._finish(
-                state["model"], state["messages"], state["order"], state["steps"],
-                state["answer"], state["model_error"], state["note"],
+                state["model"],
+                state["messages"],
+                state["order"],
+                state["steps"],
+                state["answer"],
+                state["model_error"],
+                state["note"],
+                state.get("last_usage"),
+                state.get("last_duration_ms") or 0,
             )
             return {**state, "response": response}
 
@@ -274,11 +386,30 @@ class AgentRunner:
         answer: str,
         model_error: str | None,
         note: str | None,
+        last_usage: TokenUsage | None = None,
+        last_duration_ms: int = 0,
     ) -> QueryResponse:
         trace = list(steps)
-        if note:
-            trace.append(AgentStep(round=len(steps) + 1, note=note))
         if not order:
+            if note:
+                trace.append(AgentStep(
+                    round=len(steps) + 1,
+                    kind="status",
+                    title="停止检索",
+                    model=str(model),
+                    evidence_total=0,
+                    note=note,
+                ))
+            elif last_usage is not None:
+                trace.append(AgentStep(
+                    round=len(steps) + 1,
+                    kind="llm_answer",
+                    title="生成最终回答",
+                    model=str(model),
+                    duration_ms=last_duration_ms,
+                    usage=last_usage,
+                    evidence_total=0,
+                ))
             return QueryResponse(
                 status="refused",
                 answer="现有知识库中没有足以支持该问题的可靠证据，因此我不能确认答案。",
@@ -287,9 +418,27 @@ class AgentRunner:
                 mode="agent",
                 trace=trace,
             )
+
+        final_usage = last_usage
+        final_duration_ms = last_duration_ms
         if not answer:
-            message = await self.client.chat_tools(model, messages + [{"role": "user", "content": FINAL_PROMPT}], [])
+            message = await self.client.chat_tools(
+                model, messages + [{"role": "user", "content": FINAL_PROMPT}], []
+            )
             answer = (message.get("content") or "").strip()
+            final_usage = _parse_usage(message.get("usage"))
+            final_duration_ms = _parse_duration_ms(message.get("duration_ms"))
+
+        trace.append(AgentStep(
+            round=len(steps) + 1,
+            kind="llm_answer",
+            title="生成最终回答",
+            model=str(model),
+            duration_ms=final_duration_ms,
+            usage=final_usage,
+            evidence_total=len(order),
+            note=note,
+        ))
         if not answer:
             return QueryResponse(
                 status="refused",

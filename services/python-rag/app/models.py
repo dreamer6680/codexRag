@@ -16,14 +16,37 @@ class Citation(BaseModel):
     confidence: float = Field(ge=0, le=1)
 
 
+class TokenUsage(BaseModel):
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    estimated: bool = False
+
+
+class ToolInvocation(BaseModel):
+    id: str = ""
+    name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    result: str = ""
+    status: Literal["ok", "error"] = "ok"
+    duration_ms: int = 0
+    hits: int = 0
+
+
 class AgentStep(BaseModel):
-    """One observable round of the ReAct loop, persisted for later inspection."""
+    """One observable step of the Agent loop or RAG pipeline, persisted for later inspection."""
 
     round: int
+    kind: Literal["agent_round", "rag_retrieve", "llm_answer", "status"] = "agent_round"
+    title: str | None = None
+    model: str | None = None
+    duration_ms: int = 0
     thought: str | None = None
     queries: list[str] = Field(default_factory=list)
     new_evidence: int = 0
     evidence_total: int = 0
+    usage: TokenUsage | None = None
+    tool_calls: list[ToolInvocation] = Field(default_factory=list)
     note: str | None = None
 
 
@@ -33,7 +56,7 @@ class QueryRequest(BaseModel):
     # Empty means "every knowledge base the caller owns".
     knowledge_base_ids: list[str] = Field(default_factory=list)
     conversation_id: str | None = None
-    strategy: Literal["vector", "mqe", "hyde", "hybrid"] | None = None
+    strategy: Literal["vector", "keyword", "mqe", "hyde", "hybrid"] | None = None
     mode: Literal["pipeline", "agent"] | None = None
 
 
