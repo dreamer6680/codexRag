@@ -17,6 +17,7 @@ from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_ollama import ChatOllama, OllamaEmbeddings
 
+from .channel_probe import normalize_ollama_base
 from .model_ref import ModelRef
 from .settings import settings
 
@@ -26,16 +27,23 @@ SUMMARY_PROMPT = ChatPromptTemplate.from_messages([
 ])
 
 
+def _ollama_auth_kwargs(ref: str | ModelRef | None) -> dict:
+    if isinstance(ref, ModelRef) and ref.provider == "ollama" and ref.api_key.strip():
+        return {"client_kwargs": {"headers": {"Authorization": f"Bearer {ref.api_key.strip()}"}}}
+    return {}
+
+
 class OllamaClient:
     def __init__(self) -> None:
-        self.base_url = settings.ollama_base_url.rstrip("/")
+        self.base_url = normalize_ollama_base(settings.ollama_base_url)
 
     # -- model discovery (Ollama REST, no LangChain equivalent) -------------
 
-    async def tags(self, base_url: str | None = None) -> set[str]:
-        url = (base_url or self.base_url).rstrip("/")
+    async def tags(self, base_url: str | None = None, api_key: str = "") -> set[str]:
+        url = normalize_ollama_base(base_url or self.base_url)
+        headers = {"Authorization": f"Bearer {api_key.strip()}"} if api_key.strip() else {}
         async with httpx.AsyncClient(timeout=8) as client:
-            response = await client.get(f"{url}/api/tags")
+            response = await client.get(f"{url}/api/tags", headers=headers)
             response.raise_for_status()
             return {model["name"] for model in response.json().get("models", [])}
 
@@ -54,36 +62,35 @@ class OllamaClient:
         except Exception:
             return None
 
+    async def _resolve_ref(self, ref: ModelRef) -> tuple[ModelRef | None, str | None]:
+        if ref.provider != "ollama":
+            return ref, None
+        try:
+            models = await self.tags(ref.base_url, ref.api_key)
+        except httpx.HTTPError as exc:
+            return None, f"模型渠道不可用：{exc}"
+        resolved = self._resolve_model(ref.model_id, models)
+        if resolved:
+            return ref.with_model_id(resolved), None
+        return None, f"未找到模型：{ref.model_id}（渠道 {ref.base_url}）"
+
     async def choose_chat_model(self) -> tuple[str | None, str | None]:
         catalog = self._catalog()
         ref = catalog.active_ref("chat") if catalog else None
         if ref is None:
             return await self._env_choose_chat_model()
 
-        if ref.provider != "ollama":
-            return ref, None
-
-        try:
-            models = await self.tags(ref.base_url)
-        except httpx.HTTPError as exc:
-            return None, f"模型渠道不可用：{exc}"
-
-        resolved = self._resolve_model(ref.model_id, models)
-        if resolved:
-            return ref.with_model_id(resolved), None
+        chosen, primary_error = await self._resolve_ref(ref)
+        if chosen is not None:
+            return chosen, None
 
         fallback = catalog.active_ref("fallback_chat") if catalog else None
-        if fallback and fallback.provider != "ollama":
-            return fallback, f"未找到 {ref.model_id}，已降级到 {fallback.model_id}"
-        if fallback:
-            try:
-                fallback_models = await self.tags(fallback.base_url)
-            except httpx.HTTPError:
-                fallback_models = set()
-            resolved_fallback = self._resolve_model(fallback.model_id, fallback_models)
-            if resolved_fallback:
-                return fallback.with_model_id(resolved_fallback), f"未找到 {ref.model_id}，已降级到 {resolved_fallback}"
-        return None, f"未找到模型：{ref.model_id}（渠道 {ref.base_url}）"
+        if fallback is not None:
+            fallback_chosen, _ = await self._resolve_ref(fallback)
+            if fallback_chosen is not None:
+                return fallback_chosen, f"{primary_error}，已降级到 {fallback_chosen.model_id}"
+
+        return None, primary_error
 
     async def _env_choose_chat_model(self) -> tuple[str | None, str | None]:
         try:
@@ -112,8 +119,8 @@ class OllamaClient:
                 timeout=120,
                 max_retries=1,
             )
-        base_url = model.base_url if isinstance(model, ModelRef) else self.base_url
-        return ChatOllama(model=str(model), base_url=base_url, temperature=0)
+        base_url = normalize_ollama_base(model.base_url if isinstance(model, ModelRef) else self.base_url)
+        return ChatOllama(model=str(model), base_url=base_url, temperature=0, **_ollama_auth_kwargs(model))
 
     def embeddings(self):
         catalog = self._catalog()
@@ -128,8 +135,8 @@ class OllamaClient:
                 check_embedding_ctx_length=False,
             )
         model = ref.model_id if ref else settings.embedding_model
-        base_url = ref.base_url if ref else self.base_url
-        return OllamaEmbeddings(model=model, base_url=base_url)
+        base_url = normalize_ollama_base(ref.base_url if ref else self.base_url)
+        return OllamaEmbeddings(model=model, base_url=base_url, **_ollama_auth_kwargs(ref))
 
     # -- generation ---------------------------------------------------------
 

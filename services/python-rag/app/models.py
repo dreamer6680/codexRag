@@ -142,6 +142,8 @@ class TestModelChannelRequest(BaseModel):
     base_url: str = Field(min_length=1, max_length=500)
     api_key: str = Field(default="", max_length=2000)
     channel_id: UUID | None = None
+    model_id: str | None = Field(default=None, max_length=300)
+    capability: Literal["auto", "chat", "embedding", "rerank"] = "auto"
 
     @field_validator("base_url")
     @classmethod

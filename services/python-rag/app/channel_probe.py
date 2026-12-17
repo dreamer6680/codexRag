@@ -19,6 +19,8 @@ class ChannelTarget(BaseModel):
     provider: Literal["ollama", "openai_compatible"]
     base_url: str
     api_key: str = ""
+    model_id: str | None = None
+    capability: Literal["auto", "chat", "embedding", "rerank"] = "auto"
 
 
 class DiscoveredModel(BaseModel):
@@ -66,6 +68,11 @@ def guess_capabilities(model_id: str) -> tuple[bool, bool, bool]:
     return True, False, False
 
 
+def _auth_headers(api_key: str) -> dict[str, str]:
+    clean = api_key.strip()
+    return {"Authorization": f"Bearer {clean}"} if clean else {}
+
+
 def build_probe_request(target: ChannelTarget) -> tuple[str, dict[str, str]]:
     if target.provider == "ollama":
         endpoint = f"{normalize_ollama_base(target.base_url)}/api/tags"
@@ -74,11 +81,83 @@ def build_probe_request(target: ChannelTarget) -> tuple[str, dict[str, str]]:
     else:
         raise ValueError(f"不支持的渠道类型：{target.provider}")
 
-    headers: dict[str, str] = {}
-    api_key = target.api_key.strip()
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    return endpoint, headers
+    return endpoint, _auth_headers(target.api_key)
+
+
+def _effective_openai_capability(
+    model_id: str,
+    capability: Literal["auto", "chat", "embedding", "rerank"],
+) -> Literal["chat", "embedding", "rerank"]:
+    if capability != "auto":
+        return capability
+    return "embedding" if guess_capabilities(model_id)[1] else "chat"
+
+
+def _build_model_probe_request(
+    target: ChannelTarget,
+    model_id: str,
+) -> tuple[str, dict[str, str], dict[str, Any]]:
+    headers = _auth_headers(target.api_key)
+    if target.provider == "ollama":
+        endpoint = f"{normalize_ollama_base(target.base_url)}/api/show"
+        return endpoint, headers, {"name": model_id}
+    if target.provider == "openai_compatible":
+        effective = _effective_openai_capability(model_id, target.capability)
+        base = normalize_openai_base(target.base_url)
+        if effective == "embedding":
+            return f"{base}/embeddings", headers, {"model": model_id, "input": "ping"}
+        return (
+            f"{base}/chat/completions",
+            headers,
+            {
+                "model": model_id,
+                "messages": [{"role": "user", "content": "ping"}],
+                "max_tokens": 1,
+            },
+        )
+    raise ValueError(f"不支持的渠道类型：{target.provider}")
+
+
+def _parse_model_probe_payload(
+    target: ChannelTarget,
+    model_id: str,
+    data: Any,
+) -> DiscoveredModel:
+    if not isinstance(data, dict):
+        raise TypeError("响应体必须是 JSON 对象")
+
+    if target.provider == "ollama":
+        details = data.get("details")
+        if not isinstance(details, dict):
+            details = {}
+        family = details.get("family") if isinstance(details.get("family"), str) else ""
+        parameter_size = (
+            details.get("parameter_size")
+            if isinstance(details.get("parameter_size"), str)
+            else ""
+        )
+        chat, embedding, rerank = guess_capabilities(model_id)
+        return DiscoveredModel(
+            model_id=model_id,
+            family=family,
+            parameter_size=parameter_size,
+            chat=chat,
+            embedding=embedding,
+            rerank=rerank,
+        )
+
+    if target.capability == "auto":
+        chat, embedding, rerank = guess_capabilities(model_id)
+    else:
+        chat = target.capability == "chat"
+        embedding = target.capability == "embedding"
+        rerank = target.capability == "rerank"
+    return DiscoveredModel(
+        model_id=model_id,
+        chat=chat,
+        embedding=embedding,
+        rerank=rerank,
+    )
 
 
 def parse_probe_payload(
@@ -154,10 +233,19 @@ def parse_probe_payload(
     return [by_id[model_id] for model_id in sorted(by_id)]
 
 
-def _http_status_detail(status_code: int | None) -> str:
+def _http_status_detail(
+    status_code: int | None,
+    *,
+    provider: Literal["ollama", "openai_compatible"] | None = None,
+    model_id: str = "",
+) -> str:
     if status_code in (401, 403):
         return f"认证失败（HTTP {status_code}），请检查 API Key"
     if status_code == 404:
+        if model_id and provider == "ollama":
+            return f"未在 Ollama 中找到模型「{model_id}」，请先执行 ollama pull {model_id}"
+        if model_id:
+            return f"模型「{model_id}」不存在或接口路径不支持（HTTP 404）"
         return "接口路径不存在（HTTP 404），请检查接口地址或渠道类型"
     if status_code is not None:
         return f"服务返回异常状态（HTTP {status_code}）"
@@ -170,7 +258,12 @@ async def probe_channel(
     timeout: float = 10.0,
     client_factory=httpx.AsyncClient,
 ) -> ChannelProbeResult:
-    endpoint, headers = build_probe_request(target)
+    model_id = (target.model_id or "").strip()
+    if model_id:
+        endpoint, headers, payload = _build_model_probe_request(target, model_id)
+    else:
+        endpoint, headers = build_probe_request(target)
+        payload = None
     start = time.perf_counter()
 
     def elapsed_ms() -> int:
@@ -179,11 +272,17 @@ async def probe_channel(
     status_code: int | None = None
     try:
         async with client_factory(timeout=timeout) as client:
-            response = await client.get(endpoint, headers=headers)
+            if payload is not None:
+                response = await client.post(endpoint, headers=headers, json=payload)
+            else:
+                response = await client.get(endpoint, headers=headers)
             response.raise_for_status()
             status_code = getattr(response, "status_code", 200)
             data = response.json()
-        discovered = parse_probe_payload(target.provider, data)
+        if model_id:
+            discovered = [_parse_model_probe_payload(target, model_id, data)]
+        else:
+            discovered = parse_probe_payload(target.provider, data)
         return ChannelProbeResult(
             reachable=True,
             latency_ms=elapsed_ms(),
@@ -202,7 +301,7 @@ async def probe_channel(
             status_code=code,
             models=[],
             discovered=[],
-            detail=_http_status_detail(code),
+            detail=_http_status_detail(code, provider=target.provider, model_id=model_id),
         )
     except httpx.TimeoutException:
         return ChannelProbeResult(
