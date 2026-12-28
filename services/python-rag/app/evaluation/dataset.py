@@ -11,6 +11,12 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+from .runner import (
+    build_item_diagnosis,
+    extract_thinking_text,
+    normalize_citation_dict,
+    normalize_trace_step,
+)
 from .textnorm import missing_variants, normalize
 
 VALID_TUNING_TYPES = {"事实", "同义改写", "关键词", "多轮追问", "无法回答"}
@@ -879,11 +885,14 @@ class EvaluationCatalog:
             ).fetchone()
 
             item_rows = conn.execute(
-                "SELECT id, item_code FROM eval_items WHERE dataset_id = %s",
+                "SELECT * FROM eval_items WHERE dataset_id = %s",
                 (ds_uuid,),
             ).fetchall()
             item_map = {str(r["item_code"]): str(r["id"]) for r in item_rows}
             item_uuids = {str(r["id"]) for r in item_rows}
+            item_meta_by_uuid = {
+                str(r["id"]): self._item_from_pg_row(r, ds_slug) for r in item_rows
+            }
 
             for res in results:
                 raw_item_id = str(res.get("item_id") or "")
@@ -892,27 +901,23 @@ class EvaluationCatalog:
                     target_item_uuid = raw_item_id
                 if target_item_uuid is None:
                     continue
-                answer = str(res.get("answer") or "")
-                citations = res.get("citations") or []
-                trace = res.get("trace") or []
-                refused = bool(res.get("refused", False))
-                passed = bool(
-                    res.get(
-                        "passed",
-                        res.get("security_passed", True)
-                        and res.get("hitl_compliant", True)
-                        and (
-                            res.get("recall_hit", True)
-                            if res.get("answerable", True)
-                            else refused
-                        ),
-                    )
+                item_meta = item_meta_by_uuid.get(target_item_uuid)
+                norm_res = self._normalize_run_result_row(
+                    res,
+                    fallback_question=str(item_meta.get("question") or "") if item_meta else "",
+                    fallback_answerable=bool(item_meta.get("answerable", True)) if item_meta else True,
+                    item=item_meta,
                 )
-                latency_ms = int(round(float(res.get("latency_ms", 0.0))))
-                error = str(res["error"]) if res.get("error") else None
+                answer = str(norm_res.get("answer") or "")
+                citations = norm_res.get("citations") or []
+                trace = norm_res.get("trace") or []
+                refused = bool(norm_res.get("refused", False))
+                passed = bool(norm_res.get("passed", False))
+                latency_ms = int(round(float(norm_res.get("latency_ms", 0.0))))
+                error = str(norm_res["error"]) if norm_res.get("error") else None
                 scores_payload = {
                     k: v
-                    for k, v in res.items()
+                    for k, v in norm_res.items()
                     if k not in {"answer", "citations", "trace", "error"}
                 }
                 conn.execute(
@@ -961,8 +966,10 @@ class EvaluationCatalog:
         *,
         fallback_question: str = "",
         fallback_answerable: bool = True,
+        item: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        citations = list(raw.get("citations") or [])
+        citations = [normalize_citation_dict(c) for c in (raw.get("citations") or [])]
+        trace = [normalize_trace_step(s) for s in (raw.get("trace") or [])]
         answerable = bool(raw.get("answerable", fallback_answerable))
         refused = bool(raw.get("refused", False))
         security_passed = bool(raw.get("security_passed", True))
@@ -981,7 +988,7 @@ class EvaluationCatalog:
                 ),
             )
         )
-        return {
+        base: dict[str, Any] = {
             **raw,
             "item_id": str(raw.get("item_id") or ""),
             "question": str(raw.get("question") or fallback_question or ""),
@@ -997,8 +1004,40 @@ class EvaluationCatalog:
             "answer": str(raw.get("answer") or ""),
             "citations": citations,
             "citations_count": int(raw.get("citations_count", len(citations))),
+            "trace": trace,
+            "thinking_text": str(raw.get("thinking_text") or "").strip()
+            or extract_thinking_text(trace),
             "error": str(raw["error"]) if raw.get("error") is not None else None,
         }
+        needs_diagnosis = (
+            not raw.get("diagnosis_summary")
+            or raw.get("error_category") is None
+            or raw.get("failure_reasons") is None
+        )
+        if needs_diagnosis:
+            diag = build_item_diagnosis(item, base)
+            base.update(diag)
+        else:
+            fallback_diag = build_item_diagnosis(item, base)
+            for key in (
+                "expected_answer",
+                "thinking_text",
+                "expected_evidence",
+                "matched_evidence",
+                "missing_evidence",
+                "expected_points",
+                "matched_points",
+                "missing_points",
+                "expected_tools",
+                "actual_tools",
+                "missing_tools",
+                "error_category",
+                "failure_reasons",
+                "diagnosis_summary",
+            ):
+                if key not in base or base[key] is None:
+                    base[key] = fallback_diag[key]
+        return base
 
     def _load_pg_run_results(
         self,
@@ -1026,17 +1065,20 @@ class EvaluationCatalog:
                 """,
                 (dataset_uuid,),
             ).fetchall()
-            item_lookup = {str(it["item_code"]): it for it in item_rows}
+            item_lookup = {
+                str(it["item_code"]): self._item_from_pg_row(it, "")
+                for it in item_rows
+            }
         out: list[dict[str, Any]] = []
         for r in rows:
             scores = dict(_parse_json(r.get("scores"), {}))
             code = str(r["item_code"])
-            it_row = item_lookup.get(code) or {}
-            fallback_question = str(r.get("question") or it_row.get("question") or "")
+            it_meta = item_lookup.get(code)
+            fallback_question = str(
+                r.get("question") or (it_meta.get("question") if it_meta else "") or ""
+            )
             fallback_answerable = (
-                not bool(it_row.get("expected_should_refuse", False))
-                if it_row
-                else True
+                bool(it_meta.get("answerable", True)) if it_meta else True
             )
             raw_res = {
                 **scores,
@@ -1054,6 +1096,7 @@ class EvaluationCatalog:
                     raw_res,
                     fallback_question=fallback_question,
                     fallback_answerable=fallback_answerable,
+                    item=it_meta,
                 )
             )
         return out
@@ -1097,6 +1140,7 @@ class EvaluationCatalog:
                         res,
                         fallback_question=str(item_meta.get("question") or ""),
                         fallback_answerable=bool(item_meta.get("answerable", True)),
+                        item=item_meta or None,
                     )
                 )
             return out

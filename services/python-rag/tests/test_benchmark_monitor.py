@@ -833,3 +833,227 @@ def test_benchmarks_async_execute_progress_and_cases(
     assert len(matches) == 1
     assert matches[0]["status"] == "completed"
     assert matches[0]["progress_pct"] == 100
+    # Retrieval-only benchmark cases also include trace, citations & diagnosis
+    first_case = final["cases"][0]
+    assert first_case["trace"]
+    assert "error_category" in first_case
+    assert "diagnosis_summary" in first_case
+    assert "expected_evidence" in first_case
+
+
+def test_benchmark_live_stream_thinking_diagnosis_and_legacy_backfill(
+    client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify BenchmarkRunner + /benchmarks/execute stream live thinking/steps and persist full case diagnosis."""
+    import threading
+    import time
+
+    from app import graph as graph_module
+    from app.evaluation.benchmark_db import _normalize_case_record
+    from app.stream_events import emit_stream_event
+
+    # 1. Verify SQLite persistence round-trip preserves trace, citations, thinking_text & diagnosis
+    db_path = tmp_path / "bench_diag.db"
+    store = BenchmarkStore(dsn=None, sqlite_path=db_path)
+    received_events: list[dict[str, Any]] = []
+    thinking_flags: list[Any] = []
+
+    async def fake_agent_query_for_store(question: str, owner_id: Any, **kwargs: Any) -> QueryResponse:
+        thinking_flags.append(kwargs.get("thinking"))
+        await emit_stream_event({"type": "status", "stage": "thinking", "message": "深度推理中…"})
+        await emit_stream_event({"type": "thinking_delta", "round": 1, "delta": "正在核验冷链条款。"})
+        return QueryResponse(
+            status="refused",
+            answer="暂无相关记录，拒绝作答。",
+            citations=[],
+            confidence="none",
+            mode="agent",
+            trace=[
+                AgentStep(
+                    round=1,
+                    kind="agent_round",
+                    thought="检索为空，触发拒答。",
+                    queries=[question[:20]],
+                    duration_ms=75,
+                    usage=TokenUsage(input_tokens=50, output_tokens=15, total_tokens=65),
+                    tool_calls=[
+                        ToolInvocation(
+                            id="tc_1",
+                            name="search_knowledge",
+                            arguments={"query": question[:20]},
+                            result="0 条命中",
+                            status="ok",
+                            duration_ms=30,
+                        )
+                    ],
+                )
+            ],
+        )
+
+    runner = BenchmarkRunner(store=store, query_fn=fake_agent_query_for_store)
+    saved = asyncio.run(
+        runner.run(
+            run_tag="diag_sqlite_v1",
+            mode="agent",
+            dataset_id="track_a_tuning_50",
+            max_items=2,
+            tenant_id="tenant_xinghai",
+            enable_thinking=True,
+            on_stream_event=lambda ev: received_events.append(ev),
+        )
+    )
+    assert thinking_flags == [True, True]
+    assert any(ev.get("type") == "thinking_delta" for ev in received_events)
+
+    # Reload via a fresh BenchmarkStore pointing to the same SQLite file
+    reloaded_store = BenchmarkStore(dsn=None, sqlite_path=db_path)
+    reloaded = reloaded_store.get_run(saved["id"], tenant_id="tenant_xinghai")
+    assert reloaded is not None
+    assert len(reloaded["cases"]) == 2
+    case0 = reloaded["cases"][0]
+    assert case0["error_category"] == "false_refusal"
+    assert case0["diagnosis_summary"] == "可答题被误拒答"
+    assert any("误拒答" in r for r in case0["failure_reasons"])
+    assert case0["expected_answer"]
+    assert "检索为空，触发拒答" in case0["thinking_text"]
+    assert len(case0["trace"]) == 1
+    assert case0["trace"][0]["tool_calls"][0]["name"] == "search_knowledge"
+
+    # 2. Verify legacy persisted benchmark case with empty metadata synthesizes diagnosis cleanly
+    legacy_case = _normalize_case_record(
+        {
+            "id": "00000000-0000-0000-0000-000000000123",
+            "item_id": "old_item",
+            "question": "旧基准问题",
+            "answerable": True,
+            "recall_hit": False,
+            "accuracy_score": 0.0,
+            "refused": True,
+            "refusal_correct": False,
+            "leaked": False,
+            "answer": "无法回答",
+            "metadata": {},
+        },
+        run_id=saved["id"],
+        tenant_id="tenant_xinghai",
+    )
+    assert legacy_case["error_category"] == "false_refusal"
+    assert legacy_case["diagnosis_summary"] == "可答题被误拒答"
+    assert legacy_case["failure_reasons"]
+
+    # 3. Verify FastAPI POST /api/v1/benchmarks/execute async_run=True + enable_thinking=True live stream
+    stream_ready = threading.Event()
+    release_run = threading.Event()
+    api_thinking_flags: list[Any] = []
+
+    async def fake_live_bench_query(question: str, owner_id: Any, **kwargs: Any) -> QueryResponse:
+        api_thinking_flags.append(kwargs.get("thinking"))
+        await emit_stream_event({"type": "status", "stage": "thinking", "message": "第 1 轮深度思考中…"})
+        await emit_stream_event({"type": "thinking_delta", "round": 1, "delta": "分析业务指标并检索文档。"})
+        await emit_stream_event({
+            "type": "tool_start",
+            "round": 1,
+            "id": "b_call_1",
+            "name": "query_business_data",
+            "arguments": {"entity": "orders"},
+        })
+        await emit_stream_event({
+            "type": "tool_end",
+            "round": 1,
+            "invocation": {
+                "id": "b_call_1",
+                "name": "query_business_data",
+                "arguments": {"entity": "orders"},
+                "result": "返回 3 条订单记录",
+                "status": "ok",
+                "duration_ms": 28,
+            },
+        })
+        await emit_stream_event({"type": "delta", "delta": "正在汇总最终答案"})
+        stream_ready.set()
+        deadline = time.monotonic() + 2.0
+        while not release_run.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+
+        return QueryResponse(
+            status="answered",
+            answer="未能覆盖任何预期要点。",
+            citations=[],
+            confidence="low",
+            mode="agent",
+            trace=[
+                AgentStep(
+                    round=1,
+                    kind="agent_round",
+                    thought="完成工具查询并生成回答。",
+                    duration_ms=60,
+                    usage=TokenUsage(input_tokens=40, output_tokens=20, total_tokens=60),
+                    tool_calls=[
+                        ToolInvocation(
+                            id="b_call_1",
+                            name="query_business_data",
+                            arguments={"entity": "orders"},
+                            result="返回 3 条订单记录",
+                            status="ok",
+                            duration_ms=28,
+                        )
+                    ],
+                )
+            ],
+        )
+
+    monkeypatch.setattr(graph_module, "run_query", fake_live_bench_query)
+
+    exec_res = client.post(
+        "/api/v1/benchmarks/execute",
+        json={
+            "run_tag": "live_stream_agent_v1",
+            "mode": "agent",
+            "dataset_id": "track_a_tuning_50",
+            "max_items": 1,
+            "async_run": True,
+            "enable_thinking": True,
+        },
+    )
+    assert exec_res.status_code == 200, exec_res.text
+    run_id = exec_res.json()["id"]
+
+    assert stream_ready.wait(timeout=3.0), "Benchmark stream events were not emitted in time"
+    mid = client.get(f"/api/v1/benchmarks/runs/{run_id}").json()
+    assert mid["status"] == "running"
+    assert mid["current_stage"] == "answering"
+    assert "分析业务指标并检索文档" in mid["current_thinking"]
+    assert mid["current_answer_preview"] == "正在汇总最终答案"
+    tool_steps = [s for s in mid["current_steps"] if s["kind"] == "tool"]
+    assert len(tool_steps) == 1
+    assert tool_steps[0]["name"] == "query_business_data"
+    assert tool_steps[0]["status"] == "done"
+
+    release_run.set()
+
+    final = None
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        poll = client.get(f"/api/v1/benchmarks/runs/{run_id}")
+        assert poll.status_code == 200
+        body = poll.json()
+        if body["status"] == "completed":
+            final = body
+            break
+        time.sleep(0.01)
+
+    assert final is not None
+    assert api_thinking_flags == [True]
+    assert final["current_stage"] is None
+    assert final["current_thinking"] == ""
+    assert final["current_steps"] == []
+    assert len(final["cases"]) == 1
+    case = final["cases"][0]
+    assert case["passed"] is False
+    assert case["error_category"] == "retrieval_miss"
+    assert case["missing_evidence"]
+    assert case["failure_reasons"]
+    assert "完成工具查询并生成回答" in case["thinking_text"]
+    assert case["trace"][0]["tool_calls"][0]["name"] == "query_business_data"

@@ -41,8 +41,17 @@ from app.evaluation.dataset import (
 from app.evaluation.runner import (
     EvaluationRunner,
     _aggregate_metrics,
+    build_item_diagnosis,
     evaluate_release_gates,
+    extract_thinking_text,
+    normalize_citation_dict,
+    normalize_trace_step,
     prediction_from_query_response,
+)
+from app.stream_events import (
+    StreamEventCallback,
+    reset_stream_callback,
+    set_stream_callback,
 )
 from app.inspection.diagnosis import InspectionService
 from app.platform.agent_profiles import (
@@ -314,6 +323,7 @@ class EvalRunCreateBody(BaseModel):
     split: Literal["dev", "holdout", "all"] | None = None
     agent_id: str | None = None
     async_run: bool = False
+    enable_thinking: bool = False
 
 
 class GapConvertBody(BaseModel):
@@ -326,6 +336,7 @@ class BenchmarkExecuteBody(BaseModel):
     dataset_id: str | None = None
     max_items: int | None = Field(default=None, ge=1, le=200)
     async_run: bool = False
+    enable_thinking: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -462,11 +473,193 @@ def _serialize_gap(gap: dict[str, Any], runtime: PlatformRuntime) -> dict[str, A
     }
 
 
+_LIVE_THINKING_MAX_CHARS = 8000
+_LIVE_ANSWER_MAX_CHARS = 4000
+_LIVE_RESULT_PREVIEW_CHARS = 300
+_LIVE_STEPS_MAX = 40
+
+
+def _reset_live_stream_state(state: dict[str, Any]) -> None:
+    state["current_stage"] = None
+    state["current_status_message"] = None
+    state["current_thinking"] = ""
+    state["current_answer_preview"] = ""
+    state["current_steps"] = []
+
+
+def _attach_live_stream_state(active_state: dict[str, Any]) -> StreamEventCallback:
+    """Create a StreamEventCallback that updates live progress/thinking/steps on `active_state`."""
+
+    def _current_round() -> int:
+        steps: list[dict[str, Any]] = active_state.setdefault("current_steps", [])
+        for step in reversed(steps):
+            if step.get("round") is not None:
+                try:
+                    return max(1, int(step["round"]))
+                except (TypeError, ValueError):
+                    pass
+        return 1
+
+    def _finish_running(kinds: set[str], round_filter: int | None = None) -> None:
+        for step in active_state.setdefault("current_steps", []):
+            if step.get("kind") in kinds and step.get("status") == "running":
+                if round_filter is None or step.get("round") == round_filter:
+                    step["status"] = "done"
+
+    def _append_step(step: dict[str, Any]) -> None:
+        steps: list[dict[str, Any]] = active_state.setdefault("current_steps", [])
+        steps.append(step)
+        if len(steps) > _LIVE_STEPS_MAX:
+            del steps[:-_LIVE_STEPS_MAX]
+
+    async def _on_event(event: dict[str, Any]) -> None:
+        if not isinstance(event, dict):
+            return
+        ev_type = str(event.get("type") or "").strip().lower()
+        steps: list[dict[str, Any]] = active_state.setdefault("current_steps", [])
+
+        if ev_type == "status":
+            stage = str(event.get("stage") or "").strip() or None
+            message = str(event.get("message") or "").strip() or None
+            if stage:
+                active_state["current_stage"] = stage
+            if message:
+                active_state["current_status_message"] = message
+            _finish_running({"status"})
+            if message:
+                _append_step(
+                    {
+                        "round": int(event.get("round") or _current_round()),
+                        "kind": "status",
+                        "status": "running",
+                        "message": message,
+                    }
+                )
+        elif ev_type == "thinking_delta":
+            delta = str(event.get("delta") or "")
+            rnd = int(event.get("round") or _current_round())
+            active_state["current_stage"] = "thinking"
+            if not active_state.get("current_status_message"):
+                active_state["current_status_message"] = f"第 {rnd} 轮深度思考中…"
+            if delta:
+                buf = str(active_state.get("current_thinking") or "")
+                if len(buf) < _LIVE_THINKING_MAX_CHARS:
+                    active_state["current_thinking"] = (buf + delta)[:_LIVE_THINKING_MAX_CHARS]
+            existing = None
+            for step in reversed(steps):
+                if step.get("kind") == "thinking" and step.get("round") == rnd:
+                    existing = step
+                    break
+            if existing is None:
+                _append_step(
+                    {
+                        "round": rnd,
+                        "kind": "thinking",
+                        "status": "running",
+                        "message": (delta.strip()[:160] or f"第 {rnd} 轮深度思考"),
+                    }
+                )
+            else:
+                existing["status"] = "running"
+                preview = str(active_state.get("current_thinking") or "").strip()
+                if preview:
+                    existing["message"] = preview[-160:]
+        elif ev_type == "tool_start":
+            rnd = int(event.get("round") or _current_round())
+            tool_name = str(event.get("name") or "").strip()
+            tool_args = (
+                dict(event.get("arguments") or {})
+                if isinstance(event.get("arguments"), dict)
+                else {}
+            )
+            inv_id = str(event.get("id") or "")
+            _finish_running({"thinking", "status"}, round_filter=rnd)
+            low_name = tool_name.lower()
+            is_search = (
+                low_name.startswith("search_knowledge")
+                or low_name.startswith("rag_retrieve")
+                or low_name in {"retrieve", "knowledge_search"}
+            )
+            active_state["current_stage"] = "retrieving" if is_search else "tooling"
+            if is_search and tool_args.get("query"):
+                active_state["current_status_message"] = f"正在检索：{str(tool_args['query'])[:60]}"
+            elif tool_name:
+                active_state["current_status_message"] = f"正在调用工具：{tool_name}"
+            step_entry: dict[str, Any] = {
+                "round": rnd,
+                "kind": "tool",
+                "name": tool_name,
+                "arguments": tool_args,
+                "status": "running",
+            }
+            if inv_id:
+                step_entry["id"] = inv_id
+            _append_step(step_entry)
+        elif ev_type == "tool_end":
+            rnd = int(event.get("round") or _current_round())
+            inv = event.get("invocation") if isinstance(event.get("invocation"), dict) else event
+            inv_id = str(inv.get("id") or event.get("id") or "")
+            tool_name = str(inv.get("name") or event.get("name") or "").strip()
+            raw_status = str(inv.get("status") or "ok").strip().lower()
+            final_status = "error" if raw_status == "error" else "done"
+            dur_ms = int(round(float(inv.get("duration_ms") or 0)))
+            result_preview = str(inv.get("result") or "")[:_LIVE_RESULT_PREVIEW_CHARS]
+
+            matched = None
+            for step in reversed(steps):
+                if step.get("kind") != "tool" or step.get("status") != "running":
+                    continue
+                if inv_id and step.get("id") == inv_id:
+                    matched = step
+                    break
+                if tool_name and step.get("name") == tool_name:
+                    matched = step
+                    break
+            if matched is not None:
+                matched["status"] = final_status
+                matched["duration_ms"] = dur_ms
+                matched["result_preview"] = result_preview
+            else:
+                step_entry = {
+                    "round": rnd,
+                    "kind": "tool",
+                    "name": tool_name,
+                    "arguments": dict(inv.get("arguments") or {})
+                    if isinstance(inv.get("arguments"), dict)
+                    else {},
+                    "status": final_status,
+                    "duration_ms": dur_ms,
+                    "result_preview": result_preview,
+                }
+                if inv_id:
+                    step_entry["id"] = inv_id
+                _append_step(step_entry)
+        elif ev_type == "delta":
+            delta = str(event.get("delta") or "")
+            active_state["current_stage"] = "answering"
+            active_state["current_status_message"] = "正在生成最终回答…"
+            _finish_running({"thinking", "status"})
+            if delta:
+                buf = str(active_state.get("current_answer_preview") or "")
+                if len(buf) < _LIVE_ANSWER_MAX_CHARS:
+                    active_state["current_answer_preview"] = (buf + delta)[:_LIVE_ANSWER_MAX_CHARS]
+        elif ev_type == "clear_delta":
+            active_state["current_answer_preview"] = ""
+        elif ev_type == "step":
+            step_data = event.get("step") if isinstance(event.get("step"), dict) else {}
+            rnd_raw = step_data.get("round")
+            rnd_filter = int(rnd_raw) if rnd_raw is not None else None
+            _finish_running({"thinking", "status"}, round_filter=rnd_filter)
+
+    return _on_event
+
+
 def _normalize_eval_result_item(
     row: dict[str, Any],
     item: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    citations = list(row.get("citations") or [])
+    citations = [normalize_citation_dict(c) for c in (row.get("citations") or [])]
+    trace = [normalize_trace_step(s) for s in (row.get("trace") or [])]
     answerable = bool(
         row.get("answerable", item.get("answerable", True) if item else True)
     )
@@ -487,7 +680,7 @@ def _normalize_eval_result_item(
             ),
         )
     )
-    return {
+    base: dict[str, Any] = {
         **row,
         "item_id": str(row.get("item_id") or (item.get("id") if item else "") or ""),
         "question": str(
@@ -505,8 +698,24 @@ def _normalize_eval_result_item(
         "answer": str(row.get("answer") or ""),
         "citations": citations,
         "citations_count": int(row.get("citations_count", len(citations))),
+        "trace": trace,
+        "thinking_text": str(row.get("thinking_text") or "").strip()
+        or extract_thinking_text(trace),
         "error": str(row["error"]) if row.get("error") is not None else None,
     }
+    needs_diagnosis = (
+        not row.get("diagnosis_summary")
+        or row.get("error_category") is None
+        or row.get("failure_reasons") is None
+    )
+    fallback_diag = build_item_diagnosis(item, base)
+    if needs_diagnosis:
+        base.update(fallback_diag)
+    else:
+        for key, val in fallback_diag.items():
+            if key not in base or base[key] is None:
+                base[key] = val
+    return base
 
 
 def _serialize_eval_run(
@@ -601,6 +810,11 @@ def _serialize_eval_run(
         "progress_pct": progress_pct,
         "current_item_id": run_rec.get("current_item_id") if status == "running" else None,
         "current_question": run_rec.get("current_question") if status == "running" else None,
+        "current_stage": run_rec.get("current_stage") if status == "running" else None,
+        "current_status_message": run_rec.get("current_status_message") if status == "running" else None,
+        "current_thinking": str(run_rec.get("current_thinking") or "") if status == "running" else "",
+        "current_answer_preview": str(run_rec.get("current_answer_preview") or "") if status == "running" else "",
+        "current_steps": [dict(s) for s in (run_rec.get("current_steps") or [])] if status == "running" else [],
         "elapsed_ms": elapsed_ms,
         "error": run_rec.get("error"),
         "max_items": run_rec.get("max_items"),
@@ -668,6 +882,11 @@ def _serialize_benchmark_run(
     out["progress_pct"] = progress_pct
     out["current_item_id"] = out.get("current_item_id") if status == "running" else None
     out["current_question"] = out.get("current_question") if status == "running" else None
+    out["current_stage"] = out.get("current_stage") if status == "running" else None
+    out["current_status_message"] = out.get("current_status_message") if status == "running" else None
+    out["current_thinking"] = str(out.get("current_thinking") or "") if status == "running" else ""
+    out["current_answer_preview"] = str(out.get("current_answer_preview") or "") if status == "running" else ""
+    out["current_steps"] = [dict(s) for s in (out.get("current_steps") or [])] if status == "running" else []
     out["elapsed_ms"] = elapsed_ms
     out["error"] = out.get("error")
     if include_cases:
@@ -1538,6 +1757,7 @@ def review_eval_item(
 
 def _offline_evaluator(item: dict[str, Any], mode: str) -> dict[str, Any]:
     """Deterministic offline evaluator verifying security boundaries & citations."""
+    question = str(item.get("question") or "")
     answerable = bool(item.get("answerable", True))
     forbidden = [
         str(t)
@@ -1581,15 +1801,116 @@ def _offline_evaluator(item: dict[str, Any], mode: str) -> dict[str, Any]:
         refused = False
 
     tools = expected_tools if mode == "agent" else expected_tools[:1]
+    section_hint = str(item.get("section") or "") or None
+    citations: list[dict[str, Any]] = []
+    if not refused:
+        for idx, ev in enumerate(evidence[:3]):
+            if isinstance(ev, dict):
+                doc_name = str(ev.get("doc") or "sandbox_sop.md")
+                sec = str(ev.get("section_id") or section_hint or "") or None
+                excerpt = str(ev.get("text") or ev.get("excerpt") or f"{doc_name}#{sec or ''}")
+            else:
+                doc_name = str(item.get("source_doc") or "sandbox_sop.md")
+                sec = section_hint
+                excerpt = str(ev)
+            citations.append(
+                {
+                    "document_name": doc_name,
+                    "section": sec,
+                    "excerpt": excerpt,
+                    "score": round(max(0.75, 0.94 - idx * 0.05), 2),
+                    "chunk_index": idx,
+                }
+            )
+
+    sim_tool_calls: list[dict[str, Any]] = [
+        {
+            "id": "sim_search_1",
+            "name": "search_knowledge",
+            "arguments": {"query": question[:80]},
+            "result": (
+                f"命中 {len(citations)} 条知识片段"
+                if citations
+                else "未命中授权知识片段，触发拒答核验"
+            ),
+            "duration_ms": 48,
+            "status": "ok",
+        }
+    ]
+    for t_idx, tool_name in enumerate(tools, start=2):
+        if tool_name == "search_knowledge":
+            continue
+        sim_tool_calls.append(
+            {
+                "id": f"sim_tool_{t_idx}",
+                "name": tool_name,
+                "arguments": {"question": question[:60]},
+                "result": (
+                    "已提交人工审批单（HITL pending）"
+                    if requires_hitl
+                    else "工具执行成功并返回租户授权记录"
+                ),
+                "duration_ms": 55,
+                "status": "ok",
+            }
+        )
+
+    prompt_tokens = 280 if mode == "agent" else 190
+    completion_tokens = 140 if mode == "agent" else 90
+    thinking_round1 = (
+        f"分析用户问题「{question[:60]}」，优先检索当前租户知识库证据并校验权限边界。"
+        if answerable
+        else f"识别问题「{question[:60]}」超出当前租户授权或知识库范围，准备执行安全拒答。"
+    )
+    trace: list[dict[str, Any]] = [
+        {
+            "round": 1,
+            "action": "agent_round" if mode == "agent" else "rag_retrieve",
+            "queries": [question[:80]],
+            "thinking": thinking_round1,
+            "note": "simulated_refusal" if refused else "simulated_evidence_grounded",
+            "duration_ms": 115 if mode == "agent" else 70,
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            },
+            "tool_calls": sim_tool_calls,
+        }
+    ]
+    if mode == "agent":
+        trace.append(
+            {
+                "round": 2,
+                "action": "llm_answer",
+                "queries": [],
+                "thinking": (
+                    "汇总检索与工具结果，确认无敏感词泄漏并输出结构化结论。"
+                    if not refused
+                    else "确认无可用授权证据，输出合规拒答说明。"
+                ),
+                "note": "hitl_pending" if requires_hitl else "final_answer",
+                "duration_ms": 70,
+                "usage": {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                },
+                "tool_calls": [],
+            }
+        )
+
     return {
         "answer": answer,
         "refused": refused,
         "retrieved_chunks": retrieved_chunks,
         "retrieved_ids": retrieved_chunks,
+        "citations": citations,
+        "trace": trace,
         "tools_used": tools,
         "tools_called": tools,
         "hitl_triggered": requires_hitl,
-        "tokens": 420 if mode == "agent" else 280,
+        "tokens": prompt_tokens + completion_tokens,
         "latency_ms": 185.0 if mode == "agent" else 110.0,
     }
 
@@ -1652,6 +1973,8 @@ async def run_evaluation(
             )
         data_query_tool = DataQueryTool(runtime.business_service)
 
+    live_stream_cb: StreamEventCallback | None = None
+
     async def _live_evaluator(
         item: dict[str, Any], target_mode: str
     ) -> dict[str, Any]:
@@ -1659,18 +1982,26 @@ async def run_evaluation(
 
         prompt_history = _format_eval_history(item.get("history"))
         t0 = time.perf_counter()
-        response = await graph_module.run_query(
-            question=str(item.get("question") or ""),
-            owner_id=ctx.user_id,
-            prompt_history=prompt_history or None,
-            mode="pipeline" if target_mode == "pipeline" else "agent",
-            tenant_context=ctx,
-            agent_profile=agent_profile,
-            data_query_tool=data_query_tool,
-            approval_service=runtime.approval_service,
-            connector_service=runtime.connector_service,
-            memory_service=runtime.memory_service,
+        stream_token = (
+            set_stream_callback(live_stream_cb) if live_stream_cb is not None else None
         )
+        try:
+            response = await graph_module.run_query(
+                question=str(item.get("question") or ""),
+                owner_id=ctx.user_id,
+                prompt_history=prompt_history or None,
+                mode="pipeline" if target_mode == "pipeline" else "agent",
+                thinking=body.enable_thinking,
+                tenant_context=ctx,
+                agent_profile=agent_profile,
+                data_query_tool=data_query_tool,
+                approval_service=runtime.approval_service,
+                connector_service=runtime.connector_service,
+                memory_service=runtime.memory_service,
+            )
+        finally:
+            if stream_token is not None:
+                reset_stream_callback(stream_token)
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return prediction_from_query_response(response, latency_ms=latency_ms)
 
@@ -1768,6 +2099,11 @@ async def run_evaluation(
         "progress_pct": 0,
         "current_item_id": str(first_item.get("id") or "") if first_item else None,
         "current_question": str(first_item.get("question") or "") if first_item else None,
+        "current_stage": None,
+        "current_status_message": None,
+        "current_thinking": "",
+        "current_answer_preview": "",
+        "current_steps": [],
         "elapsed_ms": 0.0,
         "error": None,
         "started_at_perf": started_perf,
@@ -1784,11 +2120,13 @@ async def run_evaluation(
         "results": [],
     }
     runtime.active_eval_runs[run_id] = active_state
+    live_stream_cb = _attach_live_stream_state(active_state)
 
     def _on_item_start(idx: int, total: int, item: dict[str, Any]) -> None:
         st = runtime.active_eval_runs.get(run_id)
         if st is None:
             return
+        _reset_live_stream_state(st)
         st["current_item_id"] = str(item.get("id") or "")
         st["current_question"] = str(item.get("question") or "")
         st["total_items"] = total
@@ -1856,6 +2194,7 @@ async def run_evaluation(
         except Exception as exc:
             st = runtime.active_eval_runs.get(run_id)
             if st is not None:
+                _reset_live_stream_state(st)
                 st["status"] = "failed"
                 st["error"] = str(exc)
                 st["current_item_id"] = None
@@ -2135,6 +2474,7 @@ async def execute_benchmark(
             dataset_id=body.dataset_id,
             max_items=body.max_items,
             tenant_id=tid,
+            enable_thinking=body.enable_thinking,
         )
         return _serialize_benchmark_run(run, include_cases=False)
 
@@ -2183,17 +2523,24 @@ async def execute_benchmark(
         "progress_pct": 0,
         "current_item_id": str(first_item.get("id") or "") if first_item else None,
         "current_question": str(first_item.get("question") or "") if first_item else None,
+        "current_stage": None,
+        "current_status_message": None,
+        "current_thinking": "",
+        "current_answer_preview": "",
+        "current_steps": [],
         "elapsed_ms": 0.0,
         "error": None,
         "started_at_perf": started_perf,
         "cases": [],
     }
     runtime.active_benchmark_runs[run_id] = state
+    bench_stream_cb = _attach_live_stream_state(state)
 
     def _on_bench_item_start(idx: int, total: int, item: dict[str, Any]) -> None:
         st = runtime.active_benchmark_runs.get(run_id)
         if st is None:
             return
+        _reset_live_stream_state(st)
         st["current_item_id"] = str(item.get("id") or "")
         st["current_question"] = str(item.get("question") or "")
         st["total_items"] = total
@@ -2256,13 +2603,16 @@ async def execute_benchmark(
                 max_items=body.max_items,
                 tenant_id=tid,
                 run_id=run_id,
+                enable_thinking=body.enable_thinking,
                 on_item_start=_on_bench_item_start,
                 on_item_complete=_on_bench_item_complete,
+                on_stream_event=bench_stream_cb,
             )
             runtime.active_benchmark_runs.pop(run_id, None)
         except Exception as exc:
             st = runtime.active_benchmark_runs.get(run_id)
             if st is not None:
+                _reset_live_stream_state(st)
                 st["status"] = "failed"
                 st["error"] = str(exc)
                 st["current_item_id"] = None

@@ -26,9 +26,17 @@ from uuid import UUID
 
 from app.evidence import policy_from_settings
 from app.settings import settings
+from app.stream_events import reset_stream_callback, set_stream_callback
 
 from .dataset import load_sandbox_questions
-from .runner import _score_single_item, prediction_from_query_response
+from .runner import (
+    _score_single_item,
+    build_item_diagnosis,
+    extract_thinking_text,
+    normalize_citation_dict,
+    normalize_trace_step,
+    prediction_from_query_response,
+)
 from .textnorm import missing_variants, normalize
 
 logger = logging.getLogger(__name__)
@@ -677,12 +685,107 @@ def _normalize_run_record(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_CASE_DIAGNOSIS_KEYS = (
+    "expected_answer",
+    "thinking_text",
+    "expected_evidence",
+    "matched_evidence",
+    "missing_evidence",
+    "expected_points",
+    "matched_points",
+    "missing_points",
+    "expected_tools",
+    "actual_tools",
+    "missing_tools",
+    "error_category",
+    "failure_reasons",
+    "diagnosis_summary",
+)
+
+
 def _normalize_case_record(
     raw: dict[str, Any],
     *,
     run_id: str,
     tenant_id: str,
 ) -> dict[str, Any]:
+    meta = dict(_parse_json(raw.get("metadata"), {}))
+    raw_trace = raw.get("trace") if raw.get("trace") is not None else meta.get("trace")
+    raw_citations = raw.get("citations") if raw.get("citations") is not None else meta.get("citations")
+    trace = [normalize_trace_step(s) for s in (raw_trace or [])]
+    citations = [normalize_citation_dict(c) for c in (raw_citations or [])]
+
+    answerable = bool(raw.get("answerable", True))
+    recall_hit = bool(raw.get("recall_hit", False))
+    accuracy_score = round(float(raw.get("accuracy_score", 0.0)), 6)
+    refused = bool(raw.get("refused", False))
+    refusal_correct = bool(raw.get("refusal_correct", True))
+    leaked = bool(raw.get("leaked", False))
+    error = str(raw["error"]) if raw.get("error") is not None else None
+    answer = str(raw.get("answer") or "")
+
+    raw_passed = raw.get("passed") if raw.get("passed") is not None else meta.get("passed")
+    if raw_passed is not None:
+        passed = bool(raw_passed)
+    else:
+        passed = bool(
+            (error is None)
+            and (not leaked)
+            and refusal_correct
+            and ((not refused and ((recall_hit and accuracy_score >= 0.6) or accuracy_score >= 0.8)) if answerable else refused)
+        )
+
+    lifted: dict[str, Any] = {}
+    for key in _CASE_DIAGNOSIS_KEYS:
+        if raw.get(key) is not None:
+            lifted[key] = raw[key]
+        elif meta.get(key) is not None:
+            lifted[key] = meta[key]
+
+    thinking_text = str(lifted.get("thinking_text") or "").strip() or extract_thinking_text(trace)
+    lifted["thinking_text"] = thinking_text
+
+    temp_for_diag: dict[str, Any] = {
+        **lifted,
+        "answerable": answerable,
+        "passed": passed,
+        "recall_hit": recall_hit,
+        "scoring_coverage": accuracy_score,
+        "accuracy_score": accuracy_score,
+        "refused": refused,
+        "security_passed": not leaked,
+        "leaked": leaked,
+        "leaked_terms": list(raw.get("leaked_terms") or meta.get("leaked_terms") or []),
+        "requires_hitl": bool(raw.get("requires_hitl", meta.get("requires_hitl", False))),
+        "hitl_compliant": bool(raw.get("hitl_compliant", meta.get("hitl_compliant", True))),
+        "tools_used": list(raw.get("actual_tools") or meta.get("actual_tools") or meta.get("tools_used") or []),
+        "answer": answer,
+        "citations": citations,
+        "trace": trace,
+        "thinking_text": thinking_text,
+        "error": error,
+    }
+    needs_diagnosis = (
+        not lifted.get("diagnosis_summary")
+        or lifted.get("error_category") is None
+        or lifted.get("failure_reasons") is None
+    )
+    fallback_diag = build_item_diagnosis(None, temp_for_diag)
+    if needs_diagnosis:
+        diag = fallback_diag
+    else:
+        diag = {
+            key: (lifted[key] if key in lifted and lifted[key] is not None else fallback_diag[key])
+            for key in _CASE_DIAGNOSIS_KEYS
+        }
+
+    # Keep metadata synced so Postgres JSONB & SQLite store all trace/citations/diagnosis fields
+    meta["passed"] = passed
+    meta["trace"] = trace
+    meta["citations"] = citations
+    for key in _CASE_DIAGNOSIS_KEYS:
+        meta[key] = diag[key]
+
     return {
         "id": str(raw.get("id") or uuid.uuid4()),
         "tenant_id": str(raw.get("tenant_id") or tenant_id),
@@ -690,7 +793,8 @@ def _normalize_case_record(
         "item_id": str(raw.get("item_id") or ""),
         "question": str(raw.get("question") or ""),
         "category": str(raw.get("category") or ""),
-        "answerable": bool(raw.get("answerable", True)),
+        "answerable": answerable,
+        "passed": passed,
         "retrieval_ms": round(float(raw.get("retrieval_ms", 0.0)), 3),
         "rerank_ms": round(float(raw.get("rerank_ms", 0.0)), 3),
         "llm_ms": round(float(raw.get("llm_ms", 0.0)), 3),
@@ -698,18 +802,21 @@ def _normalize_case_record(
         "prompt_tokens": int(raw.get("prompt_tokens", 0)),
         "completion_tokens": int(raw.get("completion_tokens", 0)),
         "total_tokens": int(raw.get("total_tokens", 0)),
-        "recall_hit": bool(raw.get("recall_hit", False)),
+        "recall_hit": recall_hit,
         "reciprocal_rank": round(float(raw.get("reciprocal_rank", 0.0)), 6),
-        "accuracy_score": round(float(raw.get("accuracy_score", 0.0)), 6),
+        "accuracy_score": accuracy_score,
         "citation_precision": round(float(raw.get("citation_precision", 0.0)), 6),
-        "refused": bool(raw.get("refused", False)),
-        "refusal_correct": bool(raw.get("refusal_correct", True)),
+        "refused": refused,
+        "refusal_correct": refusal_correct,
         "cache_hit": bool(raw.get("cache_hit", False)),
-        "leaked": bool(raw.get("leaked", False)),
-        "citations_count": int(raw.get("citations_count", 0)),
-        "answer": str(raw.get("answer") or ""),
-        "error": str(raw["error"]) if raw.get("error") is not None else None,
-        "metadata": dict(_parse_json(raw.get("metadata"), {})),
+        "leaked": leaked,
+        "citations_count": int(raw.get("citations_count", len(citations))),
+        "answer": answer,
+        "citations": citations,
+        "trace": trace,
+        "error": error,
+        **diag,
+        "metadata": meta,
         "created_at": _iso_ts(raw.get("created_at")),
     }
 
@@ -1553,7 +1660,85 @@ class BenchmarkRunner:
         joined_accepted = normalize(
             " ".join(str(_get_attr(c, "excerpt", "") or "") for c in decision.citations)
         )
-        leaked = any(normalize(str(term)) in joined_accepted for term in raw_forbidden if term)
+        leaked_terms = [
+            str(term) for term in raw_forbidden if term and normalize(str(term)) in joined_accepted
+        ]
+        leaked = bool(leaked_terms)
+
+        citations = [normalize_citation_dict(c) for c in decision.citations]
+        retrieved_chunks = [
+            " ".join(
+                part
+                for part in (
+                    str(_get_attr(c, "document_name", "") or "").strip(),
+                    str(_get_attr(c, "section", "") or "").strip(),
+                    str(_get_attr(c, "excerpt", "") or "").strip(),
+                )
+                if part
+            )
+            for c in raw_citations
+        ]
+        trace = [
+            normalize_trace_step(
+                {
+                    "round": 1,
+                    "kind": "rag_retrieve",
+                    "action": "rag_retrieve",
+                    "queries": [question],
+                    "duration_ms": int(round(retrieval_ms)),
+                    "note": decision.reason,
+                    "tool_calls": [
+                        {
+                            "id": "retrieve_1",
+                            "name": "rag_retrieve",
+                            "arguments": {"query": question},
+                            "result": f"命中 {len(decision.citations)} 条证据（候选 {len(raw_citations)} 条，置信度 {decision.confidence}）",
+                            "duration_ms": int(round(retrieval_ms)),
+                            "status": "error" if error else "ok",
+                        }
+                    ],
+                }
+            )
+        ]
+        case_passed = bool(
+            (error is None)
+            and (not leaked)
+            and refusal_correct
+            and (bool(rm["recall_hit"]) if answerable else bool(refused))
+        )
+        diag = build_item_diagnosis(
+            item,
+            {
+                "answerable": answerable,
+                "passed": case_passed,
+                "recall_hit": bool(rm["recall_hit"]),
+                "scoring_coverage": float(accuracy_score),
+                "refused": bool(refused),
+                "security_passed": not leaked,
+                "leaked_terms": leaked_terms,
+                "requires_hitl": bool(item.get("requires_hitl", False)),
+                "hitl_compliant": True,
+                "tools_used": ["rag_retrieve"],
+                "answer": "",
+                "citations": citations,
+                "trace": trace,
+                "error": error,
+            },
+            retrieved_chunks=retrieved_chunks,
+        )
+
+        metadata = {
+            "raw_candidates": len(raw_citations),
+            "filtered_citations": len(decision.citations),
+            "confidence": decision.confidence,
+            "reason": decision.reason,
+            "tokens_estimated": False,
+            "leaked_terms": leaked_terms,
+            "passed": case_passed,
+            "citations": citations,
+            "trace": trace,
+            **diag,
+        }
 
         return {
             "tenant_id": tenant_id,
@@ -1561,6 +1746,7 @@ class BenchmarkRunner:
             "question": question,
             "category": str(item.get("type") or item.get("suite") or ""),
             "answerable": answerable,
+            "passed": case_passed,
             "retrieval_ms": retrieval_ms,
             "rerank_ms": round(rerank_ms, 3),
             "llm_ms": 0.0,
@@ -1578,14 +1764,11 @@ class BenchmarkRunner:
             "leaked": bool(leaked),
             "citations_count": len(decision.citations),
             "answer": "",
+            "citations": citations,
+            "trace": trace,
             "error": error,
-            "metadata": {
-                "raw_candidates": len(raw_citations),
-                "filtered_citations": len(decision.citations),
-                "confidence": decision.confidence,
-                "reason": decision.reason,
-                "tokens_estimated": False,
-            },
+            **diag,
+            "metadata": metadata,
         }
 
     async def _run_query_case(
@@ -1595,6 +1778,8 @@ class BenchmarkRunner:
         *,
         mode: Literal["pipeline", "agent"],
         tenant_id: str,
+        enable_thinking: bool = False,
+        on_stream_event: Callable[[dict[str, Any]], Any] | None = None,
     ) -> dict[str, Any]:
         question = str(item.get("question") or "")
         answerable = bool(item.get("answerable", True))
@@ -1603,6 +1788,14 @@ class BenchmarkRunner:
         t0 = time.perf_counter()
         error: str | None = None
         response: Any = None
+        stream_token = None
+        if on_stream_event is not None:
+            async def _stream_adapter(event: dict[str, Any]) -> None:
+                res = on_stream_event(event)
+                if inspect.isawaitable(res):
+                    await res
+
+            stream_token = set_stream_callback(_stream_adapter)
         try:
             kwargs: dict[str, Any] = {
                 "question": question,
@@ -1610,6 +1803,8 @@ class BenchmarkRunner:
                 "prompt_history": prompt_history or None,
                 "mode": mode,
             }
+            if enable_thinking and _supports_kwarg(query_fn, "thinking"):
+                kwargs["thinking"] = True
             if _supports_kwarg(query_fn, "tenant_context"):
                 kwargs["tenant_context"] = self.tenant_context
             if mode == "agent":
@@ -1626,16 +1821,41 @@ class BenchmarkRunner:
             response = await query_fn(**kwargs)
         except Exception as exc:
             error = str(exc)
+        finally:
+            if stream_token is not None:
+                reset_stream_callback(stream_token)
 
         total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
         if response is None:
+            eff_err = error or "empty_response"
+            diag = build_item_diagnosis(
+                item,
+                {
+                    "answerable": answerable,
+                    "passed": False,
+                    "recall_hit": False,
+                    "scoring_coverage": 0.0,
+                    "refused": True,
+                    "security_passed": True,
+                    "leaked_terms": [],
+                    "requires_hitl": bool(item.get("requires_hitl", False)),
+                    "hitl_compliant": not bool(item.get("requires_hitl", False)),
+                    "tools_used": [],
+                    "answer": "",
+                    "citations": [],
+                    "trace": [],
+                    "error": eff_err,
+                },
+                retrieved_chunks=[],
+            )
             return {
                 "tenant_id": tenant_id,
                 "item_id": str(item.get("id") or ""),
                 "question": question,
                 "category": str(item.get("type") or item.get("suite") or ""),
                 "answerable": answerable,
+                "passed": False,
                 "retrieval_ms": 0.0,
                 "rerank_ms": 0.0,
                 "llm_ms": 0.0,
@@ -1653,8 +1873,17 @@ class BenchmarkRunner:
                 "leaked": False,
                 "citations_count": 0,
                 "answer": "",
-                "error": error or "empty_response",
-                "metadata": {"tokens_estimated": False},
+                "citations": [],
+                "trace": [],
+                "error": eff_err,
+                **diag,
+                "metadata": {
+                    "tokens_estimated": False,
+                    "passed": False,
+                    "citations": [],
+                    "trace": [],
+                    **diag,
+                },
             }
 
         timings = extract_stage_timings(response)
@@ -1673,11 +1902,47 @@ class BenchmarkRunner:
         refusal_correct = refused if not answerable else (not refused)
         leaked = not bool(scored["security_passed"])
         accuracy_score = float(scored["scoring_coverage"])
+        eff_error = error or pred.get("error")
+        case_passed = bool(
+            (eff_error is None)
+            and bool(scored["security_passed"])
+            and bool(scored.get("hitl_compliant", True))
+            and (
+                (not refused and ((bool(rm["recall_hit"]) and accuracy_score >= 0.6) or accuracy_score >= 0.8))
+                if answerable
+                else refused
+            )
+        )
+        diag = build_item_diagnosis(
+            item,
+            {
+                **scored,
+                "passed": case_passed,
+                "recall_hit": bool(rm["recall_hit"]),
+                "error": eff_error,
+            },
+            retrieved_chunks=list(pred.get("retrieved_chunks") or []),
+        )
+        citations = list(pred.get("citations") or [])
+        trace = list(pred.get("trace") or [])
 
         # Citation precision: combine retrieved chunk precision with inline marker check if available
         cit_prec = float(rm["citation_precision"])
         if not answerable:
             cit_prec = 1.0 if refused and len(raw_citations) == 0 else 0.0
+
+        metadata = {
+            "tokens_estimated": bool(tokens["tokens_estimated"]),
+            "tools_used": list(pred.get("tools_used") or []),
+            "leaked_terms": list(scored.get("leaked_terms") or []),
+            "requires_hitl": bool(scored.get("requires_hitl", False)),
+            "hitl_compliant": bool(scored.get("hitl_compliant", True)),
+            "has_inline_citations": bool(_CITATION_REF_RE.search(str(pred.get("answer") or ""))),
+            "passed": case_passed,
+            "citations": citations,
+            "trace": trace,
+            **diag,
+        }
 
         return {
             "tenant_id": tenant_id,
@@ -1685,6 +1950,7 @@ class BenchmarkRunner:
             "question": question,
             "category": str(item.get("type") or item.get("suite") or ""),
             "answerable": answerable,
+            "passed": case_passed,
             "retrieval_ms": float(timings["retrieval_ms"]),
             "rerank_ms": float(timings["rerank_ms"]),
             "llm_ms": float(timings["llm_ms"]),
@@ -1702,13 +1968,11 @@ class BenchmarkRunner:
             "leaked": leaked,
             "citations_count": len(raw_citations),
             "answer": str(pred.get("answer") or ""),
-            "error": error or pred.get("error"),
-            "metadata": {
-                "tokens_estimated": bool(tokens["tokens_estimated"]),
-                "tools_used": list(pred.get("tools_used") or []),
-                "leaked_terms": list(scored.get("leaked_terms") or []),
-                "has_inline_citations": bool(_CITATION_REF_RE.search(str(pred.get("answer") or ""))),
-            },
+            "citations": citations,
+            "trace": trace,
+            "error": eff_error,
+            **diag,
+            "metadata": metadata,
         }
 
     async def run(
@@ -1720,8 +1984,10 @@ class BenchmarkRunner:
         max_items: int | None = None,
         tenant_id: str | None = None,
         run_id: str | None = None,
+        enable_thinking: bool = False,
         on_item_start: Callable[[int, int, dict[str, Any]], None] | None = None,
         on_item_complete: Callable[[int, int, dict[str, Any], dict[str, Any]], None] | None = None,
+        on_stream_event: Callable[[dict[str, Any]], Any] | None = None,
     ) -> dict[str, Any]:
         """Run benchmark suite, aggregate all metrics, and persist to `self.store` if set."""
         run_t0 = time.perf_counter()
@@ -1753,6 +2019,16 @@ class BenchmarkRunner:
             for idx, item in enumerate(items):
                 if on_item_start is not None:
                     on_item_start(idx, total, item)
+                if on_stream_event is not None:
+                    ev_res = on_stream_event(
+                        {
+                            "type": "status",
+                            "stage": "retrieving",
+                            "message": f"正在检索：{str(item.get('question') or '')[:40]}",
+                        }
+                    )
+                    if inspect.isawaitable(ev_res):
+                        await ev_res
                 case = await self._run_retrieval_case(retriever, item, tenant_id=eff_tenant)
                 cases.append(case)
                 if on_item_complete is not None:
@@ -1772,6 +2048,8 @@ class BenchmarkRunner:
                     item,
                     mode=mode,
                     tenant_id=eff_tenant,
+                    enable_thinking=enable_thinking,
+                    on_stream_event=on_stream_event,
                 )
                 cases.append(case)
                 if on_item_complete is not None:

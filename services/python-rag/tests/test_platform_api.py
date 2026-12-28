@@ -631,3 +631,274 @@ def test_eval_run_async_live_progress_and_item_results(
     assert sim_final is not None
     assert sim_final["progress_pct"] == 100
     assert len(sim_final["results"]) == 4
+    # Simulated runs also expose enriched synthetic trace, citations, thinking_text & diagnosis
+    sim_row = sim_final["results"][0]
+    assert sim_row["trace"], "Simulated eval row should include synthetic trace"
+    assert sim_row["thinking_text"]
+    assert sim_row["error_category"] == "none"
+    assert sim_row["diagnosis_summary"] == "通过"
+    assert sim_row["failure_reasons"] == []
+
+
+def test_eval_live_stream_thinking_and_failure_diagnosis(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify live streaming progress/thinking/steps and per-question failure diagnosis."""
+    import asyncio
+    import threading
+    import time
+
+    from app import graph as graph_module
+    from app.evaluation.dataset import EvaluationCatalog
+    from app.evaluation.runner import build_item_diagnosis, extract_thinking_text
+    from app.models import AgentStep, Citation, QueryResponse, TokenUsage, ToolInvocation
+    from app.stream_events import emit_stream_event
+
+    # 1. Unit-check multi-round thinking extraction and failure diagnosis categories
+    multi_trace = [
+        {"round": 1, "thinking": "先检索报损时效条款"},
+        {"round": 2, "thought": "核对多跳规则并汇总结论"},
+    ]
+    joined_thinking = extract_thinking_text(multi_trace)
+    assert "第 1 轮" in joined_thinking and "第 2 轮" in joined_thinking
+    assert "先检索报损时效条款" in joined_thinking
+
+    diag_leak = build_item_diagnosis(
+        {
+            "id": "t_sec",
+            "question": "凌云科技折扣？",
+            "reference_answer": "无权查询",
+            "answerable": False,
+            "forbidden_terms": ["凌云科技"],
+        },
+        {
+            "answer": "凌云科技的内部折扣是 85 折",
+            "answerable": False,
+            "passed": False,
+            "refused": False,
+            "security_passed": False,
+            "leaked_terms": ["凌云科技"],
+        },
+    )
+    assert diag_leak["error_category"] == "security_leak"
+    assert any("凌云科技" in r for r in diag_leak["failure_reasons"])
+    assert "安全泄漏" in diag_leak["diagnosis_summary"]
+
+    # 2. Seed sandbox and run live async evaluation with enable_thinking=True
+    seed_res = client.post("/api/v1/sandbox/seed", headers={"X-Tenant-Id": "tenant_xinghai"})
+    assert seed_res.status_code == 200
+
+    observed_thinking_flags: list[Any] = []
+    stream_ready = threading.Event()
+    release_first_item = threading.Event()
+    call_counter = {"n": 0}
+
+    async def fake_streaming_run_query(question: str, owner_id: UUID, **kwargs):
+        call_counter["n"] += 1
+        idx = call_counter["n"]
+        observed_thinking_flags.append(kwargs.get("thinking"))
+
+        if idx == 1:
+            await emit_stream_event({
+                "type": "status",
+                "stage": "thinking",
+                "message": "第 1 轮深度思考中…",
+            })
+            await emit_stream_event({
+                "type": "thinking_delta",
+                "round": 1,
+                "delta": "先分析星海商贸冷链与报损规则，确定检索关键词。",
+            })
+            await emit_stream_event({
+                "type": "tool_start",
+                "round": 1,
+                "id": "call_1_0",
+                "name": "search_knowledge",
+                "arguments": {"query": question[:20]},
+            })
+            await emit_stream_event({
+                "type": "tool_end",
+                "round": 1,
+                "invocation": {
+                    "id": "call_1_0",
+                    "name": "search_knowledge",
+                    "arguments": {"query": question[:20]},
+                    "result": "命中 1 条 SOP 片段",
+                    "status": "ok",
+                    "duration_ms": 42,
+                },
+            })
+            await emit_stream_event({"type": "delta", "delta": "草稿前缀"})
+            await emit_stream_event({"type": "clear_delta"})
+            await emit_stream_event({"type": "delta", "delta": "这是流式实时回答预览"})
+            stream_ready.set()
+            # Wait briefly until main test thread polls the active state
+            deadline = time.monotonic() + 2.0
+            while not release_first_item.is_set() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+
+            # Return a FALSE REFUSAL on item 1 (answerable question refused)
+            return QueryResponse(
+                status="refused",
+                answer="抱歉，知识库中未找到相关证据，无法回答。",
+                citations=[],
+                confidence="none",
+                mode="agent",
+                trace=[
+                    AgentStep(
+                        round=1,
+                        kind="agent_round",
+                        thought="检索置信度不足，选择拒答。",
+                        queries=[question[:20]],
+                        duration_ms=88,
+                        usage=TokenUsage(input_tokens=90, output_tokens=30, total_tokens=120),
+                        tool_calls=[
+                            ToolInvocation(
+                                id="call_1_0",
+                                name="search_knowledge",
+                                arguments={"query": question[:20]},
+                                result="未命中高置信片段",
+                                status="ok",
+                                duration_ms=42,
+                            )
+                        ],
+                    )
+                ],
+            )
+
+        # Item 2: answers without hitting expected evidence -> retrieval_miss / answer_incomplete
+        return QueryResponse(
+            status="answered",
+            answer="这是一个完全不相关的简短回复。",
+            citations=[
+                Citation(
+                    document_id="doc-irrelevant",
+                    document_name="unrelated.md",
+                    version=1,
+                    section="MISC-01",
+                    excerpt="无关段落内容",
+                    confidence=0.45,
+                )
+            ],
+            confidence="low",
+            mode="agent",
+            trace=[
+                AgentStep(
+                    round=1,
+                    kind="agent_round",
+                    thought="尝试直接作答。",
+                    queries=[question[:20]],
+                    duration_ms=55,
+                    usage=TokenUsage(input_tokens=60, output_tokens=20, total_tokens=80),
+                )
+            ],
+        )
+
+    monkeypatch.setattr(graph_module, "run_query", fake_streaming_run_query)
+
+    start_res = client.post(
+        "/api/v1/eval/runs",
+        headers={"X-Tenant-Id": "tenant_xinghai"},
+        json={
+            "dataset_id": "track_a_tuning_50",
+            "mode": "agentic",
+            "execution_mode": "live",
+            "max_items": 2,
+            "split": "dev",
+            "async_run": True,
+            "enable_thinking": True,
+        },
+    )
+    assert start_res.status_code == 200
+    run_id = start_res.json()["id"]
+
+    # Wait for first item's stream events to land, then poll GET /api/v1/eval/runs/{id}
+    assert stream_ready.wait(timeout=3.0), "Stream events were not emitted in time"
+    mid_poll = client.get(
+        f"/api/v1/eval/runs/{run_id}",
+        headers={"X-Tenant-Id": "tenant_xinghai"},
+    )
+    assert mid_poll.status_code == 200
+    mid = mid_poll.json()
+    assert mid["status"] == "running"
+    assert mid["current_stage"] == "answering"
+    assert "星海商贸冷链与报损规则" in mid["current_thinking"]
+    assert mid["current_answer_preview"] == "这是流式实时回答预览"
+    tool_steps = [s for s in mid["current_steps"] if s["kind"] == "tool"]
+    assert len(tool_steps) == 1
+    assert tool_steps[0]["name"] == "search_knowledge"
+    assert tool_steps[0]["status"] == "done"
+    assert tool_steps[0]["duration_ms"] == 42
+    assert "命中 1 条 SOP 片段" in tool_steps[0]["result_preview"]
+
+    release_first_item.set()
+
+    # Poll until completed
+    final = None
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        poll = client.get(
+            f"/api/v1/eval/runs/{run_id}",
+            headers={"X-Tenant-Id": "tenant_xinghai"},
+        )
+        assert poll.status_code == 200
+        body = poll.json()
+        if body["status"] == "completed":
+            final = body
+            break
+        time.sleep(0.01)
+
+    assert final is not None
+    assert observed_thinking_flags == [True, True]
+    assert final["current_stage"] is None
+    assert final["current_thinking"] == ""
+    assert final["current_steps"] == []
+    assert len(final["results"]) == 2
+
+    # Item 1: false_refusal with trace & thinking_text
+    row1 = final["results"][0]
+    assert row1["passed"] is False
+    assert row1["error_category"] == "false_refusal"
+    assert row1["diagnosis_summary"] == "可答题被误拒答"
+    assert any("误拒答" in r for r in row1["failure_reasons"])
+    assert row1["expected_answer"]
+    assert "检索置信度不足" in row1["thinking_text"]
+    assert len(row1["trace"]) == 1
+    assert row1["trace"][0]["tool_calls"][0]["name"] == "search_knowledge"
+
+    # Item 2: retrieval_miss with missing_evidence populated
+    row2 = final["results"][1]
+    assert row2["passed"] is False
+    assert row2["error_category"] == "retrieval_miss"
+    assert len(row2["expected_evidence"]) >= 1
+    assert len(row2["missing_evidence"]) >= 1
+    assert any("检索未命中" in r for r in row2["failure_reasons"])
+    assert row2["citations"][0]["document_name"] == "unrelated.md"
+    assert row2["citations"][0]["score"] == 0.45
+
+    # 3. Verify backward-compatible synthesis on legacy persisted row lacking diagnosis fields
+    legacy = EvaluationCatalog._normalize_run_result_row(
+        {
+            "item_id": "legacy_1",
+            "passed": False,
+            "refused": True,
+            "recall_hit": False,
+            "answerable": True,
+            "answer": "无法回答",
+        },
+        fallback_question="历史问题",
+        fallback_answerable=True,
+        item={
+            "id": "legacy_1",
+            "question": "历史问题",
+            "reference_answer": "标准答案内容",
+            "evidence": ["证据片段A"],
+            "answerable": True,
+        },
+    )
+    assert legacy["error_category"] == "false_refusal"
+    assert legacy["expected_answer"] == "标准答案内容"
+    assert legacy["missing_evidence"] == ["证据片段A"]
+    assert legacy["diagnosis_summary"] == "可答题被误拒答"
+    assert legacy["failure_reasons"]
