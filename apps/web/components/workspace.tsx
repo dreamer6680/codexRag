@@ -50,8 +50,10 @@ import {
   listApprovals,
   listTenants,
   type ApprovalRecord,
+  type TenantDepartment,
   type TenantInfo,
   type TenantUsage,
+  type VisibilityLevel,
 } from "@/lib/platform-api";
 import {
   appendPendingTurn,
@@ -95,6 +97,9 @@ type DocumentRecord = {
   status: "ready" | "index_failed";
   knowledge_base_id?: string | null;
   knowledge_base_name?: string | null;
+  visibility?: VisibilityLevel;
+  allowed_department_ids?: string[];
+  tenant_id?: string | null;
   page_count?: number | null;
   pdf_type?: string | null;
   chunk_count: number;
@@ -183,6 +188,8 @@ function WorkspaceInner() {
   const [forkingMessageId, setForkingMessageId] = useState<string | null>(null);
   const [movingDocumentIds, setMovingDocumentIds] = useState<string[]>([]);
   const movingDocumentIdsRef = useRef<Set<string>>(new Set());
+  const [updatingAccessIds, setUpdatingAccessIds] = useState<string[]>([]);
+  const updatingAccessIdsRef = useRef<Set<string>>(new Set());
   const [draftResetKey, setDraftResetKey] = useState(0);
   const [activeId, setActiveId] = useState<string | null>(null);
   const activeIdRef = useRef<string | null>(null);
@@ -383,10 +390,19 @@ function WorkspaceInner() {
     };
   }, []);
 
-  async function loadDocuments() {
+  function getTenantHeaders(tenantIdOverride?: string): Record<string, string> {
+    const tenantId = tenantIdOverride ?? activeTenantIdRef.current;
+    return tenantId ? { "X-Tenant-Id": tenantId } : {};
+  }
+
+  async function loadDocuments(tenantIdOverride?: string) {
     dispatch(setWorkspaceLoadingDocuments(true));
     try {
-      const payload = await jsonRequest<{ documents: DocumentRecord[] }>("/api/documents");
+      const headers = getTenantHeaders(tenantIdOverride);
+      const payload = await jsonRequest<{ documents: DocumentRecord[] }>(
+        "/api/documents",
+        Object.keys(headers).length ? { headers } : undefined,
+      );
       if (mountedRef.current) {
         setDocuments(payload.documents || []);
       }
@@ -445,6 +461,9 @@ function WorkspaceInner() {
         dispatch(finishTenantSwitch({ activeTenantId: nextTenantId, usage }));
       }
       if (Array.isArray(approvals)) setPendingApprovals(approvals);
+      if (nextTenantId) {
+        void loadDocuments(nextTenantId).catch(() => undefined);
+      }
     } catch {
       // Optional during legacy single-tenant tests when /api/platform is unmocked.
       if (mountedRef.current) {
@@ -1216,6 +1235,7 @@ function WorkspaceInner() {
     uploads: UploadCandidate[],
     knowledgeBaseId?: string,
     warnings: string[] = [],
+    access?: { visibility: VisibilityLevel; allowedDepartmentIds: string[] },
   ) {
     if (!uploads.length) return;
     setUploading(true);
@@ -1223,6 +1243,7 @@ function WorkspaceInner() {
     let indexed = 0;
     let succeeded = 0;
     const failures: string[] = [];
+    const headers = getTenantHeaders();
 
     try {
       for (const [index, item] of uploads.entries()) {
@@ -1240,8 +1261,15 @@ function WorkspaceInner() {
           form.append("file", item.file, item.file.name);
           form.append("relative_path", item.relativePath || item.file.name);
           if (knowledgeBaseId) form.append("knowledge_base_id", knowledgeBaseId);
+          if (access?.visibility) {
+            form.append("visibility", access.visibility);
+          }
+          if (access?.visibility === "department" && access.allowedDepartmentIds.length > 0) {
+            form.append("allowed_department_ids", access.allowedDepartmentIds.join(","));
+          }
           const result = await jsonRequest<{ indexed_chunks: number }>("/api/documents/upload", {
             method: "POST",
+            headers: Object.keys(headers).length ? headers : undefined,
             body: form,
           });
           indexed += result.indexed_chunks;
@@ -1304,7 +1332,7 @@ function WorkspaceInner() {
     try {
       await jsonRequest<DocumentRecord>(`/api/documents/${encodeURIComponent(documentId)}`, {
         method: "PATCH",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...getTenantHeaders() },
         body: JSON.stringify({ knowledge_base_id: knowledgeBaseId }),
       });
       await Promise.all([loadDocuments(), loadKnowledgeBases()]);
@@ -1314,6 +1342,51 @@ function WorkspaceInner() {
       movingDocumentIdsRef.current.delete(documentId);
       if (mountedRef.current) {
         setMovingDocumentIds(Array.from(movingDocumentIdsRef.current));
+      }
+    }
+  }
+
+  async function updateDocumentAccess(
+    documentId: string,
+    visibility: VisibilityLevel,
+    allowedDepartmentIds: string[],
+  ) {
+    if (updatingAccessIdsRef.current.has(documentId)) return;
+    updatingAccessIdsRef.current.add(documentId);
+    setUpdatingAccessIds(Array.from(updatingAccessIdsRef.current));
+    const normalizedDeptIds = visibility === "department" ? allowedDepartmentIds : [];
+    try {
+      const updated = await jsonRequest<DocumentRecord>(
+        `/api/documents/${encodeURIComponent(documentId)}`,
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json", ...getTenantHeaders() },
+          body: JSON.stringify({
+            visibility,
+            allowed_department_ids: normalizedDeptIds,
+          }),
+        },
+      );
+      if (mountedRef.current) {
+        setDocuments(prev =>
+          prev.map(item =>
+            item.document_id === documentId
+              ? {
+                  ...item,
+                  ...updated,
+                  visibility: updated?.visibility ?? visibility,
+                  allowed_department_ids: updated?.allowed_department_ids ?? normalizedDeptIds,
+                }
+              : item,
+          ),
+        );
+      }
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "无法更新文档可见权限", "error");
+    } finally {
+      updatingAccessIdsRef.current.delete(documentId);
+      if (mountedRef.current) {
+        setUpdatingAccessIds(Array.from(updatingAccessIdsRef.current));
       }
     }
   }
@@ -1333,9 +1406,13 @@ function WorkspaceInner() {
     dispatch(setWorkspaceActiveView("detail"));
     syncUrl("detail", id);
     try {
+      const headers = getTenantHeaders();
       const loaded = await jsonRequest<DocumentDetail>(
         `/api/documents/${encodeURIComponent(id)}`,
-        { signal: controller.signal },
+        {
+          signal: controller.signal,
+          headers: Object.keys(headers).length ? headers : undefined,
+        },
       );
       if (
         !mountedRef.current ||
@@ -1532,13 +1609,16 @@ function WorkspaceInner() {
                 <DocumentsView
                   documents={documents}
                   knowledgeBases={knowledgeBases}
+                  departments={tenants.find(t => t.id === activeTenantId)?.departments ?? []}
                   loading={loadingDocuments}
                   uploading={uploading}
                   movingDocumentIds={movingDocumentIds}
+                  updatingAccessIds={updatingAccessIds}
                   onUpload={upload}
                   onOpen={id => void openDocument(id)}
                   onCreateKnowledgeBase={createKnowledgeBase}
                   onMoveDocument={moveDocument}
+                  onUpdateAccess={updateDocumentAccess}
                   onNotice={setNotice}
                 />
               )}
@@ -1633,24 +1713,39 @@ function buildPaginationItems(currentPage: number, totalPages: number): Array<nu
 function DocumentsView({
   documents,
   knowledgeBases,
+  departments = [],
   loading = false,
   uploading,
   movingDocumentIds,
+  updatingAccessIds = [],
   onUpload,
   onOpen,
   onCreateKnowledgeBase,
   onMoveDocument,
+  onUpdateAccess,
   onNotice,
 }: {
   documents: DocumentRecord[];
   knowledgeBases: KnowledgeBaseRecord[];
+  departments?: TenantDepartment[];
   loading?: boolean;
   uploading: boolean;
   movingDocumentIds: string[];
-  onUpload: (uploads: UploadCandidate[], knowledgeBaseId?: string, warnings?: string[]) => void;
+  updatingAccessIds?: string[];
+  onUpload: (
+    uploads: UploadCandidate[],
+    knowledgeBaseId?: string,
+    warnings?: string[],
+    access?: { visibility: VisibilityLevel; allowedDepartmentIds: string[] },
+  ) => void;
   onOpen: (id: string) => void;
   onCreateKnowledgeBase: (name: string) => Promise<KnowledgeBaseRecord | null>;
   onMoveDocument: (documentId: string, knowledgeBaseId: string) => void;
+  onUpdateAccess?: (
+    documentId: string,
+    visibility: VisibilityLevel,
+    allowedDepartmentIds: string[],
+  ) => void;
   onNotice: (message: string | null, tone?: "info" | "error") => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
@@ -1662,10 +1757,15 @@ function DocumentsView({
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState<number>(DEFAULT_DOCUMENT_PAGE_SIZE);
   const [target, setTarget] = useState<string>("");
+  const [uploadVisibility, setUploadVisibility] = useState<VisibilityLevel>("private");
+  const [uploadDepartmentId, setUploadDepartmentId] = useState<string>("");
   const [creating, setCreating] = useState(false);
   const [creatingSubmitting, setCreatingSubmitting] = useState(false);
   const [name, setName] = useState("");
   const effectiveTarget = target || knowledgeBases[0]?.id || "";
+  const effectiveUploadDepartmentId = departments.some(dept => dept.id === uploadDepartmentId)
+    ? uploadDepartmentId
+    : departments[0]?.id || "";
   const visible =
     filter === "all"
       ? documents
@@ -1727,7 +1827,14 @@ function DocumentsView({
       warnings.push(`一次最多上传 ${MAX_BATCH_FILES} 个文件，本次先处理前 ${MAX_BATCH_FILES} 个`);
     }
     if (batch.length) {
-      onUpload(batch, effectiveTarget, warnings);
+      const allowedDepartmentIds =
+        uploadVisibility === "department" && effectiveUploadDepartmentId
+          ? [effectiveUploadDepartmentId]
+          : [];
+      onUpload(batch, effectiveTarget, warnings, {
+        visibility: uploadVisibility,
+        allowedDepartmentIds,
+      });
     } else if (warnings.length) {
       onNotice(warnings.join("；"), "info");
     }
@@ -1803,6 +1910,36 @@ function DocumentsView({
               ))}
             </SelectContent>
           </Select>
+          <Select
+            value={uploadVisibility}
+            onValueChange={next => setUploadVisibility(next as VisibilityLevel)}
+          >
+            <SelectTrigger aria-label="默认上传权限" size="sm" className="w-32">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="private">私有</SelectItem>
+              <SelectItem value="tenant">租户可见</SelectItem>
+              <SelectItem value="department">仅指定部门</SelectItem>
+            </SelectContent>
+          </Select>
+          {uploadVisibility === "department" && departments.length > 0 ? (
+            <Select
+              value={effectiveUploadDepartmentId || undefined}
+              onValueChange={next => setUploadDepartmentId(next)}
+            >
+              <SelectTrigger aria-label="默认可见部门" size="sm" className="w-32">
+                <SelectValue placeholder="选择部门" />
+              </SelectTrigger>
+              <SelectContent>
+                {departments.map(dept => (
+                  <SelectItem key={dept.id} value={dept.id}>
+                    {dept.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          ) : null}
           <Button
             disabled={uploading || !effectiveTarget}
             onClick={() => input.current?.click()}
@@ -1978,11 +2115,12 @@ function DocumentsView({
               data-documents-table-container="true"
               className="min-h-0 flex-1 overflow-x-auto overflow-y-auto"
             >
-              <table className="w-full min-w-[720px] text-left text-sm">
+              <table className="w-full min-w-[880px] text-left text-sm">
                 <thead className="border-b border-[#e2ece9] bg-white text-xs text-[#5b6e6a]">
                   <tr className="h-9">
                     <th className="whitespace-nowrap px-5 font-medium">名称</th>
                     <th className="whitespace-nowrap px-5 font-medium">知识库</th>
+                    <th className="whitespace-nowrap px-5 font-medium">可见权限</th>
                     <th className="whitespace-nowrap px-5 font-medium">状态</th>
                     <th className="whitespace-nowrap px-5 text-right font-medium">分块</th>
                     <th className="whitespace-nowrap px-5 font-medium">解析器</th>
@@ -1992,6 +2130,11 @@ function DocumentsView({
                 <tbody>
                   {pagedDocuments.map(document => {
                     const formattedPath = formatPathEllipsis(document.document_name, 38);
+                    const docVisibility: VisibilityLevel = document.visibility ?? "private";
+                    const docAllowedDeptIds = document.allowed_department_ids ?? [];
+                    const selectedDeptId = docAllowedDeptIds[0] || departments[0]?.id || "";
+                    const accessDisabled =
+                      updatingAccessIds.includes(document.document_id) || !onUpdateAccess;
                     return (
                     <tr
                       key={document.document_id}
@@ -2036,6 +2179,65 @@ function DocumentsView({
                             ))}
                           </SelectContent>
                         </Select>
+                      </td>
+                      <td className="whitespace-nowrap px-5 py-2">
+                        <div className="flex items-center gap-1.5">
+                          <Select
+                            value={docVisibility}
+                            disabled={accessDisabled}
+                            onValueChange={next => {
+                              const nextVisibility = next as VisibilityLevel;
+                              if (nextVisibility === docVisibility) return;
+                              const nextDeptIds =
+                                nextVisibility === "department"
+                                  ? docAllowedDeptIds.length > 0
+                                    ? docAllowedDeptIds
+                                    : departments[0]?.id
+                                      ? [departments[0].id]
+                                      : []
+                                  : [];
+                              onUpdateAccess?.(document.document_id, nextVisibility, nextDeptIds);
+                            }}
+                          >
+                            <SelectTrigger
+                              size="sm"
+                              aria-label={`可见权限 ${document.document_name}`}
+                              className="w-28 text-xs"
+                            >
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="private">私有</SelectItem>
+                              <SelectItem value="tenant">租户可见</SelectItem>
+                              <SelectItem value="department">部门可见</SelectItem>
+                            </SelectContent>
+                          </Select>
+                          {docVisibility === "department" && departments.length > 0 ? (
+                            <Select
+                              value={selectedDeptId || undefined}
+                              disabled={accessDisabled}
+                              onValueChange={nextDeptId => {
+                                if (!nextDeptId || docAllowedDeptIds[0] === nextDeptId) return;
+                                onUpdateAccess?.(document.document_id, "department", [nextDeptId]);
+                              }}
+                            >
+                              <SelectTrigger
+                                size="sm"
+                                aria-label={`可见部门 ${document.document_name}`}
+                                className="w-28 text-xs"
+                              >
+                                <SelectValue placeholder="选择部门" />
+                              </SelectTrigger>
+                              <SelectContent>
+                                {departments.map(dept => (
+                                  <SelectItem key={dept.id} value={dept.id}>
+                                    {dept.name}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          ) : null}
+                        </div>
                       </td>
                       <td className="whitespace-nowrap px-5 py-2">
                         {document.status === "ready" ? (

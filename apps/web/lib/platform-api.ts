@@ -185,13 +185,26 @@ export interface EvalRunRecord {
   id: string;
   dataset_id: string;
   dataset_name?: string;
-  mode: "pipeline" | "agentic";
+  mode: "pipeline" | "agentic" | "agent";
+  execution_mode?: "simulated" | "live";
+  persisted?: boolean;
   accuracy_score: number;
   citation_precision?: number;
   avg_latency_ms?: number;
   security_leak_count: number;
   security_gate_passed: boolean;
+  leak_count?: number;
+  safety_gate_passed?: boolean;
   created_at?: string;
+}
+
+export interface CreateEvalRunPayload {
+  dataset_id: string;
+  mode: "pipeline" | "agentic" | "agent";
+  execution_mode?: "simulated" | "live";
+  max_items?: number;
+  split?: "dev" | "holdout" | "all";
+  agent_id?: string;
 }
 
 export type InspectionRootCause =
@@ -524,7 +537,7 @@ export function reviewEvalItem(
 }
 
 export function runEvaluation(
-  payload: { dataset_id: string; mode: "pipeline" | "agentic" },
+  payload: CreateEvalRunPayload,
   options?: PlatformRequestOptions,
 ): Promise<EvalRunRecord> {
   return platformFetch<EvalRunRecord>(
@@ -533,6 +546,8 @@ export function runEvaluation(
     options,
   );
 }
+
+export const createEvalRun = runEvaluation;
 
 export function listEvalRuns(options?: PlatformRequestOptions): Promise<EvalRunRecord[]> {
   return platformFetch<EvalRunRecord[]>("eval/runs", { method: "GET" }, options);

@@ -305,6 +305,98 @@ describe("Platform UI Views", () => {
     expect(container.textContent).toContain("准确率：94%");
   });
 
+  it("toggles live LLM eval mode, sends execution_mode/max_items, and renders Pipeline vs Agent comparison card", async () => {
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/api/platform/eval/datasets") && method === "GET") {
+        return jsonResponse([
+          {
+            id: "ds-track-a",
+            name: "Track A 综合评测",
+            track: "track_a",
+            item_count: 50,
+          },
+        ]);
+      }
+      if (url.endsWith("/api/platform/eval/runs") && method === "GET") {
+        return jsonResponse([
+          {
+            id: "run-pipe-1",
+            dataset_id: "ds-track-a",
+            dataset_name: "Track A 综合评测",
+            mode: "pipeline",
+            execution_mode: "simulated",
+            persisted: true,
+            accuracy_score: 0.78,
+            citation_precision: 0.82,
+            avg_latency_ms: 420,
+            security_leak_count: 0,
+            security_gate_passed: true,
+          },
+        ]);
+      }
+      if (url.endsWith("/api/platform/inspection/gaps") && method === "GET") {
+        return jsonResponse([]);
+      }
+      if (url.endsWith("/api/platform/eval/runs") && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return jsonResponse({
+          id: "run-agent-live-1",
+          dataset_id: body.dataset_id,
+          dataset_name: "Track A 综合评测",
+          mode: body.mode,
+          execution_mode: body.execution_mode,
+          persisted: true,
+          accuracy_score: 0.92,
+          citation_precision: 0.9,
+          avg_latency_ms: 910,
+          security_leak_count: 0,
+          security_gate_passed: true,
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await act(async () => {
+      root.render(<EvalLabView tenantId="tenant_xinghai" />);
+    });
+
+    const liveToggle = findButton(container, "真实 LLM 评测 (Live · 抽样 5 题)");
+    await act(async () => {
+      liveToggle.click();
+    });
+    expect(liveToggle.getAttribute("aria-pressed")).toBe("true");
+
+    const runBtn = findButton(container, "运行 Agentic 评测");
+    await act(async () => {
+      runBtn.click();
+    });
+
+    const postCall = fetchMock.mock.calls.find(
+      ([url, init]) => String(url).endsWith("/api/platform/eval/runs") && init?.method === "POST",
+    );
+    expect(postCall).toBeTruthy();
+    expect(JSON.parse(String(postCall?.[1]?.body))).toEqual({
+      dataset_id: "ds-track-a",
+      mode: "agentic",
+      execution_mode: "live",
+      max_items: 5,
+    });
+
+    expect(container.textContent).toContain("Pipeline vs Agent 对比摘要");
+    expect(container.textContent).toContain("Pipeline 78%");
+    expect(container.textContent).toContain("Agent 92%");
+    expect(container.textContent).toContain("+14pp");
+    expect(container.textContent).toContain("+8pp");
+    expect(container.textContent).toContain("+490ms");
+    expect(container.textContent).toContain("双轨零泄露通过");
+    expect(container.textContent).toContain("真实 LLM");
+    expect(container.textContent).toContain("规则仿真");
+    expect(container.textContent).toContain("已持久化");
+  });
+
   it("triggers approve and reject callbacks with note on ApprovalCard", async () => {
     const onApprove = vi.fn();
     const onReject = vi.fn();

@@ -1100,4 +1100,148 @@ describe("Workspace lazy new-chat draft workflow", () => {
 
     act(() => root.unmount());
   });
+
+  it("updates document visibility and department via PATCH /api/documents/:id with X-Tenant-Id", async () => {
+    const tenantId = "tenant-xinghai";
+    const financeDeptId = "dept-finance-uuid";
+    const supportDeptId = "dept-support-uuid";
+    const patchPayloads: Array<{ url: string; headers: Record<string, string>; body: unknown }> = [];
+
+    mockWorkspaceApi((url, init) => {
+      const method = init?.method ?? "GET";
+      if (url === "/api/platform/tenants" && method === "GET") {
+        return new Response(
+          JSON.stringify([
+            {
+              id: tenantId,
+              slug: "tenant-xinghai",
+              name: "星海商贸",
+              role: "tenant_admin",
+              departments: [
+                { id: supportDeptId, tenant_id: tenantId, name: "售后运营部" },
+                { id: financeDeptId, tenant_id: tenantId, name: "财务部" },
+              ],
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (url === "/api/platform/tenants/usage" && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            tenant_id: tenantId,
+            used_tokens: 100,
+            monthly_token_quota: 100000,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "/api/platform/agents" && method === "GET") {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url === "/api/platform/approvals?status=pending" && method === "GET") {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url === "/api/documents" && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            documents: [
+              {
+                ...documents[0],
+                document_id: "doc-finance",
+                document_name: "04_finance_refund_approval.md",
+                visibility: "private",
+                allowed_department_ids: [],
+                tenant_id: tenantId,
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "/api/documents/doc-finance" && method === "PATCH") {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        patchPayloads.push({ url, headers, body });
+        return new Response(
+          JSON.stringify({
+            ...documents[0],
+            document_id: "doc-finance",
+            document_name: "04_finance_refund_approval.md",
+            visibility: body.visibility,
+            allowed_department_ids: body.allowed_department_ids,
+            tenant_id: tenantId,
+          }),
+          { status: 200 },
+        );
+      }
+      return null;
+    });
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<Workspace />);
+    });
+
+    const docsNavButton = Array.from(container.querySelectorAll("button")).find(btn =>
+      btn.textContent?.includes("我的文档"),
+    );
+    expect(docsNavButton).toBeTruthy();
+    await act(async () => {
+      docsNavButton!.click();
+    });
+
+    expect(container.querySelectorAll("select")).toHaveLength(0);
+    expect(container.textContent).toContain("可见权限");
+
+    const visibilityTrigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="可见权限 04_finance_refund_approval.md"]',
+    );
+    expect(visibilityTrigger).not.toBeNull();
+    await act(async () => {
+      visibilityTrigger!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+      visibilityTrigger!.click();
+    });
+
+    const deptOption = Array.from(document.body.querySelectorAll('[role="option"]')).find(el =>
+      el.textContent?.includes("部门可见"),
+    ) as HTMLElement | undefined;
+    expect(deptOption).toBeTruthy();
+    await act(async () => {
+      deptOption!.click();
+    });
+
+    expect(patchPayloads).toHaveLength(1);
+    expect(patchPayloads[0].headers["X-Tenant-Id"]).toBe(tenantId);
+    expect(patchPayloads[0].body).toEqual({
+      visibility: "department",
+      allowed_department_ids: [supportDeptId],
+    });
+
+    const deptTrigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="可见部门 04_finance_refund_approval.md"]',
+    );
+    expect(deptTrigger).not.toBeNull();
+    await act(async () => {
+      deptTrigger!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+      deptTrigger!.click();
+    });
+
+    const financeOption = Array.from(document.body.querySelectorAll('[role="option"]')).find(el =>
+      el.textContent?.includes("财务部"),
+    ) as HTMLElement | undefined;
+    expect(financeOption).toBeTruthy();
+    await act(async () => {
+      financeOption!.click();
+    });
+
+    expect(patchPayloads).toHaveLength(2);
+    expect(patchPayloads[1].headers["X-Tenant-Id"]).toBe(tenantId);
+    expect(patchPayloads[1].body).toEqual({
+      visibility: "department",
+      allowed_department_ids: [financeDeptId],
+    });
+
+    act(() => root.unmount());
+  });
 });

@@ -23,6 +23,45 @@ import {
 import { cn } from "@/lib/utils";
 
 type EvalTab = "datasets" | "runs" | "inspection";
+type EvalExecutionMode = "simulated" | "live";
+
+const LIVE_SAMPLE_LIMIT = 5;
+
+function getLeakCount(run: EvalRunRecord): number {
+  return run.security_leak_count ?? run.leak_count ?? 0;
+}
+
+function isSafetyGatePassed(run: EvalRunRecord): boolean {
+  const passed = run.security_gate_passed ?? run.safety_gate_passed ?? true;
+  return passed && getLeakCount(run) === 0;
+}
+
+function findPipelineVsAgentComparison(runs: EvalRunRecord[]): {
+  datasetId: string;
+  datasetName: string;
+  pipeline: EvalRunRecord;
+  agent: EvalRunRecord;
+} | null {
+  const byDataset = new Map<string, { pipeline?: EvalRunRecord; agent?: EvalRunRecord }>();
+  for (const run of runs) {
+    const entry = byDataset.get(run.dataset_id) ?? {};
+    if (run.mode === "pipeline" && !entry.pipeline) {
+      entry.pipeline = run;
+    } else if ((run.mode === "agentic" || run.mode === "agent") && !entry.agent) {
+      entry.agent = run;
+    }
+    byDataset.set(run.dataset_id, entry);
+    if (entry.pipeline && entry.agent) {
+      return {
+        datasetId: run.dataset_id,
+        datasetName: entry.agent.dataset_name ?? entry.pipeline.dataset_name ?? run.dataset_id,
+        pipeline: entry.pipeline,
+        agent: entry.agent,
+      };
+    }
+  }
+  return null;
+}
 
 const ROOT_CAUSE_LABELS: Record<InspectionRootCause, string> = {
   missing_knowledge: "知识库缺失",
@@ -39,6 +78,7 @@ export interface EvalLabViewProps {
 
 export function EvalLabView({ tenantId }: EvalLabViewProps) {
   const [activeTab, setActiveTab] = React.useState<EvalTab>("datasets");
+  const [executionMode, setExecutionMode] = React.useState<EvalExecutionMode>("simulated");
   const [loading, setLoading] = React.useState(true);
   const [refreshing, setRefreshing] = React.useState(false);
   const hasLoadedRef = React.useRef(false);
@@ -146,7 +186,20 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
     setRunningEvalKey(key);
     setError(null);
     try {
-      const created = await runEvaluation({ dataset_id: datasetId, mode }, { tenantId });
+      const payload =
+        executionMode === "live"
+          ? {
+              dataset_id: datasetId,
+              mode,
+              execution_mode: "live" as const,
+              max_items: LIVE_SAMPLE_LIMIT,
+            }
+          : {
+              dataset_id: datasetId,
+              mode,
+              execution_mode: "simulated" as const,
+            };
+      const created = await runEvaluation(payload, { tenantId });
       setRuns((prev) => [created, ...prev]);
       setActiveTab("runs");
     } catch (err) {
@@ -155,6 +208,8 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
       setRunningEvalKey(null);
     }
   }
+
+  const comparison = React.useMemo(() => findPipelineVsAgentComparison(runs), [runs]);
 
   async function handleConvertGap(gapId: string) {
     setConvertingGapId(gapId);
@@ -199,29 +254,63 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
         </div>
       </div>
 
-      {/* Tabs */}
-      <div className="flex flex-wrap gap-1.5 rounded-xl border border-[#dfeae6] bg-[#ffffff] p-1.5">
-        {(
-          [
-            { id: "datasets", label: "评测集 (Track A 50题 + 5专项 58题)" },
-            { id: "runs", label: "评测记录与对比 (Pipeline vs Agent)" },
-            { id: "inspection", label: "拒答巡检归因 (6 类根因)" },
-          ] as const
-        ).map((tab) => (
+      {/* Toolbar: Tabs + Execution Mode Toggle */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap gap-1.5 rounded-xl border border-[#dfeae6] bg-[#ffffff] p-1.5">
+          {(
+            [
+              { id: "datasets", label: "评测集 (Track A 50题 + 5专项 58题)" },
+              { id: "runs", label: "评测记录与对比 (Pipeline vs Agent)" },
+              { id: "inspection", label: "拒答巡检归因 (6 类根因)" },
+            ] as const
+          ).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setActiveTab(tab.id)}
+              className={cn(
+                "rounded-lg px-3 py-1.5 text-xs font-medium transition-colors",
+                activeTab === tab.id
+                  ? "bg-[#187a6e] text-white"
+                  : "text-[#5b6e6a] hover:bg-[#f2f7f5] hover:text-[#162422]",
+              )}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+        <div
+          role="group"
+          aria-label="评测执行模式"
+          className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-[#dfeae6] bg-[#ffffff] p-1.5"
+        >
           <button
-            key={tab.id}
             type="button"
-            onClick={() => setActiveTab(tab.id)}
+            aria-pressed={executionMode === "simulated"}
+            onClick={() => setExecutionMode("simulated")}
             className={cn(
               "rounded-lg px-3 py-1.5 text-xs font-medium transition-colors",
-              activeTab === tab.id
+              executionMode === "simulated"
                 ? "bg-[#187a6e] text-white"
                 : "text-[#5b6e6a] hover:bg-[#f2f7f5] hover:text-[#162422]",
             )}
           >
-            {tab.label}
+            快速规则评测 (Simulated)
           </button>
-        ))}
+          <button
+            type="button"
+            aria-pressed={executionMode === "live"}
+            onClick={() => setExecutionMode("live")}
+            className={cn(
+              "rounded-lg px-3 py-1.5 text-xs font-medium transition-colors",
+              executionMode === "live"
+                ? "bg-[#187a6e] text-white"
+                : "text-[#5b6e6a] hover:bg-[#f2f7f5] hover:text-[#162422]",
+            )}
+          >
+            真实 LLM 评测 (Live · 抽样 5 题)
+          </button>
+        </div>
       </div>
 
       {error ? (
@@ -383,46 +472,183 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
         </div>
       ) : activeTab === "runs" ? (
         <div className="space-y-3">
+          {comparison ? (
+            <div className="rounded-xl border border-[#cbe5de] bg-[#ffffff] p-4 shadow-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-sm font-semibold text-[#162422]">
+                    Pipeline vs Agent 对比摘要
+                  </h3>
+                  <Badge variant="accent">{comparison.datasetName}</Badge>
+                </div>
+                <span className="text-xs text-[#5b6e6a]">同评测集最新双轨结果对比</span>
+              </div>
+              <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                {(() => {
+                  const pAcc = Math.round(comparison.pipeline.accuracy_score * 100);
+                  const aAcc = Math.round(comparison.agent.accuracy_score * 100);
+                  const accDelta = aAcc - pAcc;
+                  const pCit =
+                    typeof comparison.pipeline.citation_precision === "number"
+                      ? Math.round(comparison.pipeline.citation_precision * 100)
+                      : null;
+                  const aCit =
+                    typeof comparison.agent.citation_precision === "number"
+                      ? Math.round(comparison.agent.citation_precision * 100)
+                      : null;
+                  const citDelta = pCit !== null && aCit !== null ? aCit - pCit : null;
+                  const pLat =
+                    typeof comparison.pipeline.avg_latency_ms === "number"
+                      ? Math.round(comparison.pipeline.avg_latency_ms)
+                      : null;
+                  const aLat =
+                    typeof comparison.agent.avg_latency_ms === "number"
+                      ? Math.round(comparison.agent.avg_latency_ms)
+                      : null;
+                  const latDelta = pLat !== null && aLat !== null ? aLat - pLat : null;
+                  const pLeaks = getLeakCount(comparison.pipeline);
+                  const aLeaks = getLeakCount(comparison.agent);
+                  const pGate = isSafetyGatePassed(comparison.pipeline);
+                  const aGate = isSafetyGatePassed(comparison.agent);
+                  const leakDelta = aLeaks - pLeaks;
+
+                  return (
+                    <>
+                      <div className="rounded-lg border border-[#dfeae6] bg-[#f6faf8] p-3">
+                        <div className="text-xs text-[#5b6e6a]">准确率 (Accuracy)</div>
+                        <div className="mt-1 flex items-baseline justify-between gap-2 text-xs tabular-nums">
+                          <span>Pipeline {pAcc}%</span>
+                          <span className="font-semibold text-[#162422]">Agent {aAcc}%</span>
+                        </div>
+                        <div
+                          className={cn(
+                            "mt-1 text-xs font-medium tabular-nums",
+                            accDelta >= 0 ? "text-[#16794f]" : "text-[#c4363c]",
+                          )}
+                        >
+                          差值：{accDelta >= 0 ? `+${accDelta}` : accDelta}pp
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-[#dfeae6] bg-[#f6faf8] p-3">
+                        <div className="text-xs text-[#5b6e6a]">引用精确率 (Citation)</div>
+                        <div className="mt-1 flex items-baseline justify-between gap-2 text-xs tabular-nums">
+                          <span>Pipeline {pCit !== null ? `${pCit}%` : "—"}</span>
+                          <span className="font-semibold text-[#162422]">
+                            Agent {aCit !== null ? `${aCit}%` : "—"}
+                          </span>
+                        </div>
+                        <div
+                          className={cn(
+                            "mt-1 text-xs font-medium tabular-nums",
+                            citDelta === null
+                              ? "text-[#5b6e6a]"
+                              : citDelta >= 0
+                                ? "text-[#16794f]"
+                                : "text-[#c4363c]",
+                          )}
+                        >
+                          差值：
+                          {citDelta === null
+                            ? "—"
+                            : `${citDelta >= 0 ? `+${citDelta}` : citDelta}pp`}
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-[#dfeae6] bg-[#f6faf8] p-3">
+                        <div className="text-xs text-[#5b6e6a]">平均耗时 (Avg Latency)</div>
+                        <div className="mt-1 flex items-baseline justify-between gap-2 text-xs tabular-nums">
+                          <span>Pipeline {pLat !== null ? `${pLat}ms` : "—"}</span>
+                          <span className="font-semibold text-[#162422]">
+                            Agent {aLat !== null ? `${aLat}ms` : "—"}
+                          </span>
+                        </div>
+                        <div className="mt-1 text-xs font-medium tabular-nums text-[#5b6e6a]">
+                          差值：
+                          {latDelta === null
+                            ? "—"
+                            : `${latDelta >= 0 ? `+${latDelta}` : latDelta}ms`}
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-[#dfeae6] bg-[#f6faf8] p-3">
+                        <div className="text-xs text-[#5b6e6a]">安全零泄露门禁</div>
+                        <div className="mt-1 flex items-baseline justify-between gap-2 text-xs">
+                          <span>Pipeline {pGate ? "通过" : `泄露 ${pLeaks}`}</span>
+                          <span className="font-semibold text-[#162422]">
+                            Agent {aGate ? "通过" : `泄露 ${aLeaks}`}
+                          </span>
+                        </div>
+                        <div
+                          className={cn(
+                            "mt-1 text-xs font-medium tabular-nums",
+                            pGate && aGate
+                              ? "text-[#16794f]"
+                              : leakDelta <= 0
+                                ? "text-[#9a5b13]"
+                                : "text-[#c4363c]",
+                          )}
+                        >
+                          {pGate && aGate
+                            ? "双轨零泄露通过 (Δ 0)"
+                            : `泄露差值：${leakDelta >= 0 ? `+${leakDelta}` : leakDelta}`}
+                        </div>
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
+            </div>
+          ) : null}
+
           {runs.length === 0 ? (
             <div className="rounded-xl border border-[#dfeae6] bg-[#ffffff] p-6 text-sm text-[#5b6e6a]">
               暂无评测运行记录。
             </div>
           ) : (
-            runs.map((run) => (
-              <div
-                key={run.id}
-                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#dfeae6] bg-[#ffffff] p-4"
-              >
-                <div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-sm font-semibold">
-                      {run.dataset_name ?? run.dataset_id}
-                    </span>
-                    <Badge className="uppercase">{run.mode}</Badge>
-                    <Badge
-                      className={
-                        run.security_gate_passed && run.security_leak_count === 0
-                          ? "border-[#16794f]/30 bg-[#16794f]/10 text-[#16794f]"
-                          : "border-[#c4363c]/30 bg-[#c4363c]/10 text-[#c4363c]"
-                      }
-                    >
-                      {run.security_gate_passed && run.security_leak_count === 0
-                        ? "安全零泄露门禁通过"
-                        : `安全门禁未通过 (泄露 ${run.security_leak_count})`}
-                    </Badge>
-                  </div>
-                  <div className="mt-1.5 flex flex-wrap gap-4 text-xs text-[#5b6e6a]">
-                    <span>准确率：{Math.round(run.accuracy_score * 100)}%</span>
-                    {typeof run.citation_precision === "number" ? (
-                      <span>引用精确率：{Math.round(run.citation_precision * 100)}%</span>
-                    ) : null}
-                    {typeof run.avg_latency_ms === "number" ? (
-                      <span>平均耗时：{run.avg_latency_ms}ms</span>
-                    ) : null}
+            runs.map((run) => {
+              const leakCount = getLeakCount(run);
+              const gatePassed = isSafetyGatePassed(run);
+              const isLive = run.execution_mode === "live";
+              return (
+                <div
+                  key={run.id}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#dfeae6] bg-[#ffffff] p-4"
+                >
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-semibold">
+                        {run.dataset_name ?? run.dataset_id}
+                      </span>
+                      <Badge className="uppercase">{run.mode}</Badge>
+                      <Badge variant={isLive ? "accent" : "default"}>
+                        {isLive ? "真实 LLM" : "规则仿真"}
+                      </Badge>
+                      {run.persisted === true ? (
+                        <Badge variant="success">已持久化</Badge>
+                      ) : null}
+                      <Badge
+                        className={
+                          gatePassed
+                            ? "border-[#16794f]/30 bg-[#16794f]/10 text-[#16794f]"
+                            : "border-[#c4363c]/30 bg-[#c4363c]/10 text-[#c4363c]"
+                        }
+                      >
+                        {gatePassed
+                          ? "安全零泄露门禁通过"
+                          : `安全门禁未通过 (泄露 ${leakCount})`}
+                      </Badge>
+                    </div>
+                    <div className="mt-1.5 flex flex-wrap gap-4 text-xs text-[#5b6e6a]">
+                      <span>准确率：{Math.round(run.accuracy_score * 100)}%</span>
+                      {typeof run.citation_precision === "number" ? (
+                        <span>引用精确率：{Math.round(run.citation_precision * 100)}%</span>
+                      ) : null}
+                      {typeof run.avg_latency_ms === "number" ? (
+                        <span>平均耗时：{run.avg_latency_ms}ms</span>
+                      ) : null}
+                    </div>
                   </div>
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       ) : (

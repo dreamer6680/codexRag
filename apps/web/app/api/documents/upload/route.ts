@@ -72,6 +72,14 @@ export async function POST(request: NextRequest) {
   if (typeof relativePath === "string" && relativePath) {
     upstreamForm.append("relative_path", relativePath);
   }
+  const visibility = form.get("visibility");
+  if (typeof visibility === "string" && visibility) {
+    upstreamForm.append("visibility", visibility);
+  }
+  const allowedDepartmentIds = form.get("allowed_department_ids");
+  if (typeof allowedDepartmentIds === "string" && allowedDepartmentIds) {
+    upstreamForm.append("allowed_department_ids", allowedDepartmentIds);
+  }
   if (extractedMarkdown) {
     upstreamForm.append("extracted_markdown", extractedMarkdown);
     upstreamForm.append("parser", "pdf-inspector");
@@ -81,9 +89,11 @@ export async function POST(request: NextRequest) {
     upstreamForm.append("pdf_type", inspection.pdf_type);
   }
 
+  const tenantId = request.headers.get("x-tenant-id");
   try {
     const response = await ragFetch("/rag/upload", {
       method: "POST",
+      headers: tenantId ? { "x-tenant-id": tenantId } : undefined,
       body: upstreamForm,
       signal: request.signal,
       timeoutMs: 900_000,
