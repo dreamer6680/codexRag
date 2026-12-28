@@ -10,18 +10,20 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import os
 import re
 import time
 import uuid
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.auth import AuthenticatedUser, resolve_user_or_dev
@@ -47,6 +49,7 @@ from app.evaluation.runner import (
     normalize_citation_dict,
     normalize_trace_step,
     prediction_from_query_response,
+    summarize_stage_timings_from_steps,
 )
 from app.stream_events import (
     StreamEventCallback,
@@ -128,7 +131,65 @@ class PlatformRuntime:
     eval_run_records: dict[str, dict[str, Any]] = field(default_factory=dict)
     active_eval_runs: dict[str, dict[str, Any]] = field(default_factory=dict)
     active_benchmark_runs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    eval_stream_subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = field(
+        default_factory=dict
+    )
+    benchmark_stream_subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = field(
+        default_factory=dict
+    )
     background_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+
+    def _subscriber_map(
+        self, channel: Literal["eval", "benchmark"]
+    ) -> dict[str, set[asyncio.Queue[dict[str, Any]]]]:
+        return (
+            self.eval_stream_subscribers
+            if channel == "eval"
+            else self.benchmark_stream_subscribers
+        )
+
+    def subscribe_run(
+        self, channel: Literal["eval", "benchmark"], run_id: str
+    ) -> asyncio.Queue[dict[str, Any]]:
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)
+        self._subscriber_map(channel).setdefault(run_id, set()).add(queue)
+        return queue
+
+    def unsubscribe_run(
+        self,
+        channel: Literal["eval", "benchmark"],
+        run_id: str,
+        queue: asyncio.Queue[dict[str, Any]],
+    ) -> None:
+        bucket_map = self._subscriber_map(channel)
+        bucket = bucket_map.get(run_id)
+        if not bucket:
+            return
+        bucket.discard(queue)
+        if not bucket:
+            bucket_map.pop(run_id, None)
+
+    def publish_run_event(
+        self,
+        channel: Literal["eval", "benchmark"],
+        run_id: str,
+        event_type: str,
+        data: dict[str, Any],
+    ) -> None:
+        bucket = self._subscriber_map(channel).get(run_id)
+        if not bucket:
+            return
+        payload = {"event": event_type, "data": data}
+        for queue in list(bucket):
+            if queue.full():
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                queue.put_nowait(payload)
+            except asyncio.QueueFull:
+                pass
 
     def spawn_background_task(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro)
@@ -319,7 +380,8 @@ class EvalRunCreateBody(BaseModel):
     dataset_id: str = Field(min_length=1)
     mode: Literal["pipeline", "agentic", "agent", "both"] = "agentic"
     execution_mode: Literal["simulated", "live"] = "simulated"
-    max_items: int | None = Field(default=None, ge=1, le=50)
+    max_items: int | None = Field(default=None, ge=1, le=500)
+    run_all: bool = False
     split: Literal["dev", "holdout", "all"] | None = None
     agent_id: str | None = None
     async_run: bool = False
@@ -334,7 +396,8 @@ class BenchmarkExecuteBody(BaseModel):
     run_tag: str = Field(default="manual", min_length=1, max_length=80)
     mode: Literal["retrieval_only", "pipeline", "agent"] = "retrieval_only"
     dataset_id: str | None = None
-    max_items: int | None = Field(default=None, ge=1, le=200)
+    max_items: int | None = Field(default=None, ge=1, le=500)
+    run_all: bool = False
     async_run: bool = False
     enable_thinking: bool = False
 
@@ -477,6 +540,27 @@ _LIVE_THINKING_MAX_CHARS = 8000
 _LIVE_ANSWER_MAX_CHARS = 4000
 _LIVE_RESULT_PREVIEW_CHARS = 300
 _LIVE_STEPS_MAX = 40
+_SSE_DELTA_THROTTLE_S = 0.08
+
+
+def _build_planned_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    planned: list[dict[str, Any]] = []
+    for idx, it in enumerate(items, start=1):
+        planned.append(
+            {
+                "index": idx,
+                "item_id": str(it.get("id") or f"Q{idx}"),
+                "question": str(it.get("question") or ""),
+                "category": str(it.get("type") or it.get("suite") or ""),
+                "expected_answer": str(
+                    it.get("reference_answer")
+                    or it.get("expected_answer")
+                    or it.get("gold_answer")
+                    or ""
+                ).strip(),
+            }
+        )
+    return planned
 
 
 def _reset_live_stream_state(state: dict[str, Any]) -> None:
@@ -485,10 +569,61 @@ def _reset_live_stream_state(state: dict[str, Any]) -> None:
     state["current_thinking"] = ""
     state["current_answer_preview"] = ""
     state["current_steps"] = []
+    state["current_item_started_at_perf"] = time.perf_counter()
 
 
-def _attach_live_stream_state(active_state: dict[str, Any]) -> StreamEventCallback:
+def _snapshot_live_steps(
+    state: dict[str, Any],
+    *,
+    finalize_running: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, int], float]:
+    """返回清洗后的步骤列表（带实时 duration_ms）、阶段耗时汇总与单题已耗时。"""
+    now = time.perf_counter()
+    item_started = state.get("current_item_started_at_perf")
+    item_elapsed_ms = (
+        max(0.0, round((now - float(item_started)) * 1000.0, 1))
+        if item_started is not None
+        else 0.0
+    )
+    clean_steps: list[dict[str, Any]] = []
+    for raw in state.get("current_steps") or []:
+        if not isinstance(raw, dict):
+            continue
+        step = {k: v for k, v in raw.items() if not str(k).startswith("_")}
+        if step.get("status") == "running" and raw.get("_started_perf") is not None:
+            step["duration_ms"] = max(
+                0, int(round((now - float(raw["_started_perf"])) * 1000.0))
+            )
+            if finalize_running:
+                step["status"] = "done"
+        clean_steps.append(step)
+    stage_timings = summarize_stage_timings_from_steps(clean_steps)
+    return clean_steps, stage_timings, item_elapsed_ms
+
+
+def _attach_live_stream_state(
+    active_state: dict[str, Any],
+    *,
+    on_change: Callable[[bool], None] | None = None,
+) -> StreamEventCallback:
     """Create a StreamEventCallback that updates live progress/thinking/steps on `active_state`."""
+    last_throttled_push = 0.0
+
+    def _notify(immediate: bool = True) -> None:
+        nonlocal last_throttled_push
+        if on_change is None:
+            return
+        now = time.perf_counter()
+        if not immediate and (now - last_throttled_push) < _SSE_DELTA_THROTTLE_S:
+            return
+        last_throttled_push = now
+        on_change(immediate)
+
+    def _offset_ms(now: float) -> int:
+        started = active_state.get("current_item_started_at_perf")
+        if started is None:
+            return 0
+        return max(0, int(round((now - float(started)) * 1000.0)))
 
     def _current_round() -> int:
         steps: list[dict[str, Any]] = active_state.setdefault("current_steps", [])
@@ -501,9 +636,15 @@ def _attach_live_stream_state(active_state: dict[str, Any]) -> StreamEventCallba
         return 1
 
     def _finish_running(kinds: set[str], round_filter: int | None = None) -> None:
+        now = time.perf_counter()
         for step in active_state.setdefault("current_steps", []):
             if step.get("kind") in kinds and step.get("status") == "running":
                 if round_filter is None or step.get("round") == round_filter:
+                    if step.get("_started_perf") is not None:
+                        step["duration_ms"] = max(
+                            0,
+                            int(round((now - float(step["_started_perf"])) * 1000.0)),
+                        )
                     step["status"] = "done"
 
     def _append_step(step: dict[str, Any]) -> None:
@@ -515,6 +656,7 @@ def _attach_live_stream_state(active_state: dict[str, Any]) -> StreamEventCallba
     async def _on_event(event: dict[str, Any]) -> None:
         if not isinstance(event, dict):
             return
+        now = time.perf_counter()
         ev_type = str(event.get("type") or "").strip().lower()
         steps: list[dict[str, Any]] = active_state.setdefault("current_steps", [])
 
@@ -526,15 +668,63 @@ def _attach_live_stream_state(active_state: dict[str, Any]) -> StreamEventCallba
             if message:
                 active_state["current_status_message"] = message
             _finish_running({"status"})
-            if message:
+            if stage in {"generating", "answering"}:
+                _finish_running({"thinking"})
+                # 为生成阶段提前开启一条 answering 计时步骤
+                has_running_ans = any(
+                    s.get("kind") == "answering" and s.get("status") == "running"
+                    for s in steps
+                )
+                if not has_running_ans:
+                    _append_step(
+                        {
+                            "id": f"r{int(event.get('round') or _current_round())}_answering",
+                            "round": int(event.get("round") or _current_round()),
+                            "kind": "answering",
+                            "name": "生成最终回答",
+                            "status": "running",
+                            "message": message or "正在生成最终回答…",
+                            "started_offset_ms": _offset_ms(now),
+                            "duration_ms": 0,
+                            "_started_perf": now,
+                        }
+                    )
+            elif stage == "thinking":
+                rnd = int(event.get("round") or _current_round())
+                has_running_think = any(
+                    s.get("kind") == "thinking"
+                    and s.get("round") == rnd
+                    and s.get("status") == "running"
+                    for s in steps
+                )
+                if not has_running_think:
+                    _append_step(
+                        {
+                            "id": f"r{rnd}_thinking",
+                            "round": rnd,
+                            "kind": "thinking",
+                            "name": f"第 {rnd} 轮深度思考",
+                            "status": "running",
+                            "message": message or f"第 {rnd} 轮深度思考中…",
+                            "started_offset_ms": _offset_ms(now),
+                            "duration_ms": 0,
+                            "_started_perf": now,
+                        }
+                    )
+            elif message and stage not in {"retrieving", "tooling"}:
                 _append_step(
                     {
+                        "id": f"status_{len(steps) + 1}",
                         "round": int(event.get("round") or _current_round()),
                         "kind": "status",
                         "status": "running",
                         "message": message,
+                        "started_offset_ms": _offset_ms(now),
+                        "duration_ms": 0,
+                        "_started_perf": now,
                     }
                 )
+            _notify(immediate=True)
         elif ev_type == "thinking_delta":
             delta = str(event.get("delta") or "")
             rnd = int(event.get("round") or _current_round())
@@ -553,17 +743,25 @@ def _attach_live_stream_state(active_state: dict[str, Any]) -> StreamEventCallba
             if existing is None:
                 _append_step(
                     {
+                        "id": f"r{rnd}_thinking",
                         "round": rnd,
                         "kind": "thinking",
+                        "name": f"第 {rnd} 轮深度思考",
                         "status": "running",
                         "message": (delta.strip()[:160] or f"第 {rnd} 轮深度思考"),
+                        "started_offset_ms": _offset_ms(now),
+                        "duration_ms": 0,
+                        "_started_perf": now,
                     }
                 )
             else:
                 existing["status"] = "running"
+                if existing.get("_started_perf") is None:
+                    existing["_started_perf"] = now
                 preview = str(active_state.get("current_thinking") or "").strip()
                 if preview:
                     existing["message"] = preview[-160:]
+            _notify(immediate=False)
         elif ev_type == "tool_start":
             rnd = int(event.get("round") or _current_round())
             tool_name = str(event.get("name") or "").strip()
@@ -572,7 +770,7 @@ def _attach_live_stream_state(active_state: dict[str, Any]) -> StreamEventCallba
                 if isinstance(event.get("arguments"), dict)
                 else {}
             )
-            inv_id = str(event.get("id") or "")
+            inv_id = str(event.get("id") or f"r{rnd}_tool_{len(steps) + 1}")
             _finish_running({"thinking", "status"}, round_filter=rnd)
             low_name = tool_name.lower()
             is_search = (
@@ -582,19 +780,27 @@ def _attach_live_stream_state(active_state: dict[str, Any]) -> StreamEventCallba
             )
             active_state["current_stage"] = "retrieving" if is_search else "tooling"
             if is_search and tool_args.get("query"):
-                active_state["current_status_message"] = f"正在检索：{str(tool_args['query'])[:60]}"
+                msg = f"正在检索：{str(tool_args['query'])[:60]}"
             elif tool_name:
-                active_state["current_status_message"] = f"正在调用工具：{tool_name}"
+                msg = f"正在调用工具：{tool_name}"
+            else:
+                msg = "正在执行工具…"
+            active_state["current_status_message"] = msg
             step_entry: dict[str, Any] = {
+                "id": inv_id,
                 "round": rnd,
                 "kind": "tool",
+                "stage": "retrieving" if is_search else "tooling",
                 "name": tool_name,
                 "arguments": tool_args,
                 "status": "running",
+                "message": msg,
+                "started_offset_ms": _offset_ms(now),
+                "duration_ms": 0,
+                "_started_perf": now,
             }
-            if inv_id:
-                step_entry["id"] = inv_id
             _append_step(step_entry)
+            _notify(immediate=True)
         elif ev_type == "tool_end":
             rnd = int(event.get("round") or _current_round())
             inv = event.get("invocation") if isinstance(event.get("invocation"), dict) else event
@@ -604,10 +810,16 @@ def _attach_live_stream_state(active_state: dict[str, Any]) -> StreamEventCallba
             final_status = "error" if raw_status == "error" else "done"
             dur_ms = int(round(float(inv.get("duration_ms") or 0)))
             result_preview = str(inv.get("result") or "")[:_LIVE_RESULT_PREVIEW_CHARS]
+            low_name = tool_name.lower()
+            is_search = (
+                low_name.startswith("search_knowledge")
+                or low_name.startswith("rag_retrieve")
+                or low_name in {"retrieve", "knowledge_search"}
+            )
 
             matched = None
             for step in reversed(steps):
-                if step.get("kind") != "tool" or step.get("status") != "running":
+                if step.get("kind") not in {"tool", "retrieving"} or step.get("status") != "running":
                     continue
                 if inv_id and step.get("id") == inv_id:
                     matched = step
@@ -616,42 +828,80 @@ def _attach_live_stream_state(active_state: dict[str, Any]) -> StreamEventCallba
                     matched = step
                     break
             if matched is not None:
+                if dur_ms <= 0 and matched.get("_started_perf") is not None:
+                    dur_ms = max(
+                        0, int(round((now - float(matched["_started_perf"])) * 1000.0))
+                    )
                 matched["status"] = final_status
                 matched["duration_ms"] = dur_ms
                 matched["result_preview"] = result_preview
             else:
                 step_entry = {
+                    "id": inv_id or f"r{rnd}_tool_{len(steps) + 1}",
                     "round": rnd,
                     "kind": "tool",
+                    "stage": "retrieving" if is_search else "tooling",
                     "name": tool_name,
                     "arguments": dict(inv.get("arguments") or {})
                     if isinstance(inv.get("arguments"), dict)
                     else {},
                     "status": final_status,
+                    "started_offset_ms": max(0, _offset_ms(now) - dur_ms),
                     "duration_ms": dur_ms,
                     "result_preview": result_preview,
                 }
-                if inv_id:
-                    step_entry["id"] = inv_id
                 _append_step(step_entry)
+            _notify(immediate=True)
         elif ev_type == "delta":
             delta = str(event.get("delta") or "")
             active_state["current_stage"] = "answering"
             active_state["current_status_message"] = "正在生成最终回答…"
             _finish_running({"thinking", "status"})
+            has_running_ans = any(
+                s.get("kind") == "answering" and s.get("status") == "running"
+                for s in steps
+            )
+            if not has_running_ans:
+                _append_step(
+                    {
+                        "id": f"r{_current_round()}_answering",
+                        "round": _current_round(),
+                        "kind": "answering",
+                        "name": "生成最终回答",
+                        "status": "running",
+                        "message": "正在流式生成最终回答…",
+                        "started_offset_ms": _offset_ms(now),
+                        "duration_ms": 0,
+                        "_started_perf": now,
+                    }
+                )
             if delta:
                 buf = str(active_state.get("current_answer_preview") or "")
                 if len(buf) < _LIVE_ANSWER_MAX_CHARS:
                     active_state["current_answer_preview"] = (buf + delta)[:_LIVE_ANSWER_MAX_CHARS]
+            _notify(immediate=False)
         elif ev_type == "clear_delta":
             active_state["current_answer_preview"] = ""
+            # 清除草稿阶段的临时 answering 步骤
+            steps[:] = [
+                s
+                for s in steps
+                if not (s.get("kind") == "answering" and s.get("status") == "running")
+            ]
+            _notify(immediate=True)
         elif ev_type == "step":
             step_data = event.get("step") if isinstance(event.get("step"), dict) else {}
             rnd_raw = step_data.get("round")
             rnd_filter = int(rnd_raw) if rnd_raw is not None else None
-            _finish_running({"thinking", "status"}, round_filter=rnd_filter)
+            _finish_running({"thinking", "status", "answering"}, round_filter=rnd_filter)
+            _notify(immediate=True)
 
     return _on_event
+
+
+def _format_sse_event(event_type: str, data: dict[str, Any]) -> str:
+    encoded = json.dumps(data, ensure_ascii=False, default=str)
+    return f"event: {event_type}\ndata: {encoded}\n\n"
 
 
 def _normalize_eval_result_item(
@@ -795,6 +1045,13 @@ def _serialize_eval_run(
     else:
         elapsed_ms = round(avg_latency_ms * completed_items, 1)
 
+    if status == "running":
+        live_steps, live_timings, item_elapsed_ms = _snapshot_live_steps(run_rec)
+    else:
+        live_steps = []
+        live_timings = {"think_ms": 0, "retrieve_ms": 0, "tool_ms": 0, "answer_ms": 0}
+        item_elapsed_ms = 0.0
+
     rounded_acc = round(accuracy_score, 4)
     rounded_cit = round(citation_precision, 4)
     rounded_lat = round(avg_latency_ms, 2)
@@ -808,13 +1065,17 @@ def _serialize_eval_run(
         "total_items": total_items,
         "completed_items": completed_items,
         "progress_pct": progress_pct,
+        "planned_items": [dict(p) for p in (run_rec.get("planned_items") or [])],
+        "current_item_index": run_rec.get("current_item_index") if status == "running" else None,
         "current_item_id": run_rec.get("current_item_id") if status == "running" else None,
         "current_question": run_rec.get("current_question") if status == "running" else None,
         "current_stage": run_rec.get("current_stage") if status == "running" else None,
         "current_status_message": run_rec.get("current_status_message") if status == "running" else None,
         "current_thinking": str(run_rec.get("current_thinking") or "") if status == "running" else "",
         "current_answer_preview": str(run_rec.get("current_answer_preview") or "") if status == "running" else "",
-        "current_steps": [dict(s) for s in (run_rec.get("current_steps") or [])] if status == "running" else [],
+        "current_steps": live_steps,
+        "current_stage_timings": live_timings,
+        "current_item_elapsed_ms": item_elapsed_ms,
         "elapsed_ms": elapsed_ms,
         "error": run_rec.get("error"),
         "max_items": run_rec.get("max_items"),
@@ -847,7 +1108,11 @@ def _serialize_benchmark_run(
     *,
     include_cases: bool = False,
 ) -> dict[str, Any]:
-    out = {k: v for k, v in run_rec.items() if k not in {"started_at_perf", "cases"}}
+    out = {
+        k: v
+        for k, v in run_rec.items()
+        if k not in {"started_at_perf", "current_item_started_at_perf", "cases"}
+    }
     status = str(out.get("status") or "completed")
     sample_size = int(out.get("sample_size", 0))
     total_items = int(out.get("total_items", sample_size))
@@ -876,17 +1141,28 @@ def _serialize_benchmark_run(
         else:
             elapsed_ms = round(float(out.get("avg_total_ms", 0.0)) * sample_size, 1)
 
+    if status == "running":
+        live_steps, live_timings, item_elapsed_ms = _snapshot_live_steps(run_rec)
+    else:
+        live_steps = []
+        live_timings = {"think_ms": 0, "retrieve_ms": 0, "tool_ms": 0, "answer_ms": 0}
+        item_elapsed_ms = 0.0
+
     out["status"] = status
     out["total_items"] = total_items
     out["completed_items"] = completed_items
     out["progress_pct"] = progress_pct
+    out["planned_items"] = [dict(p) for p in (run_rec.get("planned_items") or [])]
+    out["current_item_index"] = out.get("current_item_index") if status == "running" else None
     out["current_item_id"] = out.get("current_item_id") if status == "running" else None
     out["current_question"] = out.get("current_question") if status == "running" else None
     out["current_stage"] = out.get("current_stage") if status == "running" else None
     out["current_status_message"] = out.get("current_status_message") if status == "running" else None
     out["current_thinking"] = str(out.get("current_thinking") or "") if status == "running" else ""
     out["current_answer_preview"] = str(out.get("current_answer_preview") or "") if status == "running" else ""
-    out["current_steps"] = [dict(s) for s in (out.get("current_steps") or [])] if status == "running" else []
+    out["current_steps"] = live_steps
+    out["current_stage_timings"] = live_timings
+    out["current_item_elapsed_ms"] = item_elapsed_ms
     out["elapsed_ms"] = elapsed_ms
     out["error"] = out.get("error")
     if include_cases:
@@ -1948,7 +2224,10 @@ async def run_evaluation(
         items = [it for it in items if it.get("split") == body.split]
 
     effective_max_items: int | None = body.max_items
-    if body.execution_mode == "live":
+    if body.run_all:
+        effective_max_items = None
+        selected_items = list(items)
+    elif body.execution_mode == "live":
         effective_max_items = body.max_items if body.max_items is not None else 5
         selected_items = items[:effective_max_items]
     else:
@@ -2081,6 +2360,7 @@ async def run_evaluation(
         return record
 
     first_item = selected_items[0] if selected_items else None
+    planned_items = _build_planned_items(selected_items)
     created_at = datetime.now(timezone.utc).isoformat()
     active_state: dict[str, Any] = {
         "run_id": run_id,
@@ -2097,6 +2377,8 @@ async def run_evaluation(
         "total_items": len(selected_items),
         "completed_items": 0,
         "progress_pct": 0,
+        "planned_items": planned_items,
+        "current_item_index": 1 if first_item else None,
         "current_item_id": str(first_item.get("id") or "") if first_item else None,
         "current_question": str(first_item.get("question") or "") if first_item else None,
         "current_stage": None,
@@ -2104,6 +2386,7 @@ async def run_evaluation(
         "current_thinking": "",
         "current_answer_preview": "",
         "current_steps": [],
+        "current_item_started_at_perf": started_perf,
         "elapsed_ms": 0.0,
         "error": None,
         "started_at_perf": started_perf,
@@ -2120,17 +2403,31 @@ async def run_evaluation(
         "results": [],
     }
     runtime.active_eval_runs[run_id] = active_state
-    live_stream_cb = _attach_live_stream_state(active_state)
+
+    def _emit_eval_snapshot(event_type: str = "update") -> None:
+        st = runtime.active_eval_runs.get(run_id)
+        if st is None:
+            return
+        payload = _serialize_eval_run(st, runtime=runtime)
+        payload["results"] = [dict(r) for r in (st.get("results") or [])]
+        runtime.publish_run_event("eval", run_id, event_type, payload)
+
+    live_stream_cb = _attach_live_stream_state(
+        active_state,
+        on_change=lambda _imm: _emit_eval_snapshot("update"),
+    )
 
     def _on_item_start(idx: int, total: int, item: dict[str, Any]) -> None:
         st = runtime.active_eval_runs.get(run_id)
         if st is None:
             return
         _reset_live_stream_state(st)
+        st["current_item_index"] = idx + 1
         st["current_item_id"] = str(item.get("id") or "")
         st["current_question"] = str(item.get("question") or "")
         st["total_items"] = total
         st["elapsed_ms"] = round((time.perf_counter() - started_perf) * 1000.0, 1)
+        _emit_eval_snapshot("update")
 
     def _on_item_complete(
         idx: int, total: int, item: dict[str, Any], scored_row: dict[str, Any]
@@ -2138,7 +2435,18 @@ async def run_evaluation(
         st = runtime.active_eval_runs.get(run_id)
         if st is None:
             return
-        norm_row = _normalize_eval_result_item(scored_row, item)
+        live_steps, live_timings, _ = _snapshot_live_steps(st, finalize_running=True)
+        real_timeline = [
+            s for s in live_steps if s.get("kind") in {"thinking", "retrieving", "tool", "answering"}
+        ]
+        enriched_row = dict(scored_row)
+        if real_timeline:
+            enriched_row["timeline_steps"] = real_timeline
+            enriched_row["stage_timings"] = live_timings
+        norm_row = _normalize_eval_result_item(enriched_row, item)
+        # 同步写回 scored_row，保证最终落盘保留采集到的精确耗时分段
+        scored_row["timeline_steps"] = norm_row.get("timeline_steps")
+        scored_row["stage_timings"] = norm_row.get("stage_timings")
         results_list: list[dict[str, Any]] = st["results"]
         results_list.append(norm_row)
         completed = len(results_list)
@@ -2159,6 +2467,7 @@ async def run_evaluation(
         st["passed_gates"] = passed_gates
         st["gate_failures"] = list(partial_gates.get("gate_failures") or [])
         st["security_gate_passed"] = leak_count == 0 and passed_gates
+        _emit_eval_snapshot("update")
 
     async def _sim_async_evaluator(
         item: dict[str, Any], target_mode: str
@@ -2188,18 +2497,24 @@ async def run_evaluation(
             elapsed_ms = round((time.perf_counter() - started_perf) * 1000.0, 1)
             saved, scored_rows = _finalize_eval_result(result, elapsed_ms=elapsed_ms)
             final_record = _serialize_eval_run(saved, runtime=runtime)
+            final_record["planned_items"] = planned_items
             final_record["results"] = scored_rows
             runtime.eval_run_records[run_id] = final_record
             runtime.active_eval_runs.pop(run_id, None)
+            runtime.publish_run_event("eval", run_id, "done", final_record)
         except Exception as exc:
             st = runtime.active_eval_runs.get(run_id)
             if st is not None:
                 _reset_live_stream_state(st)
                 st["status"] = "failed"
                 st["error"] = str(exc)
+                st["current_item_index"] = None
                 st["current_item_id"] = None
                 st["current_question"] = None
                 st["elapsed_ms"] = round((time.perf_counter() - started_perf) * 1000.0, 1)
+                failed_payload = _serialize_eval_run(st, runtime=runtime)
+                failed_payload["results"] = [dict(r) for r in (st.get("results") or [])]
+                runtime.publish_run_event("eval", run_id, "done", failed_payload)
 
     runtime.spawn_background_task(_run_eval_bg())
     initial = _serialize_eval_run(active_state, runtime=runtime)
@@ -2238,8 +2553,11 @@ def get_eval_run(
     ctx: TenantContext = Depends(get_tenant_context),
     runtime: PlatformRuntime = Depends(get_platform_runtime),
 ) -> dict[str, Any]:
+    tid = str(ctx.tenant_id)
     active = runtime.active_eval_runs.get(run_id)
     if active is not None:
+        if str(active.get("tenant_id") or tid) != tid:
+            raise HTTPException(status_code=404, detail="评测运行记录不存在")
         record = _serialize_eval_run(active, runtime=runtime)
         record["results"] = [dict(r) for r in (active.get("results") or [])]
         return record
@@ -2252,6 +2570,100 @@ def get_eval_run(
         results = runtime.eval_catalog.get_run_results(run_id)
     record["results"] = list(results)
     return record
+
+
+@router.get("/eval/runs/{run_id}/stream")
+async def stream_eval_run(
+    run_id: str,
+    request: Request,
+    ctx: TenantContext = Depends(get_tenant_context),
+    runtime: PlatformRuntime = Depends(get_platform_runtime),
+) -> StreamingResponse:
+    tid = str(ctx.tenant_id)
+    active = runtime.active_eval_runs.get(run_id)
+    if active is not None and str(active.get("tenant_id") or tid) != tid:
+        raise HTTPException(status_code=404, detail="评测运行记录不存在")
+
+    if active is None:
+        persisted = runtime.eval_catalog.get_run(run_id)
+        if persisted is None:
+            raise HTTPException(status_code=404, detail="评测运行记录不存在")
+        done_record = _serialize_eval_run(persisted, runtime=runtime)
+        results = persisted.get("results")
+        if results is None:
+            results = runtime.eval_catalog.get_run_results(run_id)
+        done_record["results"] = list(results)
+
+        async def _already_done():
+            yield _format_sse_event("done", done_record)
+
+        return StreamingResponse(
+            _already_done(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    # 先订阅再拍快照，防止订阅与首帧之间的并发事件遗漏
+    queue = runtime.subscribe_run("eval", run_id)
+
+    async def _event_gen():
+        try:
+            cur = runtime.active_eval_runs.get(run_id)
+            if cur is not None:
+                snap = _serialize_eval_run(cur, runtime=runtime)
+                snap["results"] = [dict(r) for r in (cur.get("results") or [])]
+                if snap.get("status") in {"completed", "failed"}:
+                    yield _format_sse_event("done", snap)
+                    return
+                yield _format_sse_event("snapshot", snap)
+            else:
+                done_rec = runtime.eval_run_records.get(run_id)
+                if done_rec is None:
+                    persisted_now = runtime.eval_catalog.get_run(run_id)
+                    if persisted_now is not None:
+                        done_rec = _serialize_eval_run(persisted_now, runtime=runtime)
+                        done_rec["results"] = list(
+                            persisted_now.get("results")
+                            or runtime.eval_catalog.get_run_results(run_id)
+                        )
+                if done_rec is not None:
+                    yield _format_sse_event("done", done_rec)
+                return
+
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    msg = await asyncio.wait_for(queue.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    if run_id not in runtime.active_eval_runs:
+                        done_rec = runtime.eval_run_records.get(run_id)
+                        if done_rec is not None:
+                            yield _format_sse_event("done", done_rec)
+                        break
+                    yield ": keepalive\n\n"
+                    continue
+                ev_type = str(msg.get("event") or "update")
+                data = msg.get("data") or {}
+                yield _format_sse_event(ev_type, data)
+                if ev_type == "done":
+                    break
+        finally:
+            runtime.unsubscribe_run("eval", run_id, queue)
+
+    return StreamingResponse(
+        _event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.post("/inspection/scan")
@@ -2421,6 +2833,91 @@ def get_benchmark_run(
     return _serialize_benchmark_run(run, include_cases=True)
 
 
+@router.get("/benchmarks/runs/{run_id}/stream")
+async def stream_benchmark_run(
+    run_id: str,
+    request: Request,
+    ctx: TenantContext = Depends(get_tenant_context),
+    runtime: PlatformRuntime = Depends(get_platform_runtime),
+) -> StreamingResponse:
+    tid = str(ctx.tenant_id)
+    active = runtime.active_benchmark_runs.get(run_id)
+    if active is not None and str(active.get("tenant_id")) != tid:
+        raise HTTPException(status_code=404, detail="基准测试记录不存在")
+
+    if active is None:
+        persisted = runtime.benchmark_store.get_run(run_id, tenant_id=tid)
+        if persisted is None:
+            raise HTTPException(status_code=404, detail="基准测试记录不存在")
+        done_rec = _serialize_benchmark_run(persisted, include_cases=True)
+
+        async def _already_done():
+            yield _format_sse_event("done", done_rec)
+
+        return StreamingResponse(
+            _already_done(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    queue = runtime.subscribe_run("benchmark", run_id)
+
+    async def _event_gen():
+        try:
+            cur = runtime.active_benchmark_runs.get(run_id)
+            if cur is not None:
+                snap = _serialize_benchmark_run(cur, include_cases=True)
+                if snap.get("status") in {"completed", "failed"}:
+                    yield _format_sse_event("done", snap)
+                    return
+                yield _format_sse_event("snapshot", snap)
+            else:
+                persisted_now = runtime.benchmark_store.get_run(run_id, tenant_id=tid)
+                if persisted_now is not None:
+                    yield _format_sse_event(
+                        "done", _serialize_benchmark_run(persisted_now, include_cases=True)
+                    )
+                return
+
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    msg = await asyncio.wait_for(queue.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    if run_id not in runtime.active_benchmark_runs:
+                        persisted_now = runtime.benchmark_store.get_run(run_id, tenant_id=tid)
+                        if persisted_now is not None:
+                            yield _format_sse_event(
+                                "done",
+                                _serialize_benchmark_run(persisted_now, include_cases=True),
+                            )
+                        break
+                    yield ": keepalive\n\n"
+                    continue
+                ev_type = str(msg.get("event") or "update")
+                data = msg.get("data") or {}
+                yield _format_sse_event(ev_type, data)
+                if ev_type == "done":
+                    break
+        finally:
+            runtime.unsubscribe_run("benchmark", run_id, queue)
+
+    return StreamingResponse(
+        _event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @router.get("/benchmarks/compare")
 def compare_benchmarks(
     baseline_id: str | None = Query(default=None),
@@ -2473,14 +2970,18 @@ async def execute_benchmark(
             mode=body.mode,
             dataset_id=body.dataset_id,
             max_items=body.max_items,
+            run_all=body.run_all,
             tenant_id=tid,
             enable_thinking=body.enable_thinking,
         )
         return _serialize_benchmark_run(run, include_cases=False)
 
-    effective_max = body.max_items
-    if effective_max is None:
-        effective_max = 30 if body.mode == "retrieval_only" else 10
+    if body.run_all:
+        effective_max = None
+    else:
+        effective_max = body.max_items
+        if effective_max is None:
+            effective_max = 30 if body.mode == "retrieval_only" else 10
     resolved_ds, preview_items = load_benchmark_items(
         body.dataset_id,
         mode=body.mode,
@@ -2491,6 +2992,7 @@ async def execute_benchmark(
     started_perf = time.perf_counter()
     created_at = datetime.now(timezone.utc).isoformat()
     first_item = preview_items[0] if preview_items else None
+    planned_items = _build_planned_items(preview_items)
     state: dict[str, Any] = {
         "id": run_id,
         "tenant_id": tid,
@@ -2521,6 +3023,8 @@ async def execute_benchmark(
         "total_items": len(preview_items),
         "completed_items": 0,
         "progress_pct": 0,
+        "planned_items": planned_items,
+        "current_item_index": 1 if first_item else None,
         "current_item_id": str(first_item.get("id") or "") if first_item else None,
         "current_question": str(first_item.get("question") or "") if first_item else None,
         "current_stage": None,
@@ -2528,23 +3032,37 @@ async def execute_benchmark(
         "current_thinking": "",
         "current_answer_preview": "",
         "current_steps": [],
+        "current_item_started_at_perf": started_perf,
         "elapsed_ms": 0.0,
         "error": None,
         "started_at_perf": started_perf,
         "cases": [],
     }
     runtime.active_benchmark_runs[run_id] = state
-    bench_stream_cb = _attach_live_stream_state(state)
+
+    def _emit_bench_snapshot(event_type: str = "update") -> None:
+        st = runtime.active_benchmark_runs.get(run_id)
+        if st is None:
+            return
+        payload = _serialize_benchmark_run(st, include_cases=True)
+        runtime.publish_run_event("benchmark", run_id, event_type, payload)
+
+    bench_stream_cb = _attach_live_stream_state(
+        state,
+        on_change=lambda _imm: _emit_bench_snapshot("update"),
+    )
 
     def _on_bench_item_start(idx: int, total: int, item: dict[str, Any]) -> None:
         st = runtime.active_benchmark_runs.get(run_id)
         if st is None:
             return
         _reset_live_stream_state(st)
+        st["current_item_index"] = idx + 1
         st["current_item_id"] = str(item.get("id") or "")
         st["current_question"] = str(item.get("question") or "")
         st["total_items"] = total
         st["elapsed_ms"] = round((time.perf_counter() - started_perf) * 1000.0, 1)
+        _emit_bench_snapshot("update")
 
     def _on_bench_item_complete(
         idx: int, total: int, item: dict[str, Any], case: dict[str, Any]
@@ -2552,6 +3070,16 @@ async def execute_benchmark(
         st = runtime.active_benchmark_runs.get(run_id)
         if st is None:
             return
+        live_steps, live_timings, _ = _snapshot_live_steps(st, finalize_running=True)
+        real_timeline = [
+            s for s in live_steps if s.get("kind") in {"thinking", "retrieving", "tool", "answering"}
+        ]
+        if real_timeline:
+            case["timeline_steps"] = real_timeline
+            case["stage_timings"] = live_timings
+            if isinstance(case.get("metadata"), dict):
+                case["metadata"]["timeline_steps"] = real_timeline
+                case["metadata"]["stage_timings"] = live_timings
         norm_case = _normalize_case_record(case, run_id=run_id, tenant_id=tid)
         cases_list: list[dict[str, Any]] = st["cases"]
         cases_list.append(norm_case)
@@ -2592,15 +3120,17 @@ async def execute_benchmark(
             min(100, int(round((completed / total) * 100))) if total > 0 else 100
         )
         st["elapsed_ms"] = elapsed_ms
+        _emit_bench_snapshot("update")
 
     async def _run_benchmark_bg() -> None:
         try:
             await asyncio.sleep(0)
-            await runner.run(
+            final_run = await runner.run(
                 run_tag=body.run_tag,
                 mode=body.mode,
                 dataset_id=body.dataset_id,
                 max_items=body.max_items,
+                run_all=body.run_all,
                 tenant_id=tid,
                 run_id=run_id,
                 enable_thinking=body.enable_thinking,
@@ -2609,15 +3139,21 @@ async def execute_benchmark(
                 on_stream_event=bench_stream_cb,
             )
             runtime.active_benchmark_runs.pop(run_id, None)
+            done_payload = _serialize_benchmark_run(final_run, include_cases=True)
+            done_payload["planned_items"] = planned_items
+            runtime.publish_run_event("benchmark", run_id, "done", done_payload)
         except Exception as exc:
             st = runtime.active_benchmark_runs.get(run_id)
             if st is not None:
                 _reset_live_stream_state(st)
                 st["status"] = "failed"
                 st["error"] = str(exc)
+                st["current_item_index"] = None
                 st["current_item_id"] = None
                 st["current_question"] = None
                 st["elapsed_ms"] = round((time.perf_counter() - started_perf) * 1000.0, 1)
+                failed_payload = _serialize_benchmark_run(st, include_cases=True)
+                runtime.publish_run_event("benchmark", run_id, "done", failed_payload)
 
     runtime.spawn_background_task(_run_benchmark_bg())
     initial = _serialize_benchmark_run(state, include_cases=True)

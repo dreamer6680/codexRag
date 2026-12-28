@@ -172,6 +172,209 @@ def _match_scoring_point(key_point: str, norm_answer: str) -> bool:
     return bool(anchors_ok and overlap >= 0.5)
 
 
+def _is_retrieval_tool_name(name: str) -> bool:
+    low = (name or "").strip().lower()
+    return (
+        low.startswith("search_knowledge")
+        or low.startswith("rag_retrieve")
+        or low in {"retrieve", "knowledge_search"}
+    )
+
+
+def summarize_stage_timings_from_steps(
+    steps: list[dict[str, Any]],
+) -> dict[str, int]:
+    """根据时间线步骤列表汇总四个核心阶段耗时（毫秒）。"""
+    think_ms = 0
+    retrieve_ms = 0
+    tool_ms = 0
+    answer_ms = 0
+    for step in steps or []:
+        kind = str(step.get("kind") or "").strip().lower()
+        dur = max(0, int(round(float(step.get("duration_ms") or 0))))
+        if kind == "thinking":
+            think_ms += dur
+        elif kind == "retrieving":
+            retrieve_ms += dur
+        elif kind == "tool":
+            if _is_retrieval_tool_name(str(step.get("name") or "")):
+                retrieve_ms += dur
+            else:
+                tool_ms += dur
+        elif kind in {"answering", "generating", "llm_answer"}:
+            answer_ms += dur
+    return {
+        "think_ms": think_ms,
+        "retrieve_ms": retrieve_ms,
+        "tool_ms": tool_ms,
+        "answer_ms": answer_ms,
+    }
+
+
+def build_timeline_from_trace(
+    trace: list[dict[str, Any]],
+    *,
+    total_ms: float = 0.0,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """将持久化 trace 转为单轴瀑布流步骤数组及阶段耗时汇总。"""
+    steps: list[dict[str, Any]] = []
+    cursor_ms = 0
+    for idx, raw_step in enumerate(trace or [], start=1):
+        step = normalize_trace_step(raw_step)
+        rnd = int(step.get("round") or idx)
+        action = str(step.get("action") or step.get("kind") or "").strip().lower()
+        step_dur = max(0, int(round(float(step.get("duration_ms") or 0))))
+        thinking = str(step.get("thinking") or "").strip()
+        tool_calls = list(step.get("tool_calls") or [])
+
+        if action == "rag_retrieve":
+            if tool_calls:
+                for tc in tool_calls:
+                    tc_dur = max(0, int(round(float(tc.get("duration_ms") or step_dur))))
+                    steps.append(
+                        {
+                            "id": str(tc.get("id") or f"r{rnd}_retrieve"),
+                            "round": rnd,
+                            "kind": "retrieving",
+                            "name": str(tc.get("name") or "rag_retrieve"),
+                            "arguments": dict(tc.get("arguments") or {}),
+                            "status": "error" if str(tc.get("status") or "").lower() == "error" else "done",
+                            "message": str(step.get("note") or "知识库检索"),
+                            "result_preview": str(tc.get("result") or "")[:300],
+                            "started_offset_ms": cursor_ms,
+                            "duration_ms": tc_dur,
+                        }
+                    )
+                    cursor_ms += tc_dur
+            else:
+                steps.append(
+                    {
+                        "id": f"r{rnd}_retrieve",
+                        "round": rnd,
+                        "kind": "retrieving",
+                        "name": "rag_retrieve",
+                        "arguments": {"queries": list(step.get("queries") or [])},
+                        "status": "done",
+                        "message": str(step.get("note") or "知识库检索"),
+                        "result_preview": "",
+                        "started_offset_ms": cursor_ms,
+                        "duration_ms": step_dur,
+                    }
+                )
+                cursor_ms += step_dur
+            continue
+
+        if action == "llm_answer":
+            if thinking:
+                think_dur = max(0, int(round(step_dur * 0.35)))
+                ans_dur = max(0, step_dur - think_dur)
+                steps.append(
+                    {
+                        "id": f"r{rnd}_thinking",
+                        "round": rnd,
+                        "kind": "thinking",
+                        "name": f"第 {rnd} 轮深度思考",
+                        "status": "done",
+                        "message": thinking[:180],
+                        "started_offset_ms": cursor_ms,
+                        "duration_ms": think_dur,
+                    }
+                )
+                cursor_ms += think_dur
+            else:
+                ans_dur = step_dur
+            steps.append(
+                {
+                    "id": f"r{rnd}_answer",
+                    "round": rnd,
+                    "kind": "answering",
+                    "name": str(step.get("title") or "生成最终回答"),
+                    "status": "done",
+                    "message": str(step.get("note") or "生成最终回答"),
+                    "started_offset_ms": cursor_ms,
+                    "duration_ms": ans_dur,
+                }
+            )
+            cursor_ms += ans_dur
+            continue
+
+        # agent_round 或通用轮次：先计算思考/规划耗时，再附工具调用耗时
+        tc_durs = [max(0, int(round(float(tc.get("duration_ms") or 0)))) for tc in tool_calls]
+        tools_wall = max(tc_durs) if len(tc_durs) > 1 else sum(tc_durs)
+        llm_part = max(0, step_dur - tools_wall) if step_dur > 0 else 0
+        if thinking or (llm_part > 0 and tool_calls):
+            steps.append(
+                {
+                    "id": f"r{rnd}_thinking",
+                    "round": rnd,
+                    "kind": "thinking",
+                    "name": f"第 {rnd} 轮思考与规划",
+                    "status": "done",
+                    "message": thinking[:180] if thinking else f"第 {rnd} 轮模型推理与工具规划",
+                    "started_offset_ms": cursor_ms,
+                    "duration_ms": llm_part,
+                }
+            )
+            cursor_ms += llm_part
+
+        if tool_calls:
+            tool_start_offset = cursor_ms
+            for t_idx, tc in enumerate(tool_calls, start=1):
+                tc_name = str(tc.get("name") or f"tool_{t_idx}")
+                tc_dur = max(0, int(round(float(tc.get("duration_ms") or 0))))
+                is_ret = _is_retrieval_tool_name(tc_name)
+                steps.append(
+                    {
+                        "id": str(tc.get("id") or f"r{rnd}_tool_{t_idx}"),
+                        "round": rnd,
+                        "kind": "retrieving" if is_ret else "tool",
+                        "name": tc_name,
+                        "arguments": dict(tc.get("arguments") or {}),
+                        "status": "error" if str(tc.get("status") or "").lower() == "error" else "done",
+                        "message": f"检索知识库：{str((tc.get('arguments') or {}).get('query') or '')[:50]}"
+                        if is_ret
+                        else f"调用工具：{tc_name}",
+                        "result_preview": str(tc.get("result") or "")[:300],
+                        "started_offset_ms": tool_start_offset if len(tool_calls) > 1 else cursor_ms,
+                        "duration_ms": tc_dur,
+                    }
+                )
+                if len(tool_calls) == 1:
+                    cursor_ms += tc_dur
+            if len(tool_calls) > 1:
+                cursor_ms = tool_start_offset + tools_wall
+        elif llm_part > 0 and not thinking:
+            steps.append(
+                {
+                    "id": f"r{rnd}_answer",
+                    "round": rnd,
+                    "kind": "answering",
+                    "name": str(step.get("title") or "生成回答"),
+                    "status": "done",
+                    "message": str(step.get("note") or "生成回答"),
+                    "started_offset_ms": cursor_ms,
+                    "duration_ms": llm_part,
+                }
+            )
+            cursor_ms += llm_part
+
+    if not steps and total_ms > 0:
+        steps.append(
+            {
+                "id": "r1_answer",
+                "round": 1,
+                "kind": "answering",
+                "name": "单题执行",
+                "status": "done",
+                "message": "已完成评测",
+                "started_offset_ms": 0,
+                "duration_ms": int(round(total_ms)),
+            }
+        )
+
+    return steps, summarize_stage_timings_from_steps(steps)
+
+
 def build_item_diagnosis(
     item: dict[str, Any] | None,
     scored: dict[str, Any],
@@ -427,6 +630,19 @@ def build_item_diagnosis(
     else:
         diagnosis_summary = failure_reasons[0][:60] if failure_reasons else ("通过" if passed else "未通过")
 
+    existing_timeline = scored.get("timeline_steps")
+    existing_timings = scored.get("stage_timings")
+    if isinstance(existing_timeline, list) and existing_timeline:
+        timeline_steps = [dict(s) for s in existing_timeline if isinstance(s, dict)]
+        stage_timings = (
+            dict(existing_timings)
+            if isinstance(existing_timings, dict) and existing_timings
+            else summarize_stage_timings_from_steps(timeline_steps)
+        )
+    else:
+        total_ms_val = float(scored.get("latency_ms", scored.get("total_ms", 0.0)) or 0.0)
+        timeline_steps, stage_timings = build_timeline_from_trace(trace, total_ms=total_ms_val)
+
     return {
         "expected_answer": expected_answer,
         "thinking_text": thinking_text,
@@ -442,6 +658,8 @@ def build_item_diagnosis(
         "error_category": error_category,
         "failure_reasons": failure_reasons,
         "diagnosis_summary": diagnosis_summary,
+        "timeline_steps": timeline_steps,
+        "stage_timings": stage_timings,
     }
 
 

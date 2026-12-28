@@ -902,3 +902,194 @@ def test_eval_live_stream_thinking_and_failure_diagnosis(
     assert legacy["missing_evidence"] == ["证据片段A"]
     assert legacy["diagnosis_summary"] == "可答题被误拒答"
     assert legacy["failure_reasons"]
+
+
+def test_eval_and_benchmark_sse_stream_planned_items_and_run_all(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """验证评测/基准 SSE 实时流、planned_items 题序队列、单题阶段耗时、跨租户隔离与 run_all。"""
+    import json
+    from app import graph as graph_module
+    from app.models import AgentStep, Citation, QueryResponse, TokenUsage, ToolInvocation
+    from app.stream_events import emit_stream_event
+
+    seed_res = client.post("/api/v1/sandbox/seed", headers={"X-Tenant-Id": "tenant_xinghai"})
+    assert seed_res.status_code == 200
+
+    async def fake_query(question: str, owner_id: UUID, **kwargs):
+        await emit_stream_event({
+            "type": "thinking_delta",
+            "round": 1,
+            "delta": f"分析问题：{question[:15]}",
+        })
+        await emit_stream_event({
+            "type": "tool_start",
+            "round": 1,
+            "id": "call_ret_1",
+            "name": "search_knowledge",
+            "arguments": {"query": question[:16]},
+        })
+        await emit_stream_event({
+            "type": "tool_end",
+            "round": 1,
+            "invocation": {
+                "id": "call_ret_1",
+                "name": "search_knowledge",
+                "arguments": {"query": question[:16]},
+                "result": "命中 2 条证据",
+                "status": "ok",
+                "duration_ms": 55,
+            },
+        })
+        await emit_stream_event({"type": "delta", "delta": "最终回答内容"})
+        return QueryResponse(
+            status="answered",
+            answer="最终回答内容",
+            citations=[
+                Citation(
+                    document_id="doc-1",
+                    document_name="sop.md",
+                    version=1,
+                    section="S1",
+                    excerpt="关键证据文本",
+                    confidence=0.92,
+                )
+            ],
+            confidence="high",
+            mode="agent",
+            trace=[
+                AgentStep(
+                    round=1,
+                    kind="agent_round",
+                    thought=f"分析问题：{question[:15]}",
+                    queries=[question[:16]],
+                    duration_ms=110,
+                    usage=TokenUsage(input_tokens=50, output_tokens=20, total_tokens=70),
+                    tool_calls=[
+                        ToolInvocation(
+                            id="call_ret_1",
+                            name="search_knowledge",
+                            arguments={"query": question[:16]},
+                            result="命中 2 条证据",
+                            status="ok",
+                            duration_ms=55,
+                        )
+                    ],
+                )
+            ],
+        )
+
+    monkeypatch.setattr(graph_module, "run_query", fake_query)
+
+    # 1. 启动异步 Live 评测，验证返回体自带 planned_items
+    create_res = client.post(
+        "/api/v1/eval/runs",
+        headers={"X-Tenant-Id": "tenant_xinghai"},
+        json={
+            "dataset_id": "track_a_tuning_50",
+            "mode": "agentic",
+            "execution_mode": "live",
+            "max_items": 3,
+            "async_run": True,
+            "enable_thinking": True,
+        },
+    )
+    assert create_res.status_code == 200
+    created = create_res.json()
+    run_id = created["id"]
+    assert len(created["planned_items"]) == 3
+    assert created["planned_items"][0]["index"] == 1
+    assert created["planned_items"][1]["index"] == 2
+
+    # 2. 订阅 SSE 流直到 done 事件
+    events: list[tuple[str, dict[str, Any]]] = []
+    with client.stream(
+        "GET",
+        f"/api/v1/eval/runs/{run_id}/stream",
+        headers={"X-Tenant-Id": "tenant_xinghai"},
+    ) as resp:
+        assert resp.status_code == 200
+        assert "text/event-stream" in resp.headers.get("content-type", "")
+        cur_ev = "message"
+        for line in resp.iter_lines():
+            if line.startswith("event:"):
+                cur_ev = line.split(":", 1)[1].strip()
+            elif line.startswith("data:"):
+                payload = json.loads(line.split(":", 1)[1].strip())
+                events.append((cur_ev, payload))
+                if cur_ev == "done":
+                    break
+
+    assert any(ev == "done" for ev, _ in events)
+    done_payload = next(data for ev, data in events if ev == "done")
+    assert done_payload["status"] == "completed"
+    assert len(done_payload["results"]) == 3
+    first_item = done_payload["results"][0]
+    assert isinstance(first_item.get("stage_timings"), dict)
+    assert first_item["stage_timings"]["retrieve_ms"] >= 55
+    assert isinstance(first_item.get("timeline_steps"), list)
+    assert len(first_item["timeline_steps"]) >= 1
+
+    # 3. 跨租户不可访问评测 SSE（租户鉴权或隔离拦截）
+    other_res = client.get(
+        f"/api/v1/eval/runs/{run_id}/stream",
+        headers={"X-Tenant-Id": "tenant_lingyun"},
+    )
+    assert other_res.status_code in {403, 404}
+
+    # 4. 验证 run_all=True 对 simulated 评测可拉全量
+    all_res = client.post(
+        "/api/v1/eval/runs",
+        headers={"X-Tenant-Id": "tenant_xinghai"},
+        json={
+            "dataset_id": "track_a_tuning_50",
+            "mode": "agentic",
+            "execution_mode": "simulated",
+            "run_all": True,
+            "async_run": False,
+        },
+    )
+    assert all_res.status_code == 200
+    assert all_res.json()["total_items"] >= 20
+
+    # 5. 验证 Benchmark SSE 流接口
+    bench_res = client.post(
+        "/api/v1/benchmarks/execute",
+        headers={"X-Tenant-Id": "tenant_xinghai"},
+        json={
+            "run_tag": "sse_check",
+            "mode": "agent",
+            "max_items": 2,
+            "async_run": True,
+            "enable_thinking": True,
+        },
+    )
+    assert bench_res.status_code == 200
+    bench_id = bench_res.json()["id"]
+    assert len(bench_res.json()["planned_items"]) == 2
+
+    bench_events: list[tuple[str, dict[str, Any]]] = []
+    with client.stream(
+        "GET",
+        f"/api/v1/benchmarks/runs/{bench_id}/stream",
+        headers={"X-Tenant-Id": "tenant_xinghai"},
+    ) as resp:
+        assert resp.status_code == 200
+        cur_ev = "message"
+        for line in resp.iter_lines():
+            if line.startswith("event:"):
+                cur_ev = line.split(":", 1)[1].strip()
+            elif line.startswith("data:"):
+                payload = json.loads(line.split(":", 1)[1].strip())
+                bench_events.append((cur_ev, payload))
+                if cur_ev == "done":
+                    break
+
+    assert any(ev == "done" for ev, _ in bench_events)
+    bench_done = next(data for ev, data in bench_events if ev == "done")
+    assert bench_done["status"] == "completed"
+    assert len(bench_done["cases"]) == 2
+    assert isinstance(bench_done["cases"][0].get("stage_timings"), dict)
+    assert isinstance(bench_done["cases"][0].get("timeline_steps"), list)
+

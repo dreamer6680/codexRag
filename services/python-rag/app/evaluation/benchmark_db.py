@@ -700,6 +700,8 @@ _CASE_DIAGNOSIS_KEYS = (
     "error_category",
     "failure_reasons",
     "diagnosis_summary",
+    "timeline_steps",
+    "stage_timings",
 )
 
 
@@ -1528,7 +1530,10 @@ def load_benchmark_items(
         sop_unanswerable = [it for it in tuning_50 if not bool(it.get("answerable", True))]
         suite_1 = [it for it in suites_58 if it.get("suite") == "suite_1_agentic_rag"]
         suite_2 = [it for it in suites_58 if it.get("suite") == "suite_2_cross_source"]
-        limit = max_items if max_items is not None else 10
+        if max_items is None:
+            combined_all = [*sop_answerable, *suite_1, *suite_2, *sop_unanswerable]
+            return "agent_mixed", combined_all
+        limit = max_items
         n_biz = max(1, limit // 2)
         n_unans = 1 if limit >= 6 and sop_unanswerable else 0
         n_sop = max(1, limit - n_biz - n_unans)
@@ -1985,6 +1990,7 @@ class BenchmarkRunner:
         mode: BenchmarkMode = "retrieval_only",
         dataset_id: str | None = None,
         max_items: int | None = None,
+        run_all: bool = False,
         tenant_id: str | None = None,
         run_id: str | None = None,
         enable_thinking: bool = False,
@@ -1994,9 +2000,12 @@ class BenchmarkRunner:
     ) -> dict[str, Any]:
         """Run benchmark suite, aggregate all metrics, and persist to `self.store` if set."""
         run_t0 = time.perf_counter()
-        effective_max = max_items
-        if effective_max is None:
-            effective_max = 30 if mode == "retrieval_only" else 10
+        if run_all:
+            effective_max = None
+        else:
+            effective_max = max_items
+            if effective_max is None:
+                effective_max = 30 if mode == "retrieval_only" else 10
 
         resolved_ds, items = load_benchmark_items(
             dataset_id,

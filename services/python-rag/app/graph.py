@@ -81,6 +81,13 @@ async def retrieve(state: RAGState) -> RAGState:
         "knowledge_base_ids": kb_ids,
     }
     await emit_stream_event({"type": "status", "stage": "retrieving", "message": "正在检索知识库并核验证据…"})
+    await emit_stream_event({
+        "type": "tool_start",
+        "round": 1,
+        "id": "rag_retrieve_1",
+        "name": f"rag_retrieve ({selected})",
+        "arguments": {"query": query, "strategy": selected},
+    })
     started = time.perf_counter()
     try:
         retriever = MultiStrategyRetriever()
@@ -125,6 +132,14 @@ async def retrieve(state: RAGState) -> RAGState:
             tool_calls=[invocation],
             note=decision.reason,
         )
+        await emit_stream_event({
+            "type": "tool_end",
+            "round": 1,
+            "id": invocation.id,
+            "name": invocation.name,
+            "invocation": invocation.model_dump(),
+        })
+        await emit_stream_event({"type": "step", "step": step.model_dump()})
         return {
             "citations": decision.citations,
             "confidence": decision.confidence,
@@ -153,6 +168,14 @@ async def retrieve(state: RAGState) -> RAGState:
             tool_calls=[invocation],
             note="catalog_unavailable",
         )
+        await emit_stream_event({
+            "type": "tool_end",
+            "round": 1,
+            "id": invocation.id,
+            "name": invocation.name,
+            "invocation": invocation.model_dump(),
+        })
+        await emit_stream_event({"type": "step", "step": step.model_dump()})
         return {
             "status": "unavailable",
             "answer": "文档目录当前不可用。",
@@ -184,6 +207,14 @@ async def retrieve(state: RAGState) -> RAGState:
             tool_calls=[invocation],
             note="retrieval_unavailable",
         )
+        await emit_stream_event({
+            "type": "tool_end",
+            "round": 1,
+            "id": invocation.id,
+            "name": invocation.name,
+            "invocation": invocation.model_dump(),
+        })
+        await emit_stream_event({"type": "step", "step": step.model_dump()})
         return {
             "status": "unavailable",
             "answer": "检索服务当前不可用。",
@@ -274,6 +305,7 @@ async def answer(state: RAGState) -> RAGState:
         usage=usage,
         note=error,
     )
+    await emit_stream_event({"type": "step", "step": step.model_dump()})
     return {
         "status": "answered",
         "answer": text,
