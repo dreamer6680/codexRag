@@ -1,6 +1,19 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
+import { Check, ChevronDown } from "lucide-react";
+import {
+  Command,
+  CommandEmpty,
+  CommandGroup,
+  CommandInput,
+  CommandItem,
+  CommandList,
+  CommandSeparator,
+} from "@/components/ui/command";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { UI_CONFIG } from "@/lib/ui-config";
+import { cn } from "@/lib/utils";
 
 export type FilterDocument = {
   document_id: string;
@@ -20,98 +33,147 @@ export function DocumentFilter({
   saving: boolean;
   onChange: (ids: string[]) => void;
 }) {
-  const detailsRef = useRef<HTMLDetailsElement | null>(null);
-  const summaryRef = useRef<HTMLElement | null>(null);
   const [open, setOpen] = useState(false);
 
-  useEffect(() => {
-    if (!open) return;
-    const handlePointerDown = (event: MouseEvent) => {
-      const details = detailsRef.current;
-      if (details && event.target instanceof Node && !details.contains(event.target)) {
-        details.open = false;
-        setOpen(false);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && detailsRef.current) {
-        const hadFocusInside = detailsRef.current.contains(document.activeElement);
-        detailsRef.current.open = false;
-        setOpen(false);
-        if (hadFocusInside) summaryRef.current?.focus();
-      }
-    };
-    document.addEventListener("mousedown", handlePointerDown);
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", handlePointerDown);
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [open]);
+  const ready = documents.filter((item) => item.status === "ready");
+  const label = selected.length ? `已选 ${selected.length} 个文档` : "全部我的文档";
 
-  const ready = documents.filter(item => item.status === "ready");
+  const toggleDocument = (documentId: string) => {
+    const next = selected.includes(documentId)
+      ? selected.filter((id) => id !== documentId)
+      : [...selected, documentId];
+    onChange(next);
+  };
+
   return (
-    <details
-      ref={detailsRef}
-      className="relative"
-      onToggle={event => setOpen(event.currentTarget.open)}
-    >
-      <summary
-        ref={summaryRef}
-        aria-expanded={open}
-        className="inline-flex cursor-pointer list-none items-center gap-1.5 rounded-lg border border-[#d7e5e0] bg-[#f6faf8] px-3 py-1.5 text-xs font-medium text-[#162422] transition-colors hover:bg-[#edf5f2]"
-      >
-        <span>{selected.length ? `已选 ${selected.length} 个文档` : "全部我的文档"}</span>
-        <svg
-          viewBox="0 0 16 16"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.5"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          aria-hidden="true"
-          className="h-3.5 w-3.5 text-[#5b6e6a]"
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          className={cn(
+            "inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#d7e5e0] bg-[#f6faf8] px-3 py-1.5 text-xs font-medium text-[#162422] transition-colors hover:bg-[#edf5f2] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#187a6e]/35",
+            selected.length > 0 && "border-[#187a6e]/35 bg-[#e6f4f1] text-[#124d46]",
+          )}
         >
-          <path d="m4.5 6.5 3.5 3.5 3.5-3.5" />
-        </svg>
-      </summary>
-      <div className="absolute right-0 z-20 mt-2 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-[#dfeae6] bg-white p-4 shadow-[0_12px_32px_rgba(22,36,34,0.08)]">
-        <div className="flex items-center justify-between">
-          <p className="text-sm font-medium text-[#162422]">本次聊天的检索范围</p>
-          {saving && <span className="text-xs text-[#5b6e6a]">保存中…</span>}
-        </div>
-        <label className="mt-3 flex cursor-pointer items-center gap-2 rounded-lg p-2 text-sm text-[#162422] hover:bg-[#f2f7f5]">
-          <input
-            type="radio"
-            checked={!selected.length}
-            onChange={() => onChange([])}
-            className="accent-[#187a6e]"
+          <span>{label}</span>
+          <ChevronDown
+            aria-hidden="true"
+            className={cn(
+              "h-3.5 w-3.5 shrink-0 text-[#5b6e6a] transition-transform",
+              open && "rotate-180",
+            )}
           />
-          全部我的已就绪文档
-        </label>
-        <div className="mt-2 max-h-56 space-y-1 overflow-y-auto border-t border-[#ebf2ef] pt-2">
-          {ready.map(document => (
-            <label
-              key={document.document_id}
-              className="flex cursor-pointer items-start gap-2 rounded-lg p-2 text-sm text-[#162422] hover:bg-[#f2f7f5]"
-            >
-              <input
-                type="checkbox"
-                checked={selected.includes(document.document_id)}
-                className="mt-0.5 accent-[#187a6e]"
-                onChange={event => {
-                  const next = event.target.checked
-                    ? [...selected, document.document_id]
-                    : selected.filter(id => id !== document.document_id);
-                  onChange(next);
-                }}
-              />
-              <span className="min-w-0 truncate">{document.document_name}</span>
-            </label>
-          ))}
-          {!ready.length && <p className="p-2 text-sm text-[#5b6e6a]">还没有已就绪文档。</p>}
+        </button>
+      </PopoverTrigger>
+
+      <PopoverContent
+        align="end"
+        collisionPadding={UI_CONFIG.popover.collisionPadding}
+        className="w-80 max-w-[calc(100vw-2rem)] p-0"
+      >
+        <div className="border-b border-[#ebf2ef] px-3.5 py-3">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-sm font-medium text-[#162422]">本次聊天的检索范围</p>
+            {saving ? (
+              <span className="text-xs text-[#5b6e6a]">保存中…</span>
+            ) : null}
+          </div>
+          <p className="mt-0.5 text-xs leading-5 text-[#5b6e6a]">
+            可限定单份或多份已就绪文档参与本次回答。
+          </p>
         </div>
-      </div>
-    </details>
+
+        <Command>
+          {ready.length > 5 ? (
+            <CommandInput placeholder="搜索文档名称…" />
+          ) : null}
+
+          <CommandList className="max-h-60">
+            <CommandEmpty>未找到匹配的文档</CommandEmpty>
+
+            <CommandGroup>
+              <CommandItem
+                value="全部可访问 全部我的已就绪文档"
+                onSelect={() => onChange([])}
+                className={cn(
+                  "flex items-center gap-2.5",
+                  !selected.length && "bg-[#edf6f3]/80 text-[#124d46]",
+                )}
+              >
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "flex h-4 w-4 shrink-0 items-center justify-center rounded-full border transition-colors",
+                    !selected.length
+                      ? "border-[#187a6e] bg-[#187a6e] text-white"
+                      : "border-[#c2d6cf] bg-white",
+                  )}
+                >
+                  {!selected.length ? (
+                    <Check className="h-2.5 w-2.5" strokeWidth={3} />
+                  ) : null}
+                </span>
+                <span className="min-w-0 flex-1 truncate font-medium">全部可访问</span>
+                <span className="shrink-0 rounded-md bg-[#f2f7f5] px-1.5 py-0.5 text-[11px] tabular-nums text-[#5b6e6a]">
+                  {ready.length} 份
+                </span>
+              </CommandItem>
+            </CommandGroup>
+
+            <CommandSeparator />
+
+            <CommandGroup>
+              {ready.length === 0 ? (
+                <p className="px-2.5 py-3 text-sm text-[#5b6e6a]">还没有已就绪文档。</p>
+              ) : (
+                ready.map((doc) => {
+                  const isChecked = selected.includes(doc.document_id);
+                  return (
+                    <CommandItem
+                      key={doc.document_id}
+                      value={`${doc.document_name} ${doc.document_id}`}
+                      title={doc.document_name}
+                      onSelect={() => toggleDocument(doc.document_id)}
+                      className="flex items-center gap-2.5"
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={cn(
+                          "flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors",
+                          isChecked
+                            ? "border-[#187a6e] bg-[#187a6e] text-white"
+                            : "border-[#c2d6cf] bg-white",
+                        )}
+                      >
+                        {isChecked ? (
+                          <Check className="h-3 w-3" strokeWidth={2.5} />
+                        ) : null}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate" title={doc.document_name}>
+                        {doc.document_name}
+                      </span>
+                    </CommandItem>
+                  );
+                })
+              )}
+            </CommandGroup>
+          </CommandList>
+        </Command>
+
+        <div className="flex items-center justify-between border-t border-[#ebf2ef] bg-[#f6faf8]/70 px-3 py-2">
+          <span className="text-xs text-[#5b6e6a]">
+            {selected.length ? `已限定 ${selected.length}/${ready.length} 份` : "当前不限范围"}
+          </span>
+          <button
+            type="button"
+            disabled={!selected.length}
+            onClick={() => onChange([])}
+            className="rounded-md px-2 py-1 text-xs font-medium text-[#187a6e] transition-colors hover:bg-[#e4f0ec] disabled:pointer-events-none disabled:opacity-40"
+          >
+            清除筛选
+          </button>
+        </div>
+      </PopoverContent>
+    </Popover>
   );
 }

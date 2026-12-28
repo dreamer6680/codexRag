@@ -1,13 +1,35 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { Loader2, Trash2 } from "lucide-react";
+import { useContext, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { ReactReduxContext } from "react-redux";
+import { ChevronsUpDown, Loader2, LogOut, Trash2 } from "lucide-react";
 import { BrandMark } from "@/components/brand-mark";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { signOut } from "@/app/login/actions";
 import type { ConversationListItem } from "@/lib/chat-state";
+import { formatUserDisplay } from "@/lib/display-format";
+import { UI_CONFIG, type UiDensity } from "@/lib/ui-config";
+import type { RootState } from "@/store";
+import { setDensity } from "@/store/slices/uiConfigSlice";
 
 export type SidebarView = "chat" | "agents" | "documents" | "business" | "eval" | "models";
+
+export interface SidebarUserIdentity {
+  displayName?: string | null;
+  email?: string | null;
+}
+
+const NOOP_SUBSCRIBE = () => () => {};
 
 export function ChatSidebar({
   conversations,
@@ -16,6 +38,9 @@ export function ChatSidebar({
   loadingConversations = false,
   deletingId = null,
   tenantHeader,
+  user,
+  density,
+  onDensityChange,
   onNew,
   onSelect,
   onDelete,
@@ -27,15 +52,81 @@ export function ChatSidebar({
   loadingConversations?: boolean;
   deletingId?: string | null;
   tenantHeader?: React.ReactNode;
+  user?: SidebarUserIdentity | null;
+  density?: UiDensity;
+  onDensityChange?: (d: UiDensity) => void;
   onNew: () => void;
   onSelect: (id: string) => void;
   onDelete?: (id: string) => void;
   onView: (view: SidebarView) => void;
 }) {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [localDensity, setLocalDensity] = useState<UiDensity>(UI_CONFIG.density);
   const cancelDeleteRef = useRef<HTMLButtonElement | null>(null);
   const deleteTriggerRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const prevConfirmDeleteIdRef = useRef<string | null>(null);
+  const signOutFormRef = useRef<HTMLFormElement | null>(null);
+  const signOutSubmitRef = useRef<HTMLButtonElement | null>(null);
+
+  const reduxCtx = useContext(ReactReduxContext);
+  const store = reduxCtx?.store ?? null;
+
+  const storeDensity = useSyncExternalStore<UiDensity>(
+    store ? (listener) => store.subscribe(listener) : NOOP_SUBSCRIBE,
+    () =>
+      store
+        ? ((store.getState() as Partial<RootState> | undefined)?.uiConfig?.density ??
+          UI_CONFIG.density)
+        : UI_CONFIG.density,
+    () => UI_CONFIG.density,
+  );
+
+  const storeUser = useSyncExternalStore<SidebarUserIdentity | null>(
+    store ? (listener) => store.subscribe(listener) : NOOP_SUBSCRIBE,
+    () =>
+      store
+        ? ((store.getState() as Partial<RootState> | undefined)?.user ?? null)
+        : null,
+    () => null,
+  );
+
+  const effectiveDensity: UiDensity = density ?? (store ? storeDensity : localDensity);
+  const effectiveUser: SidebarUserIdentity | null =
+    user !== undefined
+      ? user
+      : storeUser && (storeUser.displayName || storeUser.email)
+        ? storeUser
+        : null;
+
+  const userDisplay = formatUserDisplay(
+    effectiveUser && (effectiveUser.displayName || effectiveUser.email)
+      ? effectiveUser
+      : { displayName: "当前账号" },
+  );
+
+  function handleDensityChange(value: string) {
+    if (value !== "comfortable" && value !== "compact") return;
+    if (onDensityChange) {
+      onDensityChange(value);
+      return;
+    }
+    if (store) {
+      store.dispatch(setDensity(value));
+      return;
+    }
+    setLocalDensity(value);
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.density = value;
+    }
+  }
+
+  function triggerSignOut() {
+    if (signOutFormRef.current?.requestSubmit) {
+      signOutFormRef.current.requestSubmit();
+    } else {
+      signOutSubmitRef.current?.click();
+    }
+  }
 
   useEffect(() => {
     const prev = prevConfirmDeleteIdRef.current;
@@ -60,7 +151,10 @@ export function ChatSidebar({
             <span>知见</span>
           </button>
           <form action={signOut} className="lg:hidden">
-            <button className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-[#5b6e6a] hover:bg-[#e8f2ef] hover:text-[#162422]">
+            <button
+              type="submit"
+              className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-[#5b6e6a] hover:bg-[#e8f2ef] hover:text-[#162422]"
+            >
               退出登录
             </button>
           </form>
@@ -352,24 +446,81 @@ export function ChatSidebar({
           </div>
         </div>
 
-        <form action={signOut} className="mt-3 hidden border-t border-[#dfeae6] pt-3 lg:block">
-          <button className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm text-[#5b6e6a] transition-colors hover:bg-[#e8f2ef]/70 hover:text-[#162422]">
-            <svg
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.5"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-              className="h-4 w-4 shrink-0"
-            >
-              <path d="M6.25 2.5H4A1.5 1.5 0 0 0 2.5 4v8A1.5 1.5 0 0 0 4 13.5h2.25" />
-              <path d="M10.25 11 13.5 8l-3.25-3M13.25 8H6.5" />
-            </svg>
-            退出登录
-          </button>
-        </form>
+        <div className="mt-3 hidden border-t border-[#dfeae6] pt-3 lg:block">
+          <form ref={signOutFormRef} action={signOut} className="hidden" aria-hidden="true">
+            <button ref={signOutSubmitRef} type="submit" tabIndex={-1}>
+              退出登录
+            </button>
+          </form>
+
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button
+                type="button"
+                aria-label="账号与界面设置"
+                title={userDisplay.fullLabel}
+                className="flex w-full items-center gap-2.5 rounded-xl border border-transparent bg-[#f6faf8]/80 px-2 py-2 text-left transition-colors hover:border-[#dfeae6] hover:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#187a6e]/35 data-[state=open]:border-[#d7e5e0] data-[state=open]:bg-white"
+              >
+                <span
+                  aria-hidden="true"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#187a6e] to-[#124d46] text-xs font-semibold text-white select-none"
+                >
+                  {userDisplay.initials}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-sm font-medium leading-tight text-[#162422]">
+                    {userDisplay.primary}
+                  </div>
+                  <div className="mt-0.5 truncate font-mono text-[11px] leading-tight text-[#5b6e6a]">
+                    {userDisplay.secondary || "账号与偏好"}
+                  </div>
+                </div>
+                <ChevronsUpDown
+                  aria-hidden="true"
+                  className="h-3.5 w-3.5 shrink-0 text-[#6e827d]"
+                />
+              </button>
+            </DropdownMenuTrigger>
+
+            <DropdownMenuContent side="top" align="start" className="w-[228px]">
+              <div className="px-2.5 py-2">
+                <div className="break-words text-sm font-semibold leading-snug text-[#162422]">
+                  {userDisplay.primary}
+                </div>
+                {userDisplay.secondary ? (
+                  <div className="mt-0.5 break-all font-mono text-xs leading-relaxed text-[#5b6e6a]">
+                    {userDisplay.secondary}
+                  </div>
+                ) : null}
+              </div>
+
+              <DropdownMenuSeparator />
+
+              <DropdownMenuLabel>界面密度</DropdownMenuLabel>
+              <DropdownMenuRadioGroup
+                value={effectiveDensity}
+                onValueChange={handleDensityChange}
+              >
+                <DropdownMenuRadioItem value="comfortable">
+                  舒适 (Comfortable)
+                </DropdownMenuRadioItem>
+                <DropdownMenuRadioItem value="compact">
+                  紧凑 (Compact)
+                </DropdownMenuRadioItem>
+              </DropdownMenuRadioGroup>
+
+              <DropdownMenuSeparator />
+
+              <DropdownMenuItem
+                onSelect={() => triggerSignOut()}
+                className="text-[#c4363c] focus:bg-[#fdf2f2] focus:text-[#c4363c]"
+              >
+                <LogOut className="h-4 w-4 shrink-0" />
+                <span>退出登录</span>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
       </div>
     </aside>
   );

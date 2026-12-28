@@ -35,6 +35,9 @@ describe("ChatPanel evidence confidence", () => {
         disconnect() {}
       };
     }
+    if (typeof Element !== "undefined" && !Element.prototype.scrollIntoView) {
+      Element.prototype.scrollIntoView = () => {};
+    }
     container = document.createElement("div");
     document.body.appendChild(container);
   });
@@ -814,8 +817,16 @@ describe("ChatPanel evidence confidence", () => {
       />,
     ));
 
-    expect(container.textContent).toContain("隐藏但已选.md");
-    expect(container.textContent).toContain("人事手册.pdf");
+    const docTrigger = Array.from(container.querySelectorAll("button")).find(btn =>
+      btn.textContent?.includes("已选 1 个文档"),
+    );
+    expect(docTrigger).not.toBeUndefined();
+    act(() => {
+      docTrigger?.click();
+    });
+
+    expect(document.body.textContent).toContain("隐藏但已选.md");
+    expect(document.body.textContent).toContain("人事手册.pdf");
     act(() => root.unmount());
   });
 });
