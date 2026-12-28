@@ -1,4 +1,5 @@
 import { IBM_Plex_Mono, IBM_Plex_Sans } from "next/font/google";
+import { AppProviders } from "@/store/provider";
 import "./globals.css";
 
 const plexSans = IBM_Plex_Sans({
@@ -22,6 +23,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
   return (
     <html
       lang="zh-CN"
+      data-density="comfortable"
       suppressHydrationWarning
       className={`${plexSans.variable} ${plexMono.variable}`}
     >
@@ -29,7 +31,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
         suppressHydrationWarning
         className="font-sans antialiased bg-[var(--ground)] text-[var(--text)]"
       >
-        {children}
+        <AppProviders>{children}</AppProviders>
       </body>
     </html>
   );

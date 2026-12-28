@@ -16,6 +16,21 @@
   --negative: #c4363c;
   --warning: #9a5b13;
   --radius: 0.625rem;
+  --control-h-md: 2.25rem;
+  --control-h-sm: 2rem;
+  --table-py: 0.75rem;
+}
+
+[data-density="comfortable"] {
+  --control-h-md: 2.25rem;
+  --control-h-sm: 2rem;
+  --table-py: 0.75rem;
+}
+
+[data-density="compact"] {
+  --control-h-md: 2rem;
+  --control-h-sm: 1.75rem;
+  --table-py: 0.5rem;
 }
 
 @theme inline {
@@ -49,5 +64,42 @@
     background: var(--ground);
     color: var(--text);
     font-family: var(--font-sans);
+  }
+}
+
+@keyframes zhijian-progress {
+  0% {
+    transform: translateX(-100%);
+  }
+  50% {
+    transform: translateX(0%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes zhijian-shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  @keyframes zhijian-progress {
+    0%,
+    100% {
+      transform: translateX(0%);
+    }
+  }
+
+  @keyframes zhijian-shimmer {
+    0%,
+    100% {
+      background-position: 0 0;
+    }
   }
 }
