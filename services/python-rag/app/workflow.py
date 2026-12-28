@@ -12,10 +12,11 @@ import json
 from typing import TypedDict
 from uuid import UUID
 
-from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
+from .checkpointer import create_workflow_checkpointer
 from .ollama import OllamaClient
 from .settings import settings
 from .tools import ToolRegistry
@@ -38,6 +39,32 @@ def _parse_args(raw: object) -> dict:
     return {}
 
 
+def _format_tool_outcome(outcome: object) -> str:
+    limit = max(200, settings.agent_tool_result_chars)
+    if isinstance(outcome, str):
+        text = outcome
+    elif (
+        isinstance(outcome, list)
+        and outcome
+        and all(hasattr(item, "document_name") and hasattr(item, "excerpt") for item in outcome)
+    ):
+        blocks: list[str] = []
+        for index, item in enumerate(outcome, start=1):
+            location = [str(item.document_name)]
+            if getattr(item, "page", None) is not None:
+                location.append(f"第 {item.page} 页")
+            if getattr(item, "section", None):
+                location.append(str(item.section))
+            snippet = " ".join(str(item.excerpt).split())
+            blocks.append(f"[{index}] {' · '.join(location)}\n{snippet}")
+        text = "\n\n".join(blocks)
+    else:
+        text = json.dumps(outcome, ensure_ascii=False, default=str)
+    if len(text) > limit:
+        return text[: limit - 1] + "…"
+    return text
+
+
 class WorkflowState(TypedDict, total=False):
     owner_id: str
     kind: str
@@ -55,11 +82,11 @@ class ReportWorkflow:
         self,
         client: OllamaClient | None = None,
         registry: ToolRegistry | None = None,
-        checkpointer: MemorySaver | None = None,
+        checkpointer: BaseCheckpointSaver | None = None,
     ) -> None:
         self.client = client or OllamaClient()
         self.registry = registry or ToolRegistry()
-        self.checkpointer = checkpointer or MemorySaver()
+        self.checkpointer = checkpointer or create_workflow_checkpointer()
         self.graph = self._build()
 
     def _build(self):
@@ -100,9 +127,9 @@ class ReportWorkflow:
                         result = f"未知工具：{name}"
                     else:
                         outcome = await tool.ainvoke(args)
-                        result = outcome if isinstance(outcome, str) else json.dumps(outcome, ensure_ascii=False)
+                        result = _format_tool_outcome(outcome)
                         if name == "write_report":
-                            saved = result
+                            saved = outcome if isinstance(outcome, str) else result
                     tool_messages.append({
                         "role": "tool",
                         "tool_name": name,
@@ -160,12 +187,17 @@ class ReportWorkflow:
                     return {"report": str(outcome), "status": "completed"}
             return {"report": draft, "status": "needs_input"}
 
+        def route_after_draft(state: WorkflowState) -> str:
+            if state.get("status") in ("unavailable", "needs_input") or not state.get("draft"):
+                return END
+            return "review"
+
         graph = StateGraph(WorkflowState)
         graph.add_node("draft_report", draft)
         graph.add_node("review", review)
         graph.add_node("finalize", finalize)
         graph.add_edge(START, "draft_report")
-        graph.add_edge("draft_report", "review")
+        graph.add_conditional_edges("draft_report", route_after_draft, {"review": "review", END: END})
         graph.add_edge("review", "finalize")
         graph.add_edge("finalize", END)
         return graph.compile(checkpointer=self.checkpointer)
@@ -203,10 +235,22 @@ class ReportWorkflow:
                 "draft": blocks[0].get("draft", ""),
                 "prompt": blocks[0].get("prompt", ""),
             }
-        return {"thread_id": thread_id, "status": "completed", "draft": ""}
+        state_values = getattr(snapshot, "values", None) or {}
+        return {
+            "thread_id": thread_id,
+            "status": state_values.get("status") or "completed",
+            "draft": state_values.get("draft") or "",
+        }
 
     async def resume(self, thread_id: str, feedback: str) -> dict:
         config = {"configurable": {"thread_id": thread_id}}
+        snapshot = await self.graph.aget_state(config)
+        has_interrupt = bool(
+            snapshot
+            and any(getattr(task, "interrupts", None) for task in (getattr(snapshot, "tasks", None) or []))
+        )
+        if not has_interrupt:
+            raise ValueError(f"工作流不存在或当前未处于等待反馈状态：{thread_id}")
         result = await self.graph.ainvoke(Command(resume=feedback), config)
         return {
             "thread_id": thread_id,

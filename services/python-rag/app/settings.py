@@ -17,6 +17,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
     ollama_base_url: str = "http://localhost:11434"
+    ollama_enable_thinking: bool = True
     openai_api_key: str = ""
     chat_model: str = "gemma3:latest"
     fallback_chat_model: str = "qwen2.5:7b"
@@ -35,7 +36,7 @@ class Settings(BaseSettings):
     rag_default_mode: str = "agent"
     agent_max_tool_calls: int = 6
     agent_tool_result_chars: int = 2000
-    agent_stop_after_empty_searches: int = 2
+    agent_stop_after_empty_searches: int = 1
     # Comma-separated hostnames the generic HTTP tool may call. Empty = tool disabled.
     agent_api_allowlist: str = ""
     agent_api_timeout_seconds: int = 20
@@ -57,6 +58,15 @@ class Settings(BaseSettings):
     max_upload_mb: int = 50
     supabase_url: str = ""
     supabase_jwt_audience: str = "authenticated"
+    admin_user_ids: str = ""
+    allow_open_model_admin: bool = False
+    # Multi-tenant & agent platform settings
+    encryption_master_key: str = "localrag-dev-master-key-change-me"
+    tenant_rls_enforced: bool = True
+    agent_approval_ttl_hours: int = 24
+    connector_block_private_ips: bool = True
+    eval_max_concurrent_runs_per_tenant: int = 1
+    local_dev_auth_bypass: bool = False
 
 
 settings = Settings()

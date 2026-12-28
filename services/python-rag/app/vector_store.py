@@ -1,7 +1,7 @@
 from uuid import uuid5, NAMESPACE_URL
 from uuid import UUID
 from qdrant_client import QdrantClient
-from qdrant_client.http.models import Distance, FieldCondition, Filter, MatchValue, PointStruct, VectorParams
+from qdrant_client.http.models import Distance, FieldCondition, Filter, MatchValue, PointStruct, Range, VectorParams
 from .models import Citation, DocumentChunkDetail, IndexRequest
 from .embeddings import BaseEmbedding, OllamaEmbedding
 from .keyword_search import KeywordDoc, bm25_search
@@ -12,10 +12,32 @@ MAX_KEYWORD_SCROLL_CHUNKS = 5000
 KEYWORD_SCROLL_PAGE_SIZE = 500
 
 
-def _scope_filter(owner_id: UUID, document_scope: list[tuple[str, int]] | None) -> Filter:
-    must = [FieldCondition(key="owner_id", match=MatchValue(value=str(owner_id)))]
+def ocr_risk_level(confidence: float | None) -> str:
+    """Classify OCR parse confidence into enterprise risk tiers."""
+    score = 1.0 if confidence is None else float(confidence)
+    if score >= 0.90:
+        return "normal"
+    if score >= 0.75:
+        return "caution"
+    return "low_ocr_risk"
+
+
+def _scope_filter(
+    owner_id: UUID,
+    document_scope: list[tuple[str, int]] | None,
+    *,
+    tenant_id: UUID | None = None,
+) -> Filter:
+    must = [
+        FieldCondition(key="owner_id", match=MatchValue(value=str(owner_id))),
+    ]
+    if tenant_id is not None:
+        must.append(FieldCondition(key="tenant_id", match=MatchValue(value=str(tenant_id))))
     return Filter(
         must=must,
+        must_not=[
+            FieldCondition(key="confidence", range=Range(lt=0.7)),
+        ],
         should=[
             Filter(
                 must=[
@@ -33,24 +55,84 @@ def _scope_filter(owner_id: UUID, document_scope: list[tuple[str, int]] | None) 
 class VectorStore:
     def __init__(self, embedding: BaseEmbedding | None = None) -> None:
         self.client = QdrantClient(url=settings.qdrant_url)
-        self.embedding = embedding or OllamaEmbedding()
+        self._embedding: BaseEmbedding | None = embedding
+
+    @property
+    def embedding(self) -> BaseEmbedding:
+        if self._embedding is None:
+            self._embedding = OllamaEmbedding()
+        return self._embedding
+
+    @embedding.setter
+    def embedding(self, value: BaseEmbedding) -> None:
+        self._embedding = value
 
     def ensure_collection(self, dimension: int) -> None:
         if not self.client.collection_exists(COLLECTION):
             self.client.create_collection(COLLECTION, vectors_config=VectorParams(size=dimension, distance=Distance.COSINE))
+            return
+        get_collection = getattr(self.client, "get_collection", None)
+        if callable(get_collection):
+            info = get_collection(COLLECTION)
+            vectors = getattr(getattr(getattr(info, "config", None), "params", None), "vectors", None)
+            existing_size = getattr(vectors, "size", None)
+            if isinstance(existing_size, int) and existing_size != dimension:
+                raise ValueError(
+                    f"Qdrant collection '{COLLECTION}' vector dimension mismatch: "
+                    f"expected {existing_size}, got {dimension}"
+                )
 
-    async def index(self, request: IndexRequest) -> int:
+    async def index(self, request: IndexRequest, *, tenant_id: UUID | None = None) -> int:
         if request.owner_id is None:
             raise ValueError("owner_id is required for vector indexing")
         vectors = await self.embedding.embed([chunk.text for chunk in request.chunks])
         self.ensure_collection(len(vectors[0]))
-        points = [PointStruct(id=str(uuid5(NAMESPACE_URL, f"{request.document_id}:{request.version}:{i}")), vector=vector, payload={
-            "owner_id": str(request.owner_id), "document_id": request.document_id, "document_name": request.document_name, "version": request.version,
-            "chunk_index": i, "page": chunk.page, "section": chunk.section, "text": chunk.text,
-            "confidence": chunk.confidence, "char_start": chunk.char_start, "char_end": chunk.char_end,
-        }) for i, (chunk, vector) in enumerate(zip(request.chunks, vectors))]
+        points = []
+        for i, (chunk, vector) in enumerate(zip(request.chunks, vectors)):
+            payload = {
+                "owner_id": str(request.owner_id),
+                "document_id": request.document_id,
+                "document_name": request.document_name,
+                "version": request.version,
+                "is_current": True,
+                "chunk_index": i,
+                "page": chunk.page,
+                "section": chunk.section,
+                "text": chunk.text,
+                "confidence": chunk.confidence,
+                "ocr_risk": ocr_risk_level(chunk.confidence),
+                "char_start": chunk.char_start,
+                "char_end": chunk.char_end,
+            }
+            if tenant_id is not None:
+                payload["tenant_id"] = str(tenant_id)
+            points.append(
+                PointStruct(
+                    id=str(uuid5(NAMESPACE_URL, f"{request.document_id}:{request.version}:{i}")),
+                    vector=vector,
+                    payload=payload,
+                )
+            )
         self.client.upsert(COLLECTION, points=points, wait=True)
         return len(points)
+
+    def neighbor_chunks(
+        self,
+        document_id: str,
+        owner_id: UUID,
+        center_index: int,
+        direction: str = "after",
+        count: int = 1,
+        version: int | None = None,
+    ) -> list[DocumentChunkDetail]:
+        """Fetch adjacent chunks before or after `center_index` for an already-authorized document."""
+        all_chunks = self.chunks_for_document(document_id, owner_id, version=version)
+        step = max(1, min(count, 3))
+        if direction == "before":
+            candidates = [chunk for chunk in all_chunks if chunk.index < center_index]
+            return candidates[-step:]
+        candidates = [chunk for chunk in all_chunks if chunk.index > center_index]
+        return candidates[:step]
 
     def chunks_for_document(self, document_id: str, owner_id: UUID, version: int | None = None) -> list[DocumentChunkDetail]:
         must = [
@@ -59,13 +141,23 @@ class VectorStore:
         ]
         if version is not None:
             must.append(FieldCondition(key="version", match=MatchValue(value=version)))
-        points, _ = self.client.scroll(
-            COLLECTION,
-            scroll_filter=Filter(must=must),
-            limit=10000,
-            with_payload=True,
-            with_vectors=False,
-        )
+        points = []
+        next_offset = None
+        scroll_filter = Filter(must=must)
+        while True:
+            batch, next_offset = self.client.scroll(
+                COLLECTION,
+                scroll_filter=scroll_filter,
+                limit=KEYWORD_SCROLL_PAGE_SIZE,
+                offset=next_offset,
+                with_payload=True,
+                with_vectors=False,
+            )
+            if not batch:
+                break
+            points.extend(batch)
+            if next_offset is None:
+                break
         rows = sorted(points, key=lambda point: int(point.payload.get("chunk_index", 0)))
         return [
             DocumentChunkDetail(

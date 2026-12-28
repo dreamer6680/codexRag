@@ -5,7 +5,7 @@ from typing import Any
 from uuid import UUID
 
 import jwt
-from fastapi import Depends, HTTPException
+from fastapi import Depends, Header, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from .settings import settings
@@ -46,6 +46,11 @@ class AuthVerifier:
         try:
             claims = self.decode(token)
             user_id = UUID(str(claims["sub"]))
+        except RuntimeError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="认证服务未配置",
+            ) from exc
         except Exception as exc:
             raise HTTPException(
                 status_code=401,
@@ -69,11 +74,41 @@ verifier = AuthVerifier(settings.supabase_url, settings.supabase_jwt_audience)
 
 def require_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+    x_dev_user_id: str | None = Header(default=None, alias="X-Dev-User-Id"),
+    x_dev_user_email: str | None = Header(default=None, alias="X-Dev-User-Email"),
 ) -> AuthenticatedUser:
-    if credentials is None or credentials.scheme.lower() != "bearer":
-        raise HTTPException(
-            status_code=401,
-            detail="请先登录",
-            headers={"WWW-Authenticate": "Bearer"},
+    return resolve_user_or_dev(credentials, x_dev_user_id, x_dev_user_email)
+
+
+def require_admin(
+    user: AuthenticatedUser = Depends(require_user),
+) -> AuthenticatedUser:
+    allowed = {item.strip() for item in settings.admin_user_ids.split(",") if item.strip()}
+    if not settings.allow_open_model_admin and str(user.id) not in allowed:
+        raise HTTPException(status_code=403, detail="需要管理员权限")
+    return user
+
+
+def resolve_user_or_dev(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+    x_dev_user_id: str | None = Header(default=None, alias="X-Dev-User-Id"),
+    x_dev_user_email: str | None = Header(default=None, alias="X-Dev-User-Email"),
+) -> AuthenticatedUser:
+    """Authenticate via Supabase JWT, or via dev header only when LOCAL_DEV_AUTH_BYPASS=true."""
+    if credentials is not None and credentials.scheme.lower() == "bearer":
+        return verifier.authenticate(credentials.credentials)
+    if settings.local_dev_auth_bypass and x_dev_user_id:
+        try:
+            uid = UUID(x_dev_user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="无效的 X-Dev-User-Id") from exc
+        return AuthenticatedUser(
+            id=uid,
+            email=x_dev_user_email or f"dev-{str(uid)[:8]}@local.test",
+            display_name="Local Dev User",
         )
-    return verifier.authenticate(credentials.credentials)
+    raise HTTPException(
+        status_code=401,
+        detail="请先登录",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
