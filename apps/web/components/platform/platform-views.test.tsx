@@ -457,4 +457,207 @@ describe("Platform UI Views", () => {
     });
     expect(container.querySelector('[role="status"][aria-label="正在加载评测数据"]')).toBeTruthy();
   });
+
+  it("renders Benchmark DB monitor tab with 6 Before->After KPI delta cards, history table, detail drilldown, and run trigger", async () => {
+    const baselineRun = {
+      id: "bench-base-1",
+      tenant_id: "tenant_xinghai",
+      run_tag: "baseline_before",
+      mode: "agent" as const,
+      dataset_id: "ds-track-a",
+      git_sha: "abc1234",
+      sample_size: 30,
+      avg_retrieval_ms: 240,
+      p95_retrieval_ms: 480,
+      avg_rerank_ms: 95,
+      avg_llm_ms: 1465,
+      avg_total_ms: 1800,
+      p95_total_ms: 2900,
+      avg_prompt_tokens: 1800,
+      avg_completion_tokens: 600,
+      avg_total_tokens: 2400,
+      recall_at_k: 0.74,
+      mrr: 0.65,
+      accuracy: 0.78,
+      citation_precision: 0.8,
+      refusal_accuracy: 0.85,
+      cache_hit_rate: 0.1,
+      leak_rate: 0,
+      config_snapshot: { top_k: 5 },
+      created_at: "2026-12-27T10:00:00Z",
+    };
+
+    const candidateRun = {
+      id: "bench-opt-2",
+      tenant_id: "tenant_xinghai",
+      run_tag: "optimized_after",
+      mode: "agent" as const,
+      dataset_id: "ds-track-a",
+      git_sha: "def5678",
+      sample_size: 30,
+      avg_retrieval_ms: 120,
+      p95_retrieval_ms: 210,
+      avg_rerank_ms: 45,
+      avg_llm_ms: 1005,
+      avg_total_ms: 1170,
+      p95_total_ms: 1850,
+      avg_prompt_tokens: 1200,
+      avg_completion_tokens: 480,
+      avg_total_tokens: 1680,
+      recall_at_k: 0.89,
+      mrr: 0.81,
+      accuracy: 0.92,
+      citation_precision: 0.91,
+      refusal_accuracy: 0.96,
+      cache_hit_rate: 0.45,
+      leak_rate: 0,
+      config_snapshot: { top_k: 8, semantic_cache: true },
+      created_at: "2026-12-28T10:00:00Z",
+    };
+
+    const comparisonPayload = {
+      baseline: baselineRun,
+      candidate: candidateRun,
+      deltas: {
+        retrieval_ms_pct: -50,
+        total_ms_pct: -35,
+        total_tokens_pct: -30,
+        recall_pp: 15,
+        mrr_pp: 16,
+        accuracy_pp: 14,
+        citation_precision_pp: 11,
+        cache_hit_pp: 35,
+      },
+    };
+
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/api/platform/eval/datasets") && method === "GET") {
+        return jsonResponse([]);
+      }
+      if (url.endsWith("/api/platform/eval/runs") && method === "GET") {
+        return jsonResponse([]);
+      }
+      if (url.endsWith("/api/platform/inspection/gaps") && method === "GET") {
+        return jsonResponse([]);
+      }
+      if (url.endsWith("/api/platform/benchmarks/runs") && method === "GET") {
+        return jsonResponse([candidateRun, baselineRun]);
+      }
+      if (url.includes("/api/platform/benchmarks/compare") && method === "GET") {
+        return jsonResponse(comparisonPayload);
+      }
+      if (url.endsWith("/api/platform/benchmarks/runs/bench-opt-2") && method === "GET") {
+        return jsonResponse({
+          ...candidateRun,
+          cases: [
+            {
+              item_id: "Q-001",
+              question: "星海旗舰耳机支持多久无理由退货？",
+              retrieval_ms: 112,
+              total_ms: 1090,
+              total_tokens: 1540,
+              recall_hit: true,
+              mrr: 1.0,
+              accuracy: 1.0,
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/api/platform/benchmarks/execute") && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return jsonResponse({
+          ...candidateRun,
+          id: "bench-live-3",
+          run_tag: String(body.run_tag ?? "manual_check"),
+          mode: body.mode ?? "retrieval_only",
+          sample_size: Number(body.max_items ?? 30),
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await act(async () => {
+      root.render(<EvalLabView tenantId="tenant_xinghai" />);
+    });
+
+    const monitorTab = findButton(container, "性能与指标监控 (Benchmark DB)");
+    await act(async () => {
+      monitorTab.click();
+    });
+
+    // Zero raw <select> elements
+    expect(container.querySelectorAll("select").length).toBe(0);
+
+    // 6 Before -> After KPI delta cards
+    const text = container.textContent ?? "";
+    expect(text).toContain("检索耗时 (Avg / P95)");
+    expect(text).toContain("240ms");
+    expect(text).toContain("120ms");
+    expect(text).toContain("-50%");
+
+    expect(text).toContain("总耗时 (Avg / P95)");
+    expect(text).toContain("1800ms");
+    expect(text).toContain("1170ms");
+    expect(text).toContain("-35%");
+
+    expect(text).toContain("平均 Token 消耗");
+    expect(text).toContain("2400");
+    expect(text).toContain("1680");
+    expect(text).toContain("-30%");
+
+    expect(text).toContain("召回率 (Recall@K & MRR)");
+    expect(text).toContain("74%");
+    expect(text).toContain("89%");
+    expect(text).toContain("+15pp");
+
+    expect(text).toContain("正确率 (Accuracy & 拒答准确)");
+    expect(text).toContain("78%");
+    expect(text).toContain("92%");
+    expect(text).toContain("+14pp");
+
+    expect(text).toContain("引用精确率 & 缓存命中");
+    expect(text).toContain("80%");
+    expect(text).toContain("91%");
+    expect(text).toContain("+11pp");
+    expect(text).toContain("+35pp");
+
+    // Negative latency delta renders green (#16794f)
+    const latencyDeltaBadge = Array.from(container.querySelectorAll("span")).find(
+      (el) => el.textContent?.trim() === "-50%",
+    );
+    expect(latencyDeltaBadge?.className).toContain("text-[#16794f]");
+
+    // Historical runs table
+    expect(text).toContain("baseline_before");
+    expect(text).toContain("optimized_after");
+
+    // Drill down into per-question breakdown
+    const detailBtn = findButton(container, "查看明细");
+    await act(async () => {
+      detailBtn.click();
+    });
+    expect(container.textContent).toContain("Q-001");
+    expect(container.textContent).toContain("星海旗舰耳机支持多久无理由退货？");
+    expect(container.textContent).toContain("命中");
+
+    // Quick trigger executes benchmark with run_tag + mode + max_items
+    const runRetrievalBtn = findButton(container, "运行检索基准 (Retrieval)");
+    await act(async () => {
+      runRetrievalBtn.click();
+    });
+    const execCall = fetchMock.mock.calls.find(
+      ([url, init]) =>
+        String(url).endsWith("/api/platform/benchmarks/execute") && init?.method === "POST",
+    );
+    expect(execCall).toBeTruthy();
+    expect(JSON.parse(String(execCall?.[1]?.body))).toEqual({
+      run_tag: "manual_check",
+      mode: "retrieval_only",
+      max_items: 30,
+    });
+    expect(container.textContent).toContain("manual_check");
+  });
 });

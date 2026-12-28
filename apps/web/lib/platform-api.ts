@@ -225,6 +225,87 @@ export interface InspectionGap {
   created_at?: string;
 }
 
+export type BenchmarkMode = "retrieval_only" | "pipeline" | "agent";
+
+export interface BenchmarkRunRecord {
+  id: string;
+  tenant_id: string;
+  run_tag: string;
+  mode: BenchmarkMode;
+  dataset_id: string;
+  git_sha: string;
+  sample_size: number;
+  avg_retrieval_ms: number;
+  p95_retrieval_ms: number;
+  avg_rerank_ms: number;
+  avg_llm_ms: number;
+  avg_total_ms: number;
+  p95_total_ms: number;
+  avg_prompt_tokens: number;
+  avg_completion_tokens: number;
+  avg_total_tokens: number;
+  recall_at_k: number;
+  mrr: number;
+  accuracy: number;
+  citation_precision: number;
+  refusal_accuracy: number;
+  cache_hit_rate: number;
+  leak_rate: number;
+  config_snapshot: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface BenchmarkCaseResult {
+  id?: string;
+  run_id?: string;
+  item_id: string;
+  question: string;
+  category?: string;
+  retrieval_ms: number;
+  rerank_ms?: number;
+  llm_ms?: number;
+  total_ms: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  total_tokens: number;
+  recall_hit: boolean;
+  mrr: number;
+  accuracy: number;
+  citation_precision?: number;
+  refusal_correct?: boolean;
+  cache_hit?: boolean;
+  leaked?: boolean;
+  error?: string | null;
+}
+
+export interface BenchmarkRunDetail extends BenchmarkRunRecord {
+  cases: BenchmarkCaseResult[];
+}
+
+export interface BenchmarkDeltas {
+  retrieval_ms_pct: number;
+  total_ms_pct: number;
+  total_tokens_pct: number;
+  recall_pp: number;
+  mrr_pp: number;
+  accuracy_pp: number;
+  citation_precision_pp: number;
+  cache_hit_pp: number;
+}
+
+export interface BenchmarkComparison {
+  baseline: BenchmarkRunRecord | null;
+  candidate: BenchmarkRunRecord | null;
+  deltas: BenchmarkDeltas | null;
+}
+
+export interface ExecuteBenchmarkPayload {
+  run_tag?: string;
+  mode?: BenchmarkMode;
+  dataset_id?: string;
+  max_items?: number;
+}
+
 export interface PlatformRequestOptions {
   tenantId?: string | null;
   signal?: AbortSignal;
@@ -580,3 +661,49 @@ export function convertGapToEval(
     options,
   );
 }
+
+// --- Benchmark & Performance Metrics Monitor ---
+
+export function listBenchmarkRuns(
+  opts?: PlatformRequestOptions,
+): Promise<BenchmarkRunRecord[]> {
+  return platformFetch<BenchmarkRunRecord[]>("benchmarks/runs", { method: "GET" }, opts);
+}
+
+export function getBenchmarkRun(
+  runId: string,
+  opts?: PlatformRequestOptions,
+): Promise<BenchmarkRunDetail> {
+  return platformFetch<BenchmarkRunDetail>(
+    `benchmarks/runs/${encodeURIComponent(runId)}`,
+    { method: "GET" },
+    opts,
+  );
+}
+
+export function compareBenchmarkRuns(
+  params?: { baseline_id?: string; candidate_id?: string },
+  opts?: PlatformRequestOptions,
+): Promise<BenchmarkComparison> {
+  const search = new URLSearchParams();
+  if (params?.baseline_id) search.set("baseline_id", params.baseline_id);
+  if (params?.candidate_id) search.set("candidate_id", params.candidate_id);
+  const qs = search.toString();
+  return platformFetch<BenchmarkComparison>(
+    `benchmarks/compare${qs ? `?${qs}` : ""}`,
+    { method: "GET" },
+    opts,
+  );
+}
+
+export function executeBenchmarkRun(
+  payload: ExecuteBenchmarkPayload,
+  opts?: PlatformRequestOptions,
+): Promise<BenchmarkRunRecord> {
+  return platformFetch<BenchmarkRunRecord>(
+    "benchmarks/execute",
+    { method: "POST", body: JSON.stringify(payload) },
+    opts,
+  );
+}
+
