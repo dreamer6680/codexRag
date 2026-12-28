@@ -55,24 +55,45 @@ def prune_reranked_citations(
     top_k: int,
     max_evidence: int | None = None,
     min_evidence_score: float = 0.52,
-    dropoff_margin: float = 0.14,
+    dropoff_margin: float = 0.12,
+    cross_doc_dropoff_margin: float = 0.18,
+    max_diverse_docs: int = 4,
     floor: float = 0.50,
-    min_keep: int = 2,
+    min_keep: int = 1,
 ) -> list[Citation]:
-    """Prune low-signal noise tail beyond `min_keep` using relative dropoff from top score."""
+    """Prune weak same-document tail while preserving top cross-document diversity."""
     if not citations or top_k <= 0:
         return []
     cap = min(top_k, max_evidence) if max_evidence is not None and max_evidence > 0 else top_k
-    capped = citations[:cap]
-    top_score = capped[0].confidence
+    top_score = citations[0].confidence
     if top_score < min_evidence_score:
-        return capped
-    cutoff = max(floor, top_score - dropoff_margin)
-    kept: list[Citation] = []
-    for idx, item in enumerate(capped):
-        if idx < min_keep or item.confidence >= cutoff:
-            kept.append(item)
-    return kept
+        return citations[:cap]
+
+    same_doc_cutoff = max(floor, round(top_score - dropoff_margin, 6))
+    cross_doc_cutoff = max(min_evidence_score, round(top_score - cross_doc_dropoff_margin, 6))
+
+    # Pass 1: Keep rank 1 + top-scoring chunk from each distinct document (up to max_diverse_docs)
+    # when within cross_doc_dropoff_margin of top_score and >= min_evidence_score.
+    selected_indices: set[int] = {0}
+    seen_docs: set[str] = {citations[0].document_id}
+    diverse_cap = min(max_diverse_docs, cap)
+    for idx, item in enumerate(citations[1:], start=1):
+        if len(seen_docs) >= diverse_cap:
+            break
+        if item.document_id not in seen_docs and item.confidence >= cross_doc_cutoff:
+            selected_indices.add(idx)
+            seen_docs.add(item.document_id)
+
+    # Pass 2: Fill remaining slots up to `cap` in rank order, pruning weak same-doc tail chunks.
+    for idx, item in enumerate(citations):
+        if len(selected_indices) >= cap:
+            break
+        if idx in selected_indices:
+            continue
+        if idx < min_keep or item.confidence >= same_doc_cutoff:
+            selected_indices.add(idx)
+
+    return [citations[idx] for idx in sorted(selected_indices)]
 
 
 def citation_key(citation: Citation) -> tuple[str, int, int | None, str | None, str]:
@@ -320,16 +341,22 @@ class HybridReranker:
                     confidence = best
                 else:
                     confidence = min(best + 0.03 * lexical, 0.519)
+            elif lexical < 0.22:
+                # Weak lexical overlap: cap total boost to <= 0.04 so marginal cosine
+                # matches cannot be inflated past out-of-scope refusal guards.
+                total_boost = min(0.04, 0.005 * rrf_norm + 0.08 * lexical)
+                confidence = best + total_boost
             else:
-                # Only grant multi-source consensus boost when lexical evidence is non-trivial,
+                # Only grant multi-source consensus boost when lexical evidence is solid,
                 # avoiding inflating moderate false cosine matches past the refusal guard.
                 strong_multi_source = multi_source and lexical >= 0.22
                 consensus_bonus = 0.06 if strong_multi_source else 0.0
-                rank_bonus = (
-                    0.04 if strong_multi_source else (0.02 if lexical >= 0.22 else 0.005)
-                ) * rrf_norm
+                rank_bonus = (0.04 if strong_multi_source else 0.02) * rrf_norm
                 lexical_bonus = 0.08 * lexical
-                confidence = best + consensus_bonus + rank_bonus + lexical_bonus
+                total_boost = consensus_bonus + rank_bonus + lexical_bonus
+                if best < 0.58 and lexical < 0.40:
+                    total_boost = min(total_boost, 0.07)
+                confidence = best + total_boost
 
             confidence = min(1.0, max(0.0, round(confidence, 4)))
             updated = candidate.citation.model_copy(update={"confidence": confidence})
@@ -337,9 +364,9 @@ class HybridReranker:
 
         scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
         pruned = prune_reranked_citations(
-            [item[3] for item in scored[:top_k]],
+            [item[3] for item in scored[: max(top_k * 2, 12)]],
             top_k=top_k,
-            min_keep=2,
+            min_keep=1,
         )
         return RerankOutcome(
             citations=pruned,
@@ -388,7 +415,7 @@ class HybridReranker:
                 )
             blended_items.sort(key=lambda item: (item[0], item[1]), reverse=True)
             pruned = prune_reranked_citations(
-                [item[2] for item in blended_items[:top_k]],
+                [item[2] for item in blended_items],
                 top_k=top_k,
                 min_keep=2,
             )

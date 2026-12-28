@@ -11,7 +11,7 @@ from app.graph import retrieve
 from app.keyword_search import KeywordDoc, bm25_search, tokenize
 from app.model_ref import ModelRef
 from app.models import Citation, QueryRequest
-from app.reranker import FusedCandidate, HybridReranker, fuse_rrf
+from app.reranker import FusedCandidate, HybridReranker, fuse_rrf, prune_reranked_citations
 from app.retrieval import (
     CatalogUnavailableError,
     MultiStrategyRetriever,
@@ -359,6 +359,48 @@ def test_local_hybrid_reranker_preserves_low_relevance_floor_for_single_channel_
     )
     assert decision.citations == []
     assert decision.reason == "low_relevance"
+
+
+def test_local_hybrid_reranker_caps_boost_when_lexical_overlap_is_weak():
+    reranker = HybridReranker(rerank_ref_provider=lambda: None)
+    # Multi-source marginal cosine match with very weak lexical overlap (< 0.22)
+    marginal = FusedCandidate(
+        make_citation("星海商贸仓库发货规则与常规时效说明", doc_id="d-marginal", score=0.557),
+        ("vector", "keyword"),
+        0.032,
+        0.557,
+    )
+    outcome = asyncio.run(
+        reranker.rerank("星海商贸在欧洲德国法兰克福海外仓的截单时间是几点？", [marginal], top_k=5)
+    )
+    assert len(outcome.citations) == 1
+    # Boost must be capped at <= 0.04 (no full +0.12 consensus inflation)
+    assert outcome.citations[0].confidence <= round(0.557 + 0.04, 4)
+
+
+def test_prune_reranked_citations_preserves_cross_document_diversity_and_prunes_same_doc_tail():
+    citations = [
+        make_citation("coldchain primary", doc_id="doc-cold", score=0.86),
+        make_citation("coldchain strong 2", doc_id="doc-cold", score=0.78),
+        make_citation("coldchain weak tail", doc_id="doc-cold", score=0.70),
+        make_citation("after sales hit", doc_id="doc-sop", score=0.71),
+        make_citation("vip rules hit", doc_id="doc-vip", score=0.69),
+        make_citation("complaint hit", doc_id="doc-cmp", score=0.68),
+        make_citation("fifth doc weak", doc_id="doc-5", score=0.68),
+    ]
+
+    kept = prune_reranked_citations(citations, top_k=6, min_evidence_score=0.52)
+
+    kept_ids = [(c.document_id, c.confidence) for c in kept]
+    # Rank 1 + strong same-doc chunk (>= 0.86 - 0.12 = 0.74) + top chunk from up to 4 distinct docs
+    # (>= 0.86 - 0.18 = 0.68); weak same-doc tail (0.70 < 0.74) and 5th doc are pruned.
+    assert kept_ids == [
+        ("doc-cold", 0.86),
+        ("doc-cold", 0.78),
+        ("doc-sop", 0.71),
+        ("doc-vip", 0.69),
+        ("doc-cmp", 0.68),
+    ]
 
 
 # ---------------------------------------------------------------------------

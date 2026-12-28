@@ -64,6 +64,79 @@ _DISTINCTIVE_TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]+")
 _LEADING_FILLER_RE = re.compile(r"^(?:请问|关于|目前|现在|在|根据|按照)\s*")
 _H1_ENTITY_RE = re.compile(r"^#\s*([\u4e00-\u9fff]{2,8})(?=[《【(\s])", re.MULTILINE)
 
+# Explicit uppercase ASCII acronyms (>=2 letters, e.g. CEO/IPO) or 4-digit years (20xx)
+_EXPLICIT_IDENTIFIER_RE = re.compile(
+    r"(?<![A-Za-z0-9])[A-Z]{2,}(?![A-Za-z0-9])|(?<!\d)20\d{2}(?!\d)"
+)
+_GENERIC_ACRONYMS: frozenset[str] = frozenset({"SOP", "FAQ", "PDF", "APP", "OK"})
+
+# Subject-qualifier extraction before "的"
+_QUALIFIER_LEADING_RE = re.compile(
+    r"^(?:请问|关于|目前|现在|在|根据|按照|如果|若|当|针对|对于|旗下)\s*"
+)
+_QUALIFIER_CLAUSE_SPLIT_RE = re.compile(r"[，,。？?！!；;：:、]")
+_QUALIFIER_GENERIC_TERMS: tuple[str, ...] = (
+    "是什么",
+    "有哪些",
+    "为什么",
+    "多少钱",
+    "多少天",
+    "多少",
+    "什么",
+    "哪些",
+    "请问",
+    "怎么",
+    "如何",
+    "是否",
+    "可以",
+    "能否",
+    "常规",
+    "标品",
+    "商品",
+    "客户",
+    "买家",
+    "用户",
+    "订单",
+    "公司",
+    "企业",
+    "系统",
+    "平台",
+    "问题",
+    "情况",
+    "目前",
+    "现在",
+    "现行",
+    "一般",
+    "通常",
+    "所有",
+    "全部",
+    "每个",
+    "每笔",
+    "单笔",
+    "一笔",
+    "多件",
+    "旗下",
+    "使用",
+    "支持",
+    "或者",
+    "以及",
+    "关于",
+    "如果",
+    "这个",
+    "那个",
+    "这篇",
+    "具体",
+    "分别",
+    "需要",
+    "应该",
+)
+_QUALIFIER_GENERIC_RE = re.compile(
+    "|".join(re.escape(w) for w in sorted(_QUALIFIER_GENERIC_TERMS, key=len, reverse=True))
+)
+_COORDINATED_ENTITY_RE = re.compile(
+    r"([\u4e00-\u9fff]{2,6})(?:或者|或|和|以及)([\u4e00-\u9fff]{2,6})"
+)
+
 
 @dataclass(frozen=True)
 class EvidenceDecision:
@@ -162,13 +235,13 @@ class EvidencePolicy:
         return list(dict.fromkeys(tokens))
 
     @staticmethod
-    def _distinctive_lexical_overlap(
+    def _distinctive_match_stats(
         tokens: Sequence[str],
         excerpt: str,
         document_name: str = "",
-    ) -> float:
+    ) -> tuple[float, int]:
         if not tokens or not excerpt:
-            return 0.0
+            return 0.0, 0
         lowered_e = excerpt.lower()
         ex_ascii = set(re.findall(r"[a-z0-9]+", lowered_e))
         ex_name_ascii = set(re.findall(r"[a-z0-9]+", f"{lowered_e} {document_name.lower()}"))
@@ -176,6 +249,7 @@ class EvidencePolicy:
 
         hits = 0.0
         total = 0.0
+        matched_count = 0
         missing_alpha_entity = False
         for token in tokens:
             is_alpha_entity = token[0].isascii() and any(ch.isalpha() for ch in token)
@@ -184,15 +258,123 @@ class EvidencePolicy:
             if token[0].isascii():
                 if token in ex_ascii:
                     hits += weight
+                    matched_count += 1
                 elif is_alpha_entity and token not in ex_name_ascii:
                     missing_alpha_entity = True
             elif token in ex_cjk:
                 hits += weight
+                matched_count += 1
 
         ratio = (hits / total) if total > 0.0 else 0.0
         if missing_alpha_entity:
             ratio *= 0.65
+        return ratio, matched_count
+
+    @classmethod
+    def _distinctive_lexical_overlap(
+        cls,
+        tokens: Sequence[str],
+        excerpt: str,
+        document_name: str = "",
+    ) -> float:
+        ratio, _ = cls._distinctive_match_stats(tokens, excerpt, document_name)
         return ratio
+
+    @staticmethod
+    def _has_unmatched_explicit_identifier(
+        question: str,
+        top_window: Sequence[Citation],
+    ) -> bool:
+        """Return True if an explicit uppercase acronym (e.g. CEO/IPO) or 4-digit year has 0 hits."""
+        identifiers = [
+            ident
+            for ident in _EXPLICIT_IDENTIFIER_RE.findall(question)
+            if ident not in _GENERIC_ACRONYMS
+        ]
+        if not identifiers:
+            return False
+        window_text = " ".join(f"{item.excerpt} {item.document_name}" for item in top_window).lower()
+        window_ascii = set(re.findall(r"[a-z0-9]+", window_text))
+        return any(ident.lower() not in window_ascii for ident in identifiers)
+
+    @staticmethod
+    def _has_unmatched_subject_qualifier(
+        question: str,
+        shared_prefix: str,
+        top_window: Sequence[Citation],
+    ) -> bool:
+        """Return True when a distinctive CJK subject qualifier before '的' has 0 hits in top_window."""
+        q = question.strip()
+        if shared_prefix and shared_prefix in q:
+            q = q.replace(shared_prefix, " ", 1)
+        q = _QUALIFIER_LEADING_RE.sub("", q.strip())
+        if "的" not in q:
+            return False
+
+        parts = q.split("的")
+        best_left = ""
+        for segment in parts[:-1]:
+            clause = _QUALIFIER_CLAUSE_SPLIT_RE.split(segment)[-1].strip()
+            clause = _QUALIFIER_LEADING_RE.sub("", clause).strip()
+            cjk_only = re.sub(r"[^\u4e00-\u9fff]+", "", clause)
+            if len(cjk_only) >= 4:
+                best_left = clause
+                break
+        if not best_left:
+            return False
+
+        cleaned = _QUALIFIER_GENERIC_RE.sub(" ", best_left.lower())
+        cjk_tokens: list[str] = []
+        ascii_tokens: list[str] = []
+        for match in _DISTINCTIVE_TOKEN_RE.finditer(cleaned):
+            piece = match.group(0)
+            if piece[0].isascii():
+                if len(piece) >= 2:
+                    ascii_tokens.append(piece)
+            elif len(piece) >= 2:
+                cjk_tokens.extend(piece[idx : idx + 2] for idx in range(len(piece) - 1))
+
+        cjk_tokens = list(dict.fromkeys(cjk_tokens))
+        if len(cjk_tokens) < 2:
+            return False
+
+        window_text = " ".join(f"{item.excerpt} {item.document_name}" for item in top_window).lower()
+        window_cjk = re.sub(r"[\W_a-z0-9]+", "", window_text)
+        if any(token in window_cjk for token in cjk_tokens):
+            return False
+        if ascii_tokens:
+            window_ascii = set(re.findall(r"[a-z0-9]+", window_text))
+            if any(token in window_ascii for token in ascii_tokens):
+                return False
+        return True
+
+    @staticmethod
+    def _has_unmatched_coordinated_pair(
+        question: str,
+        shared_prefix: str,
+        top_window: Sequence[Citation],
+    ) -> bool:
+        """Return True when a coordinated CJK entity pair ('X或Y' / 'X和Y') has 0 hits on both sides."""
+        q = question.strip()
+        if shared_prefix and shared_prefix in q:
+            q = q.replace(shared_prefix, " ", 1)
+        window_text = " ".join(f"{item.excerpt} {item.document_name}" for item in top_window).lower()
+        window_cjk = re.sub(r"[\W_a-z0-9]+", "", window_text)
+
+        for match in _COORDINATED_ENTITY_RE.finditer(q):
+            left, right = match.group(1), match.group(2)
+            l_core = left[-3:] if len(left) >= 3 else left
+            r_core = right[:3] if len(right) >= 3 else right
+            l_grams = [l_core[idx : idx + 2] for idx in range(len(l_core) - 1)]
+            r_grams = [r_core[idx : idx + 2] for idx in range(len(r_core) - 1)]
+            if (
+                l_grams
+                and r_grams
+                and not any(gram in window_cjk for gram in l_grams)
+                and not any(gram in window_cjk for gram in r_grams)
+            ):
+                return True
+        return False
 
     @classmethod
     def is_out_of_scope(
@@ -202,24 +384,49 @@ class EvidencePolicy:
         *,
         context_citations: Sequence[Citation] | None = None,
     ) -> bool:
-        """Return True when top citations lack both distinctive lexical overlap and high score."""
+        """Return True when top citations fail acronym/subject guards or lack lexical & score support."""
         if not question or not citations:
             return False
         prefix_pool = context_citations if context_citations is not None else citations
         shared_prefix = cls._extract_shared_entity_prefix(question, prefix_pool)
+        top_window = citations[:3]
+        top_conf = max(item.confidence for item in top_window)
+
+        # Check A: Unmatched explicit uppercase acronym (e.g. CEO/IPO) or 4-digit year (e.g. 2027)
+        if top_conf < 0.80 and cls._has_unmatched_explicit_identifier(question, top_window):
+            return True
+
+        # Check B: Unmatched subject qualifier before "的" (e.g. wrong location/business entity)
+        if top_conf < 0.78 and cls._has_unmatched_subject_qualifier(question, shared_prefix, top_window):
+            return True
+
         tokens = cls._distinctive_tokens(question, shared_prefix)
         if len(tokens) < 3:
             return False
 
-        top_window = citations[:2]
-        top_conf = max(item.confidence for item in top_window)
-        best_overlap = max(
-            cls._distinctive_lexical_overlap(tokens, item.excerpt, item.document_name)
+        stats = [
+            cls._distinctive_match_stats(tokens, item.excerpt, item.document_name)
             for item in top_window
-        )
-        if best_overlap < 0.22 and top_conf < 0.66:
+        ]
+        best_overlap = max(ratio for ratio, _ in stats)
+        best_matched_count = max(count for _, count in stats)
+
+        # Check C: Coordinated entity pair ("X或Y" / "X和Y") with 0 hits on both branches
+        if (
+            best_overlap <= 0.25
+            and top_conf < 0.72
+            and cls._has_unmatched_coordinated_pair(question, shared_prefix, top_window)
+        ):
             return True
-        if best_overlap <= 0.25 and top_conf < 0.64:
+
+        # Legitimate colloquial paraphrases hitting >= 2 real domain tokens in top-3
+        # with zero unmatched acronyms/qualifiers/coordinated subjects should pass through.
+        if best_matched_count >= 2 and top_conf >= 0.54:
+            return False
+
+        if best_overlap < 0.14 and top_conf < 0.62:
+            return True
+        if best_matched_count == 0 and top_conf < 0.66:
             return True
         return False
 

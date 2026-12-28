@@ -360,7 +360,7 @@ class MultiStrategyRetriever:
             top_k=settings.retrieval_top_k,
             max_evidence=settings.retrieval_max_evidence,
             min_evidence_score=settings.retrieval_min_evidence_score,
-            min_keep=2,
+            min_keep=1,
         )
         if len(citations) > 1:
             top_score = citations[0].confidence
