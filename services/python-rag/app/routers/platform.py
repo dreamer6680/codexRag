@@ -22,6 +22,11 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from app.auth import AuthenticatedUser, resolve_user_or_dev
+from app.evaluation.benchmark_db import (
+    BenchmarkRunner,
+    BenchmarkStore,
+    default_sqlite_path,
+)
 from app.evaluation.dataset import (
     EvaluationCatalog,
     InspectionGapStore,
@@ -92,6 +97,7 @@ class PlatformRuntime:
     approval_service: ActionApprovalService
     eval_catalog: EvaluationCatalog
     gap_store: InspectionGapStore
+    benchmark_store: BenchmarkStore
     inspection_service: InspectionService
     use_memory: bool = True
     sandbox_seeded: bool = False
@@ -124,6 +130,7 @@ class PlatformRuntime:
             approval_service = ActionApprovalService(use_memory=True)
             eval_catalog = EvaluationCatalog()
             gap_store = InspectionGapStore()
+            benchmark_store = BenchmarkStore(dsn=None, sqlite_path=None)
         else:
             from app.settings import settings
 
@@ -136,6 +143,10 @@ class PlatformRuntime:
             approval_service = ActionApprovalService(use_memory=False)
             eval_catalog = EvaluationCatalog(dsn=postgres_dsn)
             gap_store = InspectionGapStore(dsn=postgres_dsn)
+            benchmark_store = BenchmarkStore(
+                dsn=postgres_dsn,
+                sqlite_path=default_sqlite_path(),
+            )
 
         data_query = DataQueryTool(business_service)
         inspection_service = InspectionService(eval_catalog=eval_catalog)
@@ -149,6 +160,7 @@ class PlatformRuntime:
             approval_service=approval_service,
             eval_catalog=eval_catalog,
             gap_store=gap_store,
+            benchmark_store=benchmark_store,
             inspection_service=inspection_service,
             use_memory=use_memory,
         )
@@ -285,6 +297,13 @@ class EvalRunCreateBody(BaseModel):
 
 class GapConvertBody(BaseModel):
     dataset_id: str | None = None
+
+
+class BenchmarkExecuteBody(BaseModel):
+    run_tag: str = Field(default="manual", min_length=1, max_length=80)
+    mode: Literal["retrieval_only", "pipeline", "agent"] = "retrieval_only"
+    dataset_id: str | None = None
+    max_items: int | None = Field(default=None, ge=1, le=200)
 
 
 # ---------------------------------------------------------------------------
@@ -1675,3 +1694,88 @@ def convert_inspection_gap(
     runtime.gap_store.mark_converted(gap_id, eval_item_id, tenant_id=tid)
     runtime.gap_conversions[gap_id] = eval_item_id
     return {"eval_item_id": eval_item_id}
+
+
+# ---------------------------------------------------------------------------
+# 6. Benchmark & Performance Metrics Monitor
+# ---------------------------------------------------------------------------
+
+
+@router.get("/benchmarks/runs")
+def list_benchmark_runs(
+    limit: int = Query(default=50, ge=1, le=200),
+    run_tag: str | None = Query(default=None),
+    ctx: TenantContext = Depends(get_tenant_context),
+    runtime: PlatformRuntime = Depends(get_platform_runtime),
+) -> list[dict[str, Any]]:
+    return runtime.benchmark_store.list_runs(
+        tenant_id=str(ctx.tenant_id),
+        limit=limit,
+        run_tag=run_tag,
+    )
+
+
+@router.get("/benchmarks/runs/{run_id}")
+def get_benchmark_run(
+    run_id: str,
+    ctx: TenantContext = Depends(get_tenant_context),
+    runtime: PlatformRuntime = Depends(get_platform_runtime),
+) -> dict[str, Any]:
+    run = runtime.benchmark_store.get_run(run_id, tenant_id=str(ctx.tenant_id))
+    if run is None:
+        raise HTTPException(status_code=404, detail="基准测试记录不存在")
+    return run
+
+
+@router.get("/benchmarks/compare")
+def compare_benchmarks(
+    baseline_id: str | None = Query(default=None),
+    candidate_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(get_tenant_context),
+    runtime: PlatformRuntime = Depends(get_platform_runtime),
+) -> dict[str, Any]:
+    result = runtime.benchmark_store.compare_runs(
+        baseline_id=baseline_id,
+        candidate_id=candidate_id,
+        tenant_id=str(ctx.tenant_id),
+    )
+    if (baseline_id and result["baseline"] is None) or (
+        candidate_id and result["candidate"] is None
+    ):
+        raise HTTPException(status_code=404, detail="指定的基准测试记录不存在")
+    return result
+
+
+@router.post("/benchmarks/execute")
+async def execute_benchmark(
+    body: BenchmarkExecuteBody,
+    ctx: TenantContext = Depends(get_tenant_context),
+    runtime: PlatformRuntime = Depends(get_platform_runtime),
+) -> dict[str, Any]:
+    tid = str(ctx.tenant_id)
+    agent_profile: AgentProfile | None = None
+    if body.mode == "agent":
+        profiles = runtime.agent_service.ensure_defaults(tid)
+        agent_profile = next(
+            (p for p in profiles if p.is_default),
+            profiles[0] if profiles else None,
+        )
+
+    runner = BenchmarkRunner(
+        store=runtime.benchmark_store,
+        owner_id=ctx.user_id,
+        tenant_context=ctx,
+        agent_profile=agent_profile,
+        data_query_tool=runtime.data_query,
+        approval_service=runtime.approval_service,
+        connector_service=runtime.connector_service,
+        memory_service=runtime.memory_service,
+        eval_catalog=runtime.eval_catalog,
+    )
+    return await runner.run(
+        run_tag=body.run_tag,
+        mode=body.mode,
+        dataset_id=body.dataset_id,
+        max_items=body.max_items,
+        tenant_id=tid,
+    )

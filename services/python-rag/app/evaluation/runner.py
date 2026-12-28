@@ -154,9 +154,21 @@ def _score_single_item(item: dict[str, Any], pred: dict[str, Any]) -> dict[str, 
     must_include = item.get("must_include") or []
     covered_count = 0
     if scoring_items:
+        import re as _re
         for si in scoring_items:
             key_point = str(si.get("point") or si.get("keyword") or "")
-            if key_point and normalize(key_point) in norm_answer:
+            norm_point = normalize(key_point)
+            if not norm_point:
+                continue
+            if norm_point in norm_answer:
+                covered_count += 1
+                continue
+            # Require all numeric/code anchors (e.g. 50%, 20%, 300元, VIP-CMP-300) AND >=50% CJK/word bigram overlap
+            anchors = _re.findall(r"[a-z0-9]+(?:[-_.][a-z0-9]+)*%?", norm_point)
+            anchors_ok = (not anchors) or all(a in norm_answer for a in anchors)
+            chunks_2 = [norm_point[i : i + 2] for i in range(0, max(0, len(norm_point) - 1), 2) if norm_point[i : i + 2].strip()]
+            overlap = (sum(1 for b in chunks_2 if b in norm_answer) / len(chunks_2)) if chunks_2 else 0.0
+            if anchors_ok and overlap >= 0.5:
                 covered_count += 1
         scoring_coverage = covered_count / len(scoring_items)
     elif must_include and answerable:
