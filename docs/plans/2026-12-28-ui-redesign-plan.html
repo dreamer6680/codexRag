@@ -1,0 +1,1729 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>知见 UI 体系重构方案：下拉框规范 · 长名溢出 · 分层加载态 · 文档详情页</title>
+  <style>
+    :root {
+      --ground: #f2f7f5;
+      --surface: #ffffff;
+      --raised: #f6faf8;
+      --active: #e4f0ec;
+      --border: #dfeae6;
+      --rule: #ebf2ef;
+      --text: #162422;
+      --muted: #5b6e6a;
+      --accent: #187a6e;
+      --accent-hover: #13665c;
+      --accent-soft: #e6f4f1;
+      --ok: #16794f;
+      --ok-bg: #edf8f2;
+      --warn: #9a5b13;
+      --warn-bg: #fef7eb;
+      --risk: #c4363c;
+      --risk-bg: #fdf2f2;
+      --shadow: 0 10px 28px rgba(22, 36, 34, 0.06);
+      --radius: 14px;
+      --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif;
+      --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: var(--ground);
+      color: var(--text);
+      font-family: var(--font-sans);
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.85em;
+      background: var(--raised);
+      border: 1px solid var(--border);
+      padding: 1px 6px;
+      border-radius: 6px;
+      color: #124d46;
+      overflow-wrap: anywhere;
+    }
+    pre {
+      margin: 0;
+      padding: 14px 16px;
+      background: #10201e;
+      color: #e4f0ec;
+      border-radius: 10px;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.6;
+      overflow-x: auto;
+    }
+
+    .layout {
+      max-width: 1360px;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: 248px minmax(0, 1fr);
+      gap: 24px;
+      padding: 24px 20px 64px;
+      align-items: start;
+    }
+
+    /* Sticky TOC */
+    .toc {
+      position: sticky;
+      top: 20px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 14px;
+      box-shadow: var(--shadow);
+      max-height: calc(100vh - 40px);
+      overflow-y: auto;
+    }
+    .toc-brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding-bottom: 12px;
+      margin-bottom: 10px;
+      border-bottom: 1px solid var(--rule);
+    }
+    .toc-mark {
+      width: 30px;
+      height: 30px;
+      border-radius: 9px;
+      background: var(--accent);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+      font-size: 14px;
+      flex-shrink: 0;
+    }
+    .toc-title { font-size: 13.5px; font-weight: 700; line-height: 1.3; }
+    .toc-sub { font-size: 11px; color: var(--muted); }
+    .toc nav { display: flex; flex-direction: column; gap: 3px; }
+    .toc a {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 8px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      color: var(--muted);
+      transition: background 0.15s, color 0.15s;
+    }
+    .toc a:hover { background: var(--raised); color: var(--text); text-decoration: none; }
+    .toc-num { font-family: var(--font-mono); font-size: 11px; color: var(--accent); min-width: 18px; }
+
+    /* Main Content */
+    .content { display: flex; flex-direction: column; gap: 22px; min-width: 0; }
+
+    .hero {
+      background: linear-gradient(135deg, #12584f 0%, #187a6e 58%, #219183 100%);
+      color: #ffffff;
+      border-radius: 18px;
+      padding: 28px 30px;
+      box-shadow: 0 14px 36px rgba(18, 88, 79, 0.22);
+    }
+    .hero-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .hero-pill {
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.16);
+      border: 1px solid rgba(255, 255, 255, 0.24);
+      color: #fff;
+    }
+    .hero h1 {
+      margin: 0 0 10px;
+      font-size: 26px;
+      line-height: 1.28;
+      letter-spacing: -0.02em;
+    }
+    .hero p {
+      margin: 0;
+      max-width: 880px;
+      font-size: 14.5px;
+      color: rgba(255, 255, 255, 0.92);
+    }
+
+    section.card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 24px 26px;
+      box-shadow: var(--shadow);
+      min-width: 0;
+    }
+    .sec-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-bottom: 14px;
+      margin-bottom: 18px;
+      border-bottom: 1px solid var(--rule);
+    }
+    .sec-head h2 {
+      margin: 0;
+      font-size: 19px;
+      letter-spacing: -0.015em;
+    }
+    .sec-tag {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      letter-spacing: 0.04em;
+    }
+
+    h3 { margin: 20px 0 10px; font-size: 15.5px; color: var(--text); }
+    p { margin: 0 0 12px; font-size: 14px; color: var(--text); }
+    ul, ol { margin: 0 0 14px; padding-left: 20px; font-size: 14px; }
+    li { margin-bottom: 6px; }
+
+    /* KPI / Summary Grid */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .kpi {
+      background: var(--raised);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+    }
+    .kpi-val {
+      font-size: 20px;
+      font-weight: 700;
+      color: var(--accent);
+      line-height: 1.25;
+      margin-bottom: 4px;
+    }
+    .kpi-label { font-size: 12px; color: var(--muted); line-height: 1.45; }
+
+    /* Callouts */
+    .callout {
+      border-radius: 12px;
+      padding: 14px 16px;
+      margin: 14px 0;
+      border: 1px solid var(--border);
+      background: var(--raised);
+      font-size: 13.5px;
+    }
+    .callout.accent { border-color: #bfe0d9; background: #eef8f5; }
+    .callout.warn { border-color: #f0d7a7; background: var(--warn-bg); }
+    .callout strong.ctitle { display: block; margin-bottom: 4px; font-size: 13.5px; }
+
+    /* Tables */
+    .table-wrap { width: 100%; overflow-x: auto; margin: 12px 0; border-radius: 10px; border: 1px solid var(--border); }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; background: #fff; }
+    th, td {
+      padding: 10px 12px;
+      text-align: left;
+      border-bottom: 1px solid var(--rule);
+      vertical-align: top;
+    }
+    th {
+      background: var(--raised);
+      font-weight: 600;
+      color: var(--muted);
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    tr:last-child td { border-bottom: none; }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      border: 1px solid transparent;
+    }
+    .badge.ok { background: var(--ok-bg); color: var(--ok); border-color: #c5e5d5; }
+    .badge.warn { background: var(--warn-bg); color: var(--warn); border-color: #efd4a5; }
+    .badge.risk { background: var(--risk-bg); color: var(--risk); border-color: #f0cfd1; }
+    .badge.neutral { background: var(--raised); color: var(--muted); border-color: var(--border); }
+    .badge.accent { background: var(--accent-soft); color: var(--accent); border-color: #bfe0d9; }
+
+    /* Question Cards */
+    .questions-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    article.question {
+      border: 1px solid #c6e3dc;
+      background: #fafdfb;
+      border-radius: 12px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .q-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .q-id {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: var(--accent);
+      color: #fff;
+    }
+    .q-owner { font-size: 11.5px; color: var(--muted); }
+    article.question h3 { margin: 2px 0 0; font-size: 14.5px; line-height: 1.4; }
+    article.question p { margin: 0; font-size: 13px; color: var(--muted); }
+    .q-rec {
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 12.5px;
+      color: var(--text);
+    }
+    .q-links { font-size: 12px; display: flex; flex-wrap: wrap; gap: 10px; }
+    .answer {
+      margin-top: auto;
+      min-height: 36px;
+      border: 1px dashed #b9d2ca;
+      border-radius: 8px;
+      padding: 7px 10px;
+      font-size: 12px;
+      color: #7a8f8a;
+      background: #fff;
+    }
+
+    /* Two-column Comparison & Mockups */
+    .compare {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+      margin: 14px 0;
+    }
+    .compare-panel {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      background: var(--raised);
+      display: flex;
+      flex-direction: column;
+    }
+    .compare-label {
+      padding: 9px 14px;
+      font-size: 12px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border);
+      background: #fff;
+    }
+    .compare-label.before { color: var(--risk); background: #fff9f9; }
+    .compare-label.after { color: var(--ok); background: #f4fbf7; }
+
+    /* Device Frames & Scoped Mockup Styles (.mock-*) */
+    .device {
+      background: #142220;
+      border-radius: 14px;
+      padding: 10px;
+      box-shadow: 0 14px 32px rgba(16, 32, 30, 0.16);
+      margin: 12px 0;
+      min-width: 0;
+      max-width: 100%;
+      overflow: hidden;
+    }
+    .device-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 2px 6px 8px;
+      color: #9cb5b0;
+      font-family: var(--font-mono);
+      font-size: 11px;
+    }
+    .device-dots { display: flex; gap: 5px; }
+    .device-dots span { width: 8px; height: 8px; border-radius: 50%; background: #36504b; display: inline-block; }
+    .device-screen {
+      background: var(--ground);
+      border-radius: 9px;
+      overflow-x: auto;
+      overflow-y: hidden;
+      color: var(--text);
+      font-size: 12px;
+    }
+
+    .mock-body { padding: 14px; }
+    .mock-shell {
+      display: grid;
+      grid-template-columns: 224px minmax(0, 1fr);
+      min-height: 360px;
+      background: var(--ground);
+    }
+    .mock-sidebar {
+      padding: 12px;
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      background: var(--ground);
+    }
+    .mock-card {
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+    }
+    .mock-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+    .mock-trunc { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .mock-avatar {
+      width: 26px;
+      height: 26px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, #187a6e, #249b8d);
+      color: #fff;
+      font-weight: 700;
+      font-size: 11px;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+    .mock-avatar.personal { background: #e6f4f1; color: #124d46; border: 1px solid #bfe0d9; }
+    .mock-trigger {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+      padding: 7px 9px;
+      border-radius: 9px;
+      border: 1px solid #d7e5e0;
+      background: #fff;
+      cursor: default;
+    }
+    .mock-popover {
+      margin-top: 6px;
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 6px;
+      box-shadow: 0 12px 26px rgba(22, 36, 34, 0.12);
+    }
+    .mock-opt {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 8px;
+      border-radius: 8px;
+      min-width: 0;
+    }
+    .mock-opt.active { background: #edf6f3; }
+    .mock-opt-title { font-size: 12px; font-weight: 600; color: var(--text); }
+    .mock-opt-sub { font-size: 10.5px; color: var(--muted); font-family: var(--font-mono); }
+    .mock-pill {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .mock-pill.muted { background: var(--raised); color: var(--muted); border: 1px solid var(--border); }
+    .mock-native-bad {
+      width: 100%;
+      height: 30px;
+      border: 1px solid #c9d8d3;
+      border-radius: 7px;
+      background: #f6faf8;
+      padding: 0 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+      color: #162422;
+    }
+    .mock-pin {
+      display: inline-grid;
+      place-items: center;
+      width: 18px;
+      height: 18px;
+      border-radius: 999px;
+      background: var(--accent);
+      color: #fff;
+      font-size: 10.5px;
+      font-weight: 700;
+      font-family: var(--font-mono);
+      flex-shrink: 0;
+    }
+    .mock-pin.bad { background: var(--risk); }
+
+    /* Document Detail Mockup */
+    .mock-doc-wrap {
+      background: #fff;
+      display: flex;
+      flex-direction: column;
+      min-height: 430px;
+    }
+    .mock-doc-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 10px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--rule);
+      background: #fff;
+    }
+    .mock-doc-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 260px;
+      flex: 1;
+      min-height: 370px;
+    }
+    .mock-doc-main {
+      padding: 16px 22px;
+      border-right: 1px solid var(--rule);
+      background: #fff;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .mock-yaml-strip {
+      background: var(--raised);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 12px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px 10px;
+      font-size: 11px;
+    }
+    .mock-prose-hl {
+      border-left: 3px solid var(--accent);
+      background: #edf7f4;
+      border-radius: 0 8px 8px 0;
+      padding: 9px 12px;
+      font-size: 12px;
+      line-height: 1.65;
+    }
+    .mock-doc-rail {
+      background: #fafdfb;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .mock-chunk-item {
+      border: 1px solid var(--border);
+      background: #fff;
+      border-radius: 9px;
+      padding: 8px 9px;
+      font-size: 11px;
+    }
+    .mock-chunk-item.active {
+      border-color: var(--accent);
+      background: #edf7f4;
+    }
+    .mock-seg {
+      display: inline-flex;
+      background: var(--ground);
+      padding: 2px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      gap: 2px;
+      font-size: 11px;
+    }
+    .mock-seg span { padding: 3px 8px; border-radius: 6px; color: var(--muted); }
+    .mock-seg span.on { background: #fff; color: var(--text); font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,0.06); }
+
+    /* Skeleton Mockup */
+    .mock-skel-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      margin-top: 12px;
+    }
+    .mock-skel-box {
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 12px;
+      position: relative;
+      overflow: hidden;
+    }
+    .mock-skel-bar {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 3px;
+      background: linear-gradient(90deg, transparent 0%, var(--accent) 45%, #3bb3a4 55%, transparent 100%);
+    }
+    .mock-sk {
+      border-radius: 6px;
+      background: linear-gradient(90deg, #e7f1ee 25%, #f2f8f6 50%, #e7f1ee 75%);
+    }
+
+    /* Mobile Mockup Row */
+    .mobile-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 310px;
+      gap: 16px;
+      align-items: start;
+    }
+
+    /* Phase timeline */
+    .phase-list { display: flex; flex-direction: column; gap: 12px; }
+    .phase-item {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      background: var(--raised);
+    }
+    .phase-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .phase-title { font-size: 14.5px; font-weight: 700; }
+
+    /* Pin Legend */
+    .pin-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 14px; margin-top: 10px; }
+    .pin-row { display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; }
+
+    @media (max-width: 1024px) {
+      .layout { grid-template-columns: 1fr; padding: 14px 14px 48px; }
+      .toc { position: static; max-height: none; }
+      .kpi-grid, .questions-grid, .compare, .mock-skel-grid, .mobile-row, .pin-list {
+        grid-template-columns: 1fr;
+      }
+      .mock-shell, .mock-doc-grid { grid-template-columns: 1fr; }
+      .mock-sidebar { border-right: none; border-bottom: 1px solid var(--border); }
+      .mock-doc-main { border-right: none; border-bottom: 1px solid var(--rule); }
+    }
+    @media (max-width: 480px) {
+      section.card { padding: 18px 16px; }
+      .hero { padding: 20px 18px; }
+      .hero h1 { font-size: 21px; }
+    }
+    @media print {
+      .toc { display: none; }
+      .layout { grid-template-columns: 1fr; }
+      section.card { break-inside: avoid; box-shadow: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <aside class="toc" aria-label="文档目录">
+      <div class="toc-brand">
+        <div class="toc-mark">知</div>
+        <div>
+          <div class="toc-title">知见 · UI 重构方案</div>
+          <div class="toc-sub">下拉框 · 长名 · 加载态 · 文档详情</div>
+        </div>
+      </div>
+      <nav>
+        <a href="#summary"><span class="toc-num">01</span>核心目标与摘要</a>
+        <a href="#scope"><span class="toc-num">02</span>范围、依据与假设</a>
+        <a href="#questions"><span class="toc-num">03</span>决策记录与待确认 (Q1–Q5)</a>
+        <a href="#design-context"><span class="toc-num">04</span>设计体系与复用映射</a>
+        <a href="#redux-shadcn"><span class="toc-num">05</span>Redux + shadcn 与组件统一配置</a>
+        <a href="#dropdowns"><span class="toc-num">06</span>下拉框统一改造</a>
+        <a href="#overflow"><span class="toc-num">07</span>超长用户名与文本溢出</a>
+        <a href="#loading"><span class="toc-num">08</span>四级页面加载态规范</a>
+        <a href="#doc-detail"><span class="toc-num">09</span>文档详情页重设计</a>
+        <a href="#mockups"><span class="toc-num">10</span>前后对比与交互原型</a>
+        <a href="#phases"><span class="toc-num">11</span>分阶段实施路线</a>
+        <a href="#qa"><span class="toc-num">12</span>验收标准与视觉 QA</a>
+        <a href="#handoff"><span class="toc-num">13</span>实施交接清单</a>
+      </nav>
+    </aside>
+
+    <main class="content">
+      <!-- HERO -->
+      <header class="hero">
+        <div class="hero-meta">
+          <span class="hero-pill">Frontend / UI &amp; State Architecture Plan (Rev.2)</span>
+          <span class="hero-pill">基线分支：agentRag @ 6bd2c0c</span>
+          <span class="hero-pill">技术底座：Redux Toolkit + shadcn/ui (new-york) + Tailwind v4</span>
+          <span class="hero-pill">状态：已纳入 Redux / shadcn 统一配置，待确认开干</span>
+        </div>
+        <h1>知见前端架构与 UI 重构：Redux 统一状态、shadcn/ui 组件配置化、长名治理与文档工作台</h1>
+        <p>
+          在延续 <strong>Botanical Mist</strong> 森林青视觉体系与已有 <code>apps/web/components.json</code>（shadcn <code>new-york</code>）的基础上，
+          引入 <strong>Redux Toolkit</strong> 作为全站状态与组件配置中枢（租户上下文、UI 密度/默认变体、文档阅读偏好、全局加载进度），
+          配齐 <strong>shadcn/ui + Radix + cmdk + sonner + react-resizable-panels</strong> 生态组件库，集中治理四大体验短板：
+          ① 统一全站下拉框与可搜索组合框；② 超长用户名/邮箱/企业名全链路防溢出；③ 四级零 CLS 加载骨架与顶部进度条；④ 可拖拽分栏 + YAML 解析 + 分块联动高亮的文档详情阅读工作台。
+        </p>
+      </header>
+
+      <!-- 01 SUMMARY -->
+      <section class="card" id="summary">
+        <div class="sec-head">
+          <h2>一、核心诊断与改造摘要</h2>
+          <span class="sec-tag">EXECUTIVE SUMMARY</span>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi">
+            <div class="kpi-val">3 → 1 套</div>
+            <div class="kpi-label"><strong>下拉选择体系收口</strong><br/>消灭全部 4 处原生 <code>&lt;select&gt;</code> 与 2 处 <code>&lt;details&gt;</code> 筛选器</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-val">6 大触点</div>
+            <div class="kpi-label"><strong>超长名称溢出治理</strong><br/>租户卡、个人邮箱、底部账户栏、下拉选项、表格列、移动端顶栏</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-val">4 级加载态</div>
+            <div class="kpi-label"><strong>零 CLS 骨架屏体系</strong><br/>消除侧栏下移 120px 抖动、文档列表闪空、详情页无反馈卡顿</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-val">+180px</div>
+            <div class="kpi-label"><strong>文档详情有效阅读高度</strong><br/>移除冗余双栏与无效空指标，YAML Frontmatter 转结构化徽章</div>
+          </div>
+        </div>
+
+        <div class="callout accent">
+          <strong class="ctitle">设计策略判定（继承 + 扩展，非推倒重来）</strong>
+          通过审查现网 <code>apps/web/app/globals.css</code> 与实机截图（1365×768），现有 <strong>Botanical Mist</strong> 配色（<code>#f2f7f5</code> / <code>#ffffff</code> / <code>#187a6e</code>）、<code>IBM Plex</code> 字体和 <code>236px</code> 侧栏骨架整体克制清爽，问题集中在<strong>新老组件风格割裂</strong>（平台页回退到原生控件与文字 loading）以及<strong>文档详情页信息密度失衡</strong>。本方案采取 <strong>Inherit &amp; Extend</strong> 模式，复用已有 <code>@radix-ui/react-select</code>，并补充极少量高复用原语（<code>Skeleton</code>、<code>Popover</code>/<code>Combobox</code>、<code>Tooltip</code>）。
+        </div>
+      </section>
+
+      <!-- 02 SCOPE & SOURCES -->
+      <section class="card" id="scope">
+        <div class="sec-head">
+          <h2>二、范围、依据与关键假设</h2>
+          <span class="sec-tag">SCOPE &amp; SOURCES</span>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>维度</th>
+                <th>纳入本期范围 (In Scope)</th>
+                <th>明确不做 (Non-Goals)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>下拉框体系</strong></td>
+                <td>替换全部 4 处原生 <code>&lt;select&gt;</code>（租户切换器、Agent 模式、连接器协议、记忆作用域）；升级 <code>ui/select.tsx</code> 样式与富选项支持；统一聊天顶栏知识库/文档多选弹出层样式与边界防裁切。</td>
+                <td>不引入重型第三方 UI 框架（如 AntD / MUI）；不重做登录表单逻辑。</td>
+              </tr>
+              <tr>
+                <td><strong>超长名称治理</strong></td>
+                <td>个人租户显示名规范化（优先显示昵称 / 邮箱前缀 + 独立次级邮箱行）；租户切换器、侧栏用户区、下拉项、文档列表、移动端顶栏全链路 <code>min-w-0</code> + <code>truncate</code> + Hover/Focus 完整名称提示。</td>
+                <td>不改动后端数据库 <code>tenants.name</code> 字段长度限制（保留原始存储，前端优雅呈现）。</td>
+              </tr>
+              <tr>
+                <td><strong>页面加载态</strong></td>
+                <td>新增统一 <code>Skeleton</code> 原语 + 顶部细进度条；补齐 7 个核心区域的几何匹配骨架屏（侧栏租户卡、文档列表、文档详情、Agent 广场、业务台账、评测实验室、模型配置）及租户切换保旧刷新态。</td>
+                <td>不做全站 SSR 流式 Suspense 架构大改（继续沿用现有客户端数据拉取链路）。</td>
+              </tr>
+              <tr>
+                <td><strong>文档详情页</strong></td>
+                <td>重构 <code>DocumentDetailView</code> 与 <code>DocumentMarkdown</code>：自适应布局（Markdown 单栏阅读 + 侧边分块/大纲栏；PDF 双栏可切比例）、YAML Frontmatter 结构化元信息条、点击 Chunk 联动滚动并高亮对应正文段落、无页数时不渲染空指标卡。</td>
+                <td>不实现文档在线编辑、PDF 手写批注或后端重新切块接口改造。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>实证依据与关键假设</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>断言 / 观察</th>
+                <th>来源类型</th>
+                <th>代码或实测位置</th>
+                <th>若假设变化的影响</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>项目中已安装 <code>@radix-ui/react-select</code> 与 <code>lucide-react</code>，无需从零手写无障碍 Select。</td>
+                <td><span class="badge ok">已验证代码</span></td>
+                <td><code>apps/web/components/ui/select.tsx</code>、<code>apps/web/package.json</code></td>
+                <td>若需 Popover / Tooltip，仅需新增轻量 <code>@radix-ui/react-popover</code> 与 <code>@radix-ui/react-tooltip</code>，或用轻量 portal 封装。</td>
+              </tr>
+              <tr>
+                <td>个人租户默认以用户邮箱命名（如 <code>1468683855@qq.com</code>），在 236px 侧栏中极易超长。</td>
+                <td><span class="badge ok">实机截图确认</span></td>
+                <td><code>/tmp/current-documents-list.png</code>、<code>services/python-rag/app/tenant_context.py</code></td>
+                <td>前端通过 <code>formatTenantDisplay()</code> 拆分主标题与次级邮箱，不影响企业租户正常全称显示。</td>
+              </tr>
+              <tr>
+                <td>打开文档详情时当前无任何 loading 反馈，且 <code>DocumentDetailView</code> 的 <code>h-[568px]</code> 固定高度导致双滚动条。</td>
+                <td><span class="badge ok">代码 + 实测</span></td>
+                <td><code>apps/web/components/workspace.tsx:1192</code>、<code>apps/web/components/document-detail-view.tsx:136</code></td>
+                <td>改造为 <code>loadingDetail</code> 状态 + 视口自适应高度后，需同步更新 <code>document-detail-view.test.tsx</code>。</td>
+              </tr>
+              <tr>
+                <td>Markdown 文档普遍含 YAML Frontmatter，但 <code>DocumentMarkdown</code> 未剥离，导致顶部出现丑陋原始键值文本。</td>
+                <td><span class="badge ok">实机截图确认</span></td>
+                <td><code>/tmp/current-doc-detail-real.png</code>、<code>apps/web/components/document-markdown.tsx</code></td>
+                <td>新增纯前端 <code>parseFrontmatter()</code>，若文档无 Frontmatter 则自动隐藏元信息条，零侵入。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 03 OPEN QUESTIONS -->
+      <section class="card" id="questions">
+        <div class="sec-head">
+          <h2>三、决策记录与待确认项（Q1 – Q5）</h2>
+          <span class="sec-tag">DECISIONS &amp; QUESTIONS</span>
+        </div>
+        <p><strong>Q1 已由用户拍板</strong>（引入 Redux Toolkit + shadcn/ui + 统一组件配置 + 生态组件库）；以下 Q2–Q5 均有推荐默认值，确认无异议即可直接分阶段落地。</p>
+
+        <div class="questions-grid">
+          <article class="question" id="q1" style="border-color:#c5e5d5;background:#f4fbf7;">
+            <div class="q-head">
+              <span class="q-id" style="background:var(--ok);">Q1 · 已定</span>
+              <span class="q-owner">用户已确认</span>
+            </div>
+            <h3>是否引入 Redux Toolkit、补齐 shadcn/ui 生态并建立组件统一配置层？</h3>
+            <p>已根据指令升级为：<code>@reduxjs/toolkit</code> + <code>react-redux</code> + 完整 shadcn/ui 原语（Radix Select / Popover / Tooltip / Tabs / Dialog / DropdownMenu / ScrollArea）+ <code>cmdk</code> + <code>sonner</code> + <code>react-resizable-panels</code> + <code>cva/clsx/tailwind-merge</code>。</p>
+            <div class="q-links"><a href="#redux-shadcn">查看 Redux 与组件库选型 →</a></div>
+            <div class="answer" style="border-style:solid;border-color:#c5e5d5;color:var(--ok);font-weight:600;">✓ 用户已决定：引入 Redux + shadcn + 组件统一配置与配套组件库</div>
+          </article>
+
+          <article class="question" id="q2">
+            <div class="q-head">
+              <span class="q-id">Q2</span>
+              <span class="q-owner">决策人：产品 / 用户</span>
+            </div>
+            <h3>当个人租户名就是长邮箱（如 <code>1468683855@qq.com</code> 或 40 位企业邮箱）时，侧栏主标题如何展示？</h3>
+            <p>选项 A：主标题显示「个人空间」（或用户昵称），下方浅灰小字单行截断邮箱，悬停/展开菜单可见完整邮箱；选项 B：主标题直接显示完整邮箱前缀并单行截断（<code>14686838…@qq.com</code>）。</p>
+            <div class="q-rec"><strong>推荐默认：</strong>采用 <strong>选项 A</strong>——当检测到个人租户（<code>slug</code> 以 <code>personal-</code> 开头且名称为邮箱）时，主标题显示「个人空间」，邮箱作为次级 <code>mono</code> 副标题，企业租户（如「星海商贸」）直接显示企业名。</div>
+            <div class="q-links"><a href="#overflow">查看超长用户名规则 →</a> <a href="#mockups">查看侧栏原型 →</a></div>
+            <div class="answer">待审阅回复（默认采用推荐方案）</div>
+          </article>
+
+          <article class="question" id="q3">
+            <div class="q-head">
+              <span class="q-id">Q3</span>
+              <span class="q-owner">决策人：产品 / 用户</span>
+            </div>
+            <h3>对于 Markdown / TXT 文档，文档详情页默认采用「单栏精读 + 右侧分块/大纲栏」还是保留「原文/解析双栏」？</h3>
+            <p>实测截图显示，Markdown 文档左右两栏都在展示同一段文字，白白浪费一半屏宽。改为默认单栏 <code>72ch</code> 舒适精读 + 可折叠右侧 Chunk/TOC 检验栏，并在右上角保留「分屏对比源码」切换按钮，仅 PDF 默认双栏。</p>
+            <div class="q-rec"><strong>推荐默认：</strong>Markdown/TXT 默认「单栏精读 + 右侧分块/大纲栏」（可一键切换双栏源码对比）；PDF 默认「左 PDF 原文 + 右解析/分块双栏」（支持仅原文 / 双栏 / 仅解析三档切换）。</div>
+            <div class="q-links"><a href="#doc-detail">查看文档详情页设计 →</a> <a href="#mockups">查看详情页原型 →</a></div>
+            <div class="answer">待审阅回复（默认采用推荐方案）</div>
+          </article>
+
+          <article class="question" id="q4">
+            <div class="q-head">
+              <span class="q-id">Q4</span>
+              <span class="q-owner">决策人：产品 / 用户</span>
+            </div>
+            <h3>页面加载骨架屏是否启用 <code>150ms</code> 防闪烁延迟？</h3>
+            <p>本地开发或缓存命中时接口常在 40–100ms 返回，立刻切骨架屏会造成「白闪一下」。启用 150ms 延迟后，快接口无闪烁，慢接口平滑展示结构化骨架；首次进入空页面（无旧数据时）立即渲染骨架占位防跳动。</p>
+            <div class="q-rec"><strong>推荐默认：</strong>首屏冷加载立即显示骨架占位（0 CLS）；二次切页/切租户采用「保留旧视图 + 顶部 2px 进度条 + 轻度降透明（150ms 后生效）」，不整页闪烁清空。</div>
+            <div class="q-links"><a href="#loading">查看四级加载态规范 →</a></div>
+            <div class="answer">待审阅回复（默认采用推荐方案）</div>
+          </article>
+
+          <article class="question" id="q5">
+            <div class="q-head">
+              <span class="q-id">Q5</span>
+              <span class="q-owner">决策人：产品 / 用户</span>
+            </div>
+            <h3>组件统一配置（如密度 <code>comfortable / compact</code>、文档详情默认分栏比例）是否开放给用户在界面中实时切换并持久化到 <code>localStorage</code>？</h3>
+            <p>Redux <code>uiConfigSlice</code> 天然支持运行时修改组件默认配置并自动同步到 <code>localStorage</code>（如紧凑表格密度、文档详情默认视图、是否自动展开右侧分块栏）。</p>
+            <div class="q-rec"><strong>推荐默认：</strong>开放轻量「界面偏好」设置入口（侧栏底部用户菜单内切换密度：舒适 / 紧凑），同时自动记住用户上次选择的文档详情布局比例与分块栏展开状态。</div>
+            <div class="q-links"><a href="#redux-shadcn">查看 uiConfigSlice 设计 →</a></div>
+            <div class="answer">待审阅回复（默认采用推荐方案）</div>
+          </article>
+        </div>
+      </section>
+
+      <!-- 04 DESIGN CONTEXT & REUSE MAPPING -->
+      <section class="card" id="design-context">
+        <div class="sec-head">
+          <h2>四、设计上下文与组件复用映射</h2>
+          <span class="sec-tag">DESIGN SYSTEM CONTEXT</span>
+        </div>
+
+        <ul>
+          <li><strong>模式判定：</strong>Inherit &amp; Extend（继承 <code>apps/web/app/globals.css</code> 的 Botanical Mist 令牌与布局节奏，补齐缺失原语并淘汰局部回退的原生控件）。</li>
+          <li><strong>视觉主源：</strong><code>apps/web/app/globals.css</code>（<code>--ground: #f2f7f5</code>、<code>--surface: #ffffff</code>、<code>--raised: #f6faf8</code>、<code>--active: #e4f0ec</code>、<code>--border: #dfeae6</code>、<code>--accent: #187a6e</code>、<code>IBM Plex Sans / Mono</code>）；参考标杆页面为 <code>apps/web/components/models-view.tsx</code> 与 <code>apps/web/components/chat-panel.tsx</code>。</li>
+          <li><strong>布局约束：</strong>桌面端固定 <code>236px</code> 左侧栏 + 右侧圆角白卡主画布（<code>lg:rounded-2xl lg:border</code>）；移动端顶部折叠栏 + 全宽画布；所有视图内容最大宽 <code>max-w-6xl</code>（文档详情页可扩展至 <code>max-w-[1440px]</code> 以给双栏 PDF 和阅读器留足呼吸空间）。</li>
+        </ul>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>组件 / 原语</th>
+                <th>现状文件路径</th>
+                <th>复用 / 扩展策略</th>
+                <th>改动边界说明</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>Select</code> 家族</td>
+                <td><code>apps/web/components/ui/select.tsx</code></td>
+                <td><span class="badge accent">扩展升级</span></td>
+                <td>增加 <code>size="sm" | "md"</code>、弹出微动画、选项副标题槽位、<code>max-w</code> 防溢出与焦点环统一。</td>
+              </tr>
+              <tr>
+                <td><code>Popover</code> &amp; <code>Tooltip</code></td>
+                <td><em>缺失（新增 <code>ui/popover.tsx</code>、<code>ui/tooltip.tsx</code>）</em></td>
+                <td><span class="badge ok">合理新增</span></td>
+                <td>承载富内容租户切换器、多选知识库/文档筛选器，以及所有超长名称/邮箱的无延迟全称气泡。</td>
+              </tr>
+              <tr>
+                <td><code>Skeleton</code> &amp; <code>TopProgressBar</code></td>
+                <td><em>缺失（新增 <code>ui/skeleton.tsx</code>）</em></td>
+                <td><span class="badge ok">合理新增</span></td>
+                <td>统一全站骨架屏纹理、<code>motion-reduce:animate-none</code> 无障碍降级和顶部 2px 刷新进度条。</td>
+              </tr>
+              <tr>
+                <td><code>TenantSwitcher</code> &amp; <code>ChatSidebar</code></td>
+                <td><code>components/platform/tenant-switcher.tsx</code><br/><code>components/chat-sidebar.tsx</code></td>
+                <td><span class="badge warn">重设计</span></td>
+                <td>Popover 富下拉 + 头像字母徽章 + 底部独立用户身份卡 + 固定高度骨架防止侧栏下跳。</td>
+              </tr>
+              <tr>
+                <td><code>DocumentDetailView</code> &amp; <code>DocumentMarkdown</code></td>
+                <td><code>components/document-detail-view.tsx</code><br/><code>components/document-markdown.tsx</code></td>
+                <td><span class="badge warn">重设计</span></td>
+                <td>吸顶紧凑顶栏、YAML Frontmatter 解析条、自适应单栏/双栏阅读器、右侧可搜索分块+大纲栏、Chunk 定位高亮。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 05 REDUX + SHADCN + UNIFIED COMPONENT CONFIG -->
+      <section class="card" id="redux-shadcn">
+        <div class="sec-head">
+          <h2>五、Redux Toolkit 状态架构、shadcn/ui 选型与组件统一配置</h2>
+          <span class="sec-tag">REDUX · SHADCN · UI CONFIG</span>
+        </div>
+
+        <h3>5.1 为什么选「shadcn/ui 完整生态」而非 AntD / MUI / Mantine？</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>候选方案</th>
+                <th>与当前栈契合度</th>
+                <th>样式与包体积</th>
+                <th>结论</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>shadcn/ui (`new-york`) + Radix + 生态三件套</strong><br/>(<code>cmdk</code> + <code>sonner</code> + <code>react-resizable-panels</code>)</td>
+                <td>仓库已有 <code>components.json</code>（<code>new-york</code>）、Tailwind v4、React 19、<code>@assistant-ui/react</code> 与 <code>lucide-react</code>，100% 原生契合。</td>
+                <td>源码归属仓库（<code>components/ui/*</code>），零 CSS-in-JS 运行时冲突，按需打包总增量 &lt; 35KB gzip，完全保留 Botanical Mist 令牌。</td>
+                <td><span class="badge ok">✓ 推荐采用</span></td>
+              </tr>
+              <tr>
+                <td><strong>Ant Design v5 / MUI</strong></td>
+                <td>自带独立 Design Token 与 Reset 样式，容易与 Tailwind v4 和 <code>@assistant-ui/react</code> 冲突。</td>
+                <td>整包体积大（250KB+），定制森林青细节与 React 19 兼容性改造成本高。</td>
+                <td><span class="badge risk">不推荐</span></td>
+              </tr>
+              <tr>
+                <td><strong>Headless UI / Ark UI</strong></td>
+                <td>无样式基础库，需从零重写大量交互与样式，且与现有 <code>@radix-ui/react-select</code> 重复。</td>
+                <td>引入第二套底层无障碍引擎，维护成本翻倍。</td>
+                <td><span class="badge warn">重复建设</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>5.2 本期引入的组件库与 shadcn/ui 原语清单</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>库 / 原语</th>
+                <th>包名</th>
+                <th>负责解决的具体痛点</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>状态管理</strong></td>
+                <td><code>@reduxjs/toolkit</code> <code>react-redux</code></td>
+                <td>收口租户上下文、用户身份、全局组件配置、文档详情与全局加载态，消灭跨层 prop drilling 与切租户闪旧数据。</td>
+              </tr>
+              <tr>
+                <td><strong>shadcn 变体与类名合并</strong></td>
+                <td><code>class-variance-authority</code> <code>clsx</code> <code>tailwind-merge</code></td>
+                <td>升级 <code>lib/utils.ts</code> 为 <code>twMerge(clsx(...))</code>；所有 <code>components/ui/*</code> 用 <code>cva</code> 统一管理 <code>size / variant / density</code>。</td>
+              </tr>
+              <tr>
+                <td><strong>Radix 交互原语</strong></td>
+                <td><code>@radix-ui/react-popover</code> <code>@radix-ui/react-tooltip</code> <code>@radix-ui/react-tabs</code> <code>@radix-ui/react-dropdown-menu</code> <code>@radix-ui/react-dialog</code> <code>@radix-ui/react-scroll-area</code></td>
+                <td>统一全站弹层、零延迟全称气泡（治超长用户名）、规范 Tabs、侧栏用户菜单、移动端抽屉（Sheet）与细滚动条。</td>
+              </tr>
+              <tr>
+                <td><strong>可搜索组合框 (Combobox)</strong></td>
+                <td><code>cmdk</code>（shadcn 官方 <code>Command</code>）</td>
+                <td>驱动租户切换器搜索、知识库/文档多选筛选搜索、文档分块瞬时过滤，并预留全局 <code>⌘K</code> 快捷跳转入口。</td>
+              </tr>
+              <tr>
+                <td><strong>全局通知 Toast</strong></td>
+                <td><code>sonner</code>（shadcn 官方推荐）</td>
+                <td>替代分散在 5 个页面里的顶部内联 <code>notice</code> 横幅，不挤压主画面高度，统一成功/错误/加载中异步 Toast。</td>
+              </tr>
+              <tr>
+                <td><strong>可拖拽分栏工作台</strong></td>
+                <td><code>react-resizable-panels</code>（shadcn <code>Resizable</code>）</td>
+                <td>驱动文档详情页「正文 / 右侧分块大纲栏」与「PDF 原文 / Markdown 解析」自由拖拽宽度，并写入 Redux 持久化记忆。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>5.3 Redux Store 分层设计与组件统一配置（<code>uiConfigSlice</code> + <code>ui-config.ts</code>）</h3>
+        <pre>apps/web/store/
+├── index.ts                 # makeStore() / AppStore / RootState / AppDispatch（兼容 Next.js App Router）
+├── hooks.ts                 # useAppDispatch / useAppSelector（强类型）
+├── provider.tsx             # &lt;AppProviders&gt;：Redux Provider + TooltipProvider + Sonner Toaster + 持久化水合
+└── slices/
+    ├── uiConfigSlice.ts     # 【组件统一配置中心】持久化至 localStorage("zhijian.ui.config.v1")
+    │                        #   - density: "comfortable" | "compact"（统一控制 Select/Input/Button/Table 行高）
+    │                        #   - tooltipDelayMs: 180（全局 Tooltip 响应时间）
+    │                        #   - selectMaxHeightPx: 288 / collisionPadding: 12
+    │                        #   - docDetail: { mdMode: "reader"|"split"|"raw", pdfLayout: "split"|"pdf"|"parsed",
+    │                        #                  inspectorOpen: true, inspectorTab: "chunks"|"toc", splitRatio: 68 }
+    │                        #   - loadingDelayMs: 150（L2 刷新进度条防闪烁阈值）
+    ├── tenantSlice.ts       # 【多租户全局态】tenants[], activeTenantId, departments[], usage,
+    │                        #   status: "idle"|"loading"|"switching"|"ready"|"error"（驱动 0-CLS 侧栏骨架）
+    ├── userSlice.ts         # 【当前登录用户】displayName, email, initials（驱动底部身份卡与个人租户友好名）
+    └── workspaceSlice.ts    # 【工作台导航与全局加载】activeView, pendingRequestsCount（驱动顶部 2px 进度条）,
+                             #   detailDocument, loadingDetail, loadingDocuments, pendingApprovals[]</pre>
+
+        <div class="callout accent">
+          <strong class="ctitle">「组件统一配置」如何真正落地到每一个 shadcn 组件？</strong>
+          新增 <code>apps/web/lib/ui-config.ts</code> 定义全局默认变体表（如 <code>SELECT_CONFIG</code>、<code>POPOVER_CONFIG</code>、<code>TOOLTIP_CONFIG</code>、<code>DENSITY_SCALE</code>），并让 <code>components/ui/{select,button,input,popover,tooltip,skeleton}.tsx</code> 默认读取 Redux <code>uiConfig.density</code>（或挂载在根节点的 <code>data-density="comfortable|compact"</code> CSS 变量，<strong>零重渲染开销</strong>）。这样修改一处配置（例如切换紧凑模式、统一圆角/边框/焦点环/弹层阴影/截断策略），全站 6 大工作台同步生效，不再出现页面各自手写 <code>h-8 / h-9 / border-[#d7e5e0]</code> 漂移。
+        </div>
+      </section>
+
+      <!-- 06 DROPDOWNS -->
+      <section class="card" id="dropdowns">
+        <div class="sec-head">
+          <h2>六、下拉框与选择控件统一设计</h2>
+          <span class="sec-tag">DROPDOWN SYSTEM</span>
+        </div>
+
+        <p>
+          全站盘点共发现 <strong>3 套割裂的下拉实现</strong>（4 处原生 <code>&lt;select&gt;</code> + 2 处 <code>&lt;details&gt;</code> + 多处 Radix <code>Select</code>）。重构后建立清晰的「两类选单」体系：
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>控件类型</th>
+                <th>适用场景</th>
+                <th>具体替换清单</th>
+                <th>核心视觉与交互规范</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>A. 统一单选框<br/><code>ui/select.tsx</code></strong></td>
+                <td>表单枚举、状态/模式选择、文档移动知识库、模型切换</td>
+                <td>
+                  • <code>agents-hub-view.tsx</code>：运行模式、协议类型、记忆作用域（3 处原生 <code>&lt;select&gt;</code>）<br/>
+                  • <code>workspace.tsx</code>：上传目标知识库、文档行内移动、移动端会话切换<br/>
+                  • <code>models/*</code>：模型与渠道选择
+                </td>
+                <td>
+                  • 触发器统一高度 <code>h-9</code>（表格行内 <code>h-8</code>）、边框 <code>#d7e5e0</code>、右侧 <code>ChevronDown</code> 旋转 180° 动效；<br/>
+                  • 浮层统一 <code>rounded-xl</code> + 柔和阴影 <code>0 12px 32px rgba(22,36,34,0.10)</code> + <code>p-1.5</code>；<br/>
+                  • 选中项浅青底 <code>#edf6f3</code> + 右侧森林青对勾，支持选项下方可选灰色描述行（如 <code>agentic · 自动多步调工具</code>）；<br/>
+                  • 完整键盘上下键、回车、Esc 与焦点回落。
+                </td>
+              </tr>
+              <tr>
+                <td><strong>B. 富内容 Popover 选单<br/><code>ui/popover.tsx</code></strong></td>
+                <td>需要头像、角色徽章、搜索框、多选勾选或分区标题的下拉面板</td>
+                <td>
+                  • <code>tenant-switcher.tsx</code>：租户切换器（替换原生 <code>&lt;select&gt;</code>）<br/>
+                  • <code>knowledge-base-filter.tsx</code>：聊天顶栏知识库多选（替换 <code>&lt;details&gt;</code>）<br/>
+                  • <code>document-filter.tsx</code>：聊天顶栏文档多选（替换 <code>&lt;details&gt;</code>）
+                </td>
+                <td>
+                  • Radix Portal 渲染 + 自动碰撞翻转（<code>collisionPadding={12}</code>），绝不被父容器 <code>overflow-hidden</code> 裁切；<br/>
+                  • 租户超过 6 个或文档超过 8 个时自动在弹层顶部出现即时搜索框；<br/>
+                  • 统一多选行样式：自定义森林青勾选框 + 单行截断标题 + 右侧计数徽章 + 底部「全选 / 清空」操作条。
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 07 OVERFLOW / LONG NAMES -->
+      <section class="card" id="overflow">
+        <div class="sec-head">
+          <h2>七、超长用户名 / 租户名 / 文档名溢出治理规范</h2>
+          <span class="sec-tag">LONG TEXT &amp; OVERFLOW</span>
+        </div>
+
+        <p>
+          真实环境中常见三类极端文本：<strong>超长邮箱</strong>（<code>alexander.maximilian.enterprise@multinational-corp.co.jp</code>）、<strong>超长中英文企业名</strong>（<code>上海星海国际跨境供应链贸易集团有限公司（华东总部）</code>）、<strong>深层路径文件名</strong>（<code>rules/enterprise/2026-q4/compliance/after-sales-coldchain-sop-v2.md</code>）。全站执行 6 条硬性布局铁律：
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>位置</th>
+                <th>当前问题</th>
+                <th>重构策略</th>
+                <th>极端长度实测保障 (50+ 字符)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>1. 侧栏租户切换器</strong><br/><code>tenant-switcher.tsx</code></td>
+                <td>原生 <code>&lt;select&gt;</code> 直接塞长邮箱；部门徽章过多时把配额条顶出首屏。</td>
+                <td>
+                  • <strong>双行识别卡</strong>：左侧 28px 头像首字（个人用 <code>个人</code> 淡青标，企业用森林青渐变首字）+ 中间 <code>min-w-0 flex-1</code>（第 1 行主名称 <code>truncate</code>，第 2 行角色胶囊 + 部门数摘要如 <code>租户管理员 · 4 部门</code>）+ 右侧 <code>ChevronsUpDown</code>；<br/>
+                  • <strong>个人租户规范化</strong>：<code>slug</code> 以 <code>personal-</code> 开头时，主标题显示「个人空间」，邮箱放在副标题/菜单内；<br/>
+                  • 部门标签最多展示 3 个，超出折叠为 <code>+N</code> 徽章（悬停 Tooltip 看全部部门）。
+                </td>
+                <td>触发器高度严格锁定，永不换行撑宽；鼠标悬停 200ms 或键盘聚焦显示完整租户全称 + 邮箱 Tooltip。</td>
+              </tr>
+              <tr>
+                <td><strong>2. 侧栏底部账户栏</strong><br/><code>chat-sidebar.tsx</code></td>
+                <td>底部只有孤立的「退出登录」，看不到当前登录人是谁。</td>
+                <td>新增紧凑型 <strong>User Footer</strong>：左侧 28px 用户头像 + 中间 <code>min-w-0 flex-1</code>（昵称单行 <code>truncate</code> + 邮箱单行 <code>truncate</code> <code>text-[11px]</code>）+ 右侧 <code>shrink-0</code> 图标态退出按钮（带「退出登录」Tooltip）。</td>
+                <td>48 位邮箱优雅截断为 <code>alexander.maximi…</code>，退出按钮绝不被挤出或换行。</td>
+              </tr>
+              <tr>
+                <td><strong>3. 下拉选项行</strong><br/><code>SelectItem</code> / <code>Popover</code></td>
+                <td>长选项会把右侧对勾挤歪或撑破 236px 弹层。</td>
+                <td>弹层设置 <code>min-w-[var(--radix-popper-anchor-width)] max-w-[300px]</code>；选项内部使用 <code>flex min-w-0 items-center gap-2</code>，文字容器强制 <code>min-w-0 flex-1 truncate</code>，徽章与对勾 <code>shrink-0</code>；悬停展示完整名称。</td>
+                <td>选项永不出现横向滚动条，对勾与角色标垂直光学居中对齐。</td>
+              </tr>
+              <tr>
+                <td><strong>4. 文档列表 &amp; 业务台账单元格</strong></td>
+                <td>深层路径文档名或长商品描述撑宽表格，挤压「查看」按钮。</td>
+                <td>路径文档拆分为「<strong>主文件名粗体</strong> + 浅灰路径前缀（中间省略 <code>rules/…/supermarket.md</code>）」；单元格统一 <code>max-w-[260px] truncate</code> + Tooltip；操作列固定 <code>shrink-0 whitespace-nowrap</code>。</td>
+                <td>表格单屏内列宽稳定，操作按钮永不折成两行。</td>
+              </tr>
+              <tr>
+                <td><strong>5. 文档详情页标题</strong><br/><code>document-detail-view.tsx</code></td>
+                <td>超长无空格英文文件名会横向撑爆头部。</td>
+                <td>顶栏面包屑末段使用 <code>min-w-0 truncate</code>，正文区 H1 使用 <code>break-words [overflow-wrap:anywhere] line-clamp-2</code>，旁配一键「复制文件名/路径」微按钮。</td>
+                <td>桌面与 390px 手机端零横向滚动溢出。</td>
+              </tr>
+              <tr>
+                <td><strong>6. 移动端 390px 顶栏</strong><br/><code>workspace.tsx</code></td>
+                <td>历史聊天 Select 与租户信息在窄屏上容易拥挤。</td>
+                <td>移动端顶栏仅保留：左侧紧凑租户头像胶囊（<code>max-w-[132px] truncate</code>）+ 右侧当前会话选择器（<code>max-w-[168px]</code>）+ 汉堡/抽屉触发按钮。</td>
+                <td>390px 视口下 <code>scrollWidth === clientWidth</code>（0px 横向溢出）。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 08 LOADING STATES -->
+      <section class="card" id="loading">
+        <div class="sec-head">
+          <h2>八、四级页面加载态与零抖动（Zero-CLS）规范</h2>
+          <span class="sec-tag">LOADING ARCHITECTURE</span>
+        </div>
+
+        <p>当前代码中，除聊天页有骨架屏外，其余 6 个核心区域均存在「纯文本等待」「首屏闪空」或「租户卡晚到导致侧栏整体下跳 120px」问题。重构后统一采用四级分层策略：</p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>层级</th>
+                <th>适用时机</th>
+                <th>视觉形态与交互细节</th>
+                <th>无障碍与性能要求</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>L1 · 几何匹配骨架屏</strong><br/><code>&lt;Skeleton /&gt;</code></td>
+                <td>首屏冷加载、首次进入尚无缓存数据的视图（文档列表 / 文档详情 / Agent 广场 / 业务台账 / 评测实验室 / 模型配置）</td>
+                <td>
+                  • <strong>侧栏租户卡占位</strong>：<code>loadingTenants</code> 时立即渲染 <code>h-[126px]</code> 等高骨架卡，彻底消除侧栏下移跳动；<br/>
+                  • <strong>文档详情骨架</strong>：点击「查看」立刻切入 <code>view="detail"</code> 并渲染「顶栏 + 元信息条 + 段落骨架 + 右侧 5 个 Chunk 骨架」，告别点击后无反应的假死感；<br/>
+                  • <strong>表格/卡片骨架</strong>：与真实表头列数、卡片列数（2 列/3 列）完全一致，使用低对比度森林灰青光泽（<code>#e7f1ee → #f3f9f7</code>）。
+                </td>
+                <td>
+                  • 容器标注 <code>role="status"</code>、<code>aria-busy="true"</code>、<code>aria-label="正在加载…"</code>；<br/>
+                  • 支持 <code>motion-reduce:animate-none</code>（开启系统减少动态效果时退化为静态柔和色块）。
+                </td>
+              </tr>
+              <tr>
+                <td><strong>L2 · 保旧刷新进度条</strong><br/><code>&lt;TopProgressBar /&gt;</code></td>
+                <td>切换租户、切换业务实体 Tab、筛选/翻页、刷新数据（已有旧画面在屏）</td>
+                <td>主画布顶部贴边显示 <strong>2px 森林青流动进度条</strong> + 数据容器轻度降不透明度（<code>opacity-60 transition-opacity</code>），<strong>不把整个页面擦白变成骨架</strong>；150ms 内返回则完全不闪动。</td>
+                <td>保持滚动位置与视觉锚点，避免视觉疲劳。</td>
+              </tr>
+              <tr>
+                <td><strong>L3 · 按钮级局部加载</strong></td>
+                <td>提交表单、运行评测、离线巡检、AI 造数预览、批准/拒绝审批单、移动文档知识库</td>
+                <td>仅被点击的按钮显示 <code>Loader2</code> 旋转图标并禁用（保持按钮最小宽度防旁边按钮左移）；同组互斥操作加锁，其余无关区域可正常浏览。</td>
+                <td>禁止整页大遮罩阻塞浏览；失败时在就近区域给出明确错误原因与「重试」按钮。</td>
+              </tr>
+              <tr>
+                <td><strong>L4 · 流式与长任务状态</strong></td>
+                <td>AI 问答流式输出、批量上传与解析（PDF / 文件夹）</td>
+                <td>保留现有 SSE 阶段提示 + 增强文档上传队列卡片（显示「已处理 X / N 份 · 当前文件名」紧凑进度条，支持后台切换其他 Tab 不中断）。</td>
+                <td>上传完成通过右上角轻提示 + 列表增量刷新反馈。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Loading Skeleton Visual Spec -->
+        <div class="mock-skel-grid">
+          <div class="mock-skel-box">
+            <div style="font-size:11.5px;font-weight:700;margin-bottom:8px;color:var(--accent)">L1 · 侧栏租户卡占位（0 CLS）</div>
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;">
+              <div class="mock-sk" style="width:28px;height:28px;border-radius:8px;flex-shrink:0;"></div>
+              <div style="flex:1;display:flex;flex-direction:column;gap:5px;">
+                <div class="mock-sk" style="height:12px;width:72%;"></div>
+                <div class="mock-sk" style="height:9px;width:48%;"></div>
+              </div>
+            </div>
+            <div style="display:flex;gap:6px;margin-bottom:10px;">
+              <div class="mock-sk" style="height:18px;width:46px;border-radius:999px;"></div>
+              <div class="mock-sk" style="height:18px;width:54px;border-radius:999px;"></div>
+              <div class="mock-sk" style="height:18px;width:42px;border-radius:999px;"></div>
+            </div>
+            <div class="mock-sk" style="height:28px;width:100%;border-radius:8px;"></div>
+          </div>
+
+          <div class="mock-skel-box">
+            <div class="mock-skel-bar"></div>
+            <div style="font-size:11.5px;font-weight:700;margin-bottom:8px;color:var(--accent)">L2 · 切换租户 / Tab 保旧刷新</div>
+            <div style="font-size:11px;color:var(--muted);margin-bottom:8px;">顶部 2px 进度条流动，旧表格降透明保留上下文：</div>
+            <div style="opacity:0.5;display:flex;flex-direction:column;gap:6px;">
+              <div style="display:flex;justify-content:space-between;padding:5px 8px;background:var(--raised);border-radius:6px;font-size:11px;">
+                <span>XH-3C-001 星海Pro耳机</span><span>¥599</span>
+              </div>
+              <div style="display:flex;justify-content:space-between;padding:5px 8px;background:var(--raised);border-radius:6px;font-size:11px;">
+                <span>XH-FR-001 智利车厘子</span><span>¥268</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="mock-skel-box">
+            <div style="font-size:11.5px;font-weight:700;margin-bottom:8px;color:var(--accent)">L1 · 文档详情即时骨架</div>
+            <div class="mock-sk" style="height:14px;width:55%;margin-bottom:10px;"></div>
+            <div style="display:grid;grid-template-columns:1fr 78px;gap:8px;">
+              <div style="display:flex;flex-direction:column;gap:6px;">
+                <div class="mock-sk" style="height:24px;width:100%;"></div>
+                <div class="mock-sk" style="height:10px;width:92%;"></div>
+                <div class="mock-sk" style="height:10px;width:86%;"></div>
+                <div class="mock-sk" style="height:10px;width:70%;"></div>
+              </div>
+              <div style="display:flex;flex-direction:column;gap:5px;">
+                <div class="mock-sk" style="height:26px;width:100%;"></div>
+                <div class="mock-sk" style="height:26px;width:100%;"></div>
+                <div class="mock-sk" style="height:26px;width:100%;"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 09 DOCUMENT DETAIL PAGE REDESIGN -->
+      <section class="card" id="doc-detail">
+        <div class="sec-head">
+          <h2>九、文档详情页重设计（从「双栏杂乱」到「可拖拽阅读与分块检验工作台」）</h2>
+          <span class="sec-tag">DOCUMENT WORKBENCH</span>
+        </div>
+
+        <h3>现状 5 大痛点（对照实机截图 <code>rules/guide/supermarket.md</code>）</h3>
+        <ol>
+          <li><strong>首屏 Chrome 过重</strong>：返回按钮 + 标题 + 4 张大指标卡（含 Markdown 无意义的 <code>未记录 页数</code>）+ 横向 Chunk 滚动条共占去近 45% 屏高，正文仅露出一小截。</li>
+          <li><strong>非 PDF 双栏内容完全重复</strong>：左侧 <code>&lt;pre&gt;</code> 原文与右侧 Markdown 解析展示的是同一份文本，一半屏幕白白浪费。</li>
+          <li><strong>YAML Frontmatter 渲染失真</strong>：<code>doc_id / title / group / keywords / updated</code> 直接被当成普通段落堆在正文最上方，破坏阅读层次。</li>
+          <li><strong>Chunk 导航与正文割裂</strong>：横向卡片只显示冰冷的 <code>chars:860-1526</code>，点击后在「渲染视图」下毫无滚动或高亮反馈，且文档超过 20 个分块时极难浏览。</li>
+          <li><strong>嵌套双滚动条</strong>：外层容器滚动 + 内层写死 <code>h-[568px]</code> 滚动，大屏利用不满、小屏又上下打架。</li>
+        </ol>
+
+        <h3>重构后 6 项核心升级</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>模块</th>
+                <th>目标设计</th>
+                <th>工程实现要点</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>1. 紧凑单行吸顶顶栏</strong></td>
+                <td>单行 <code>h-14</code> 承载：<code>← 返回</code> · 面包屑（<code>我的文档 / 所属知识库 / 文件名</code>）· 状态胶囊（<code>已就绪</code>）· 紧凑元信息（<code>v1 · plain-text · 5 分块</code>，仅当 <code>page_count &gt; 0</code> 时显示页数）· 右侧操作（视图切换 + <code>复制 Markdown</code> + <code>在问答中打开</code>）。</td>
+                <td>取消 4 张独立大 <code>Metric</code> 卡片，直接把首屏正文位置上移 <strong>180px+</strong>；将 <code>detail</code> 纳入 <code>isSingleScreenView</code> 视口锁定模式，消除外层+内层双滚动条。</td>
+              </tr>
+              <tr>
+                <td><strong>2. YAML Frontmatter 结构化条</strong></td>
+                <td>自动解析文档开头的 <code>--- ... ---</code> 元数据块：将 <code>title</code> 提为文章主标题，<code>group / updated / doc_id</code> 渲染为柔和元信息条，<code>keywords</code> 渲染为可折叠浅青标签徽章（超过 6 个收起为 <code>+N</code>），正文从干净的一级标题开始。</td>
+                <td>在 <code>document-markdown.tsx</code> 新增纯函数 <code>extractFrontmatter(markdown)</code>，安全解析简单键值与数组，不依赖重型 YAML 库；无 Frontmatter 时原样渲染。</td>
+              </tr>
+              <tr>
+                <td><strong>3. 自适应单/双栏布局</strong></td>
+                <td>
+                  • <strong>Markdown / TXT</strong>：默认 <code>72ch</code> 舒适精读主区 + 右侧 <code>300px</code> 可折叠「分块 / 大纲」检验栏；右上角提供 <code>精读</code> / <code>源码对照</code> / <code>原始 MD</code> 三态切换；<br/>
+                  • <strong>PDF 文档</strong>：默认 <code>50% / 50%</code> PDF 原文 + 解析对照，顶部提供 <code>仅原文</code> / <code>双栏对照</code> / <code>仅解析</code> 切换，并可一键收起右侧分块抽屉。
+                </td>
+                <td>全高填充 <code>flex-1 min-h-0</code>，主区与右侧检验栏各自独立平滑滚动，无外层多余滚动条。</td>
+              </tr>
+              <tr>
+                <td><strong>4. Chunk 联动定位与正文高亮</strong></td>
+                <td>右侧「分块索引」卡片显示：<code>#01</code> 序号 + 位置（页码或章节标题，而非裸字符偏移）+ <strong>2 行文本摘要预览</strong> + 字符长度 / OCR 置信度徽章（低置信度标琥珀色警示）。点击任意分块，<strong>主阅读区立即平滑滚动到该段并用森林青左边框浅底高亮</strong>，无需切换 Tab！</td>
+                <td>利用 <code>chunk.text</code> 规范化匹配或 <code>char_start/char_end</code> 映射到渲染段落节点 <code>data-chunk-index</code>，通过 <code>scrollIntoView({ behavior: "smooth", block: "center" })</code> 精准居中；同时提供分块搜索框快速筛选长文档分块。</td>
+              </tr>
+              <tr>
+                <td><strong>5. 文档大纲 (TOC) 导航</strong></td>
+                <td>右侧栏支持 <code>分块 (5)</code> 与 <code>大纲 (TOC)</code> 双 Tab 切换；大纲自动提取文档内 <code>H1–H3</code> 标题，支持点击跳转并随滚动高亮当前章节。</td>
+                <td>在 <code>DocumentMarkdown</code> 解析标题节点时生成稳定 slug ID（<code>doc-h-0</code>, <code>doc-h-1</code>...），零额外解析开销。</td>
+              </tr>
+              <tr>
+                <td><strong>6. 精细阅读排版升级</strong></td>
+                <td>优化 <code>DocumentMarkdown</code> 排版节奏：标题层级间距、表格斑马纹与圆角容器、代码块带语言标识与复制按钮、引用块森林青左线、列表舒适缩进与 <code>leading-7</code> 行高。</td>
+                <td>纯 Tailwind + CSS 变量实现，保持 <code>document-markdown.test.tsx</code> 安全链接过滤规则 100% 通过。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 10 MOCKUPS & BEFORE/AFTER -->
+      <section class="card" id="mockups">
+        <div class="sec-head">
+          <h2>十、前后对比与高保真交互原型</h2>
+          <span class="sec-tag">BEFORE / AFTER MOCKUPS</span>
+        </div>
+
+        <h3>9.1 侧栏租户切换器、超长用户名与统一下拉框对比</h3>
+        <div class="compare">
+          <div class="compare-panel">
+            <div class="compare-label before">
+              <span>改造前（现网痛点）</span>
+              <span class="badge risk">原生 Select · 邮箱裸露 · 缺用户栏</span>
+            </div>
+            <div class="mock-body">
+              <div style="max-width:240px;margin:0 auto;display:flex;flex-direction:column;gap:10px;">
+                <div class="mock-card">
+                  <div class="mock-row" style="margin-bottom:6px;">
+                    <span style="font-size:11px;color:var(--muted);">当前租户</span>
+                    <span class="mock-pill">租户管理员</span>
+                  </div>
+                  <div class="mock-native-bad">
+                    <span class="mock-trunc">alexander.maximilian.adm…</span>
+                    <span style="font-size:10px;color:#000;">▼</span>
+                  </div>
+                  <div style="margin-top:6px;display:flex;align-items:center;gap:5px;font-size:10.5px;color:var(--risk);">
+                    <span class="mock-pin bad">1</span> <span>OS 原生黑箭头，无法看全称/角色</span>
+                  </div>
+                  <div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:4px;">
+                    <span class="mock-pill muted">客服部</span>
+                    <span class="mock-pill muted">高管层</span>
+                    <span class="mock-pill muted">财务部</span>
+                    <span class="mock-pill muted">供应链部</span>
+                    <span class="mock-pill muted">法务合规部</span>
+                  </div>
+                  <div style="margin-top:6px;display:flex;align-items:center;gap:5px;font-size:10.5px;color:var(--risk);">
+                    <span class="mock-pin bad">2</span> <span>部门多时撑高侧栏，冷启动晚到下跳 120px</span>
+                  </div>
+                </div>
+                <div style="padding:8px 10px;border-top:1px solid var(--border);font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;">
+                  <span class="mock-pin bad">3</span> <span>底部仅「退出登录」，不展示当前登录账号</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="compare-panel">
+            <div class="compare-label after">
+              <span>改造后（目标方案）</span>
+              <span class="badge ok">Radix Popover · 优雅截断 · 完整身份卡</span>
+            </div>
+            <div class="mock-body">
+              <div style="max-width:268px;margin:0 auto;display:flex;flex-direction:column;gap:8px;">
+                <!-- New Switcher Trigger -->
+                <div class="mock-trigger">
+                  <div class="mock-avatar">星</div>
+                  <div style="min-width:0;flex:1;">
+                    <div class="mock-row">
+                      <span class="mock-opt-title mock-trunc">上海星海国际跨境供应链贸易集团…</span>
+                      <span class="mock-pin">1</span>
+                    </div>
+                    <div style="font-size:10.5px;color:var(--muted);">租户管理员 · 4 部门 · 14% 配额</div>
+                  </div>
+                  <span style="color:var(--muted);font-size:12px;flex-shrink:0;">⌄</span>
+                </div>
+
+                <!-- Opened Popover -->
+                <div class="mock-popover">
+                  <div style="padding:4px 6px 6px;font-size:10.5px;color:var(--muted);display:flex;justify-content:space-between;">
+                    <span>切换工作空间 (2)</span>
+                    <span class="mock-pin">2</span>
+                  </div>
+                  <div class="mock-opt active">
+                    <div class="mock-avatar">星</div>
+                    <div style="min-width:0;flex:1;">
+                      <div class="mock-opt-title mock-trunc">上海星海国际跨境供应链贸易集团…</div>
+                      <div class="mock-opt-sub mock-trunc">tenant_xinghai · 4 个部门</div>
+                    </div>
+                    <span class="mock-pill">管理员</span>
+                    <span style="color:var(--accent);font-weight:700;">✓</span>
+                  </div>
+                  <div class="mock-opt">
+                    <div class="mock-avatar personal">个</div>
+                    <div style="min-width:0;flex:1;">
+                      <div class="mock-opt-title mock-trunc">个人空间</div>
+                      <div class="mock-opt-sub mock-trunc">alexander.maximilian@corp.co.jp</div>
+                    </div>
+                    <span class="mock-pill muted">个人</span>
+                  </div>
+                </div>
+
+                <!-- New User Footer -->
+                <div class="mock-card" style="padding:8px 10px;background:var(--raised);">
+                  <div class="mock-row">
+                    <div class="mock-avatar personal" style="border-radius:999px;">AM</div>
+                    <div style="min-width:0;flex:1;">
+                      <div class="mock-opt-title mock-trunc" style="font-size:11.5px;">Alexander Maximilian</div>
+                      <div class="mock-opt-sub mock-trunc">alexander.maximilian.admin@…</div>
+                    </div>
+                    <span class="mock-pin">3</span>
+                    <span title="退出登录" style="padding:4px 6px;border-radius:6px;border:1px solid var(--border);background:#fff;font-size:11px;color:var(--muted);flex-shrink:0;">↪</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="pin-list">
+          <div class="pin-row"><span class="mock-pin">1</span><span><strong>双行识别触发器：</strong>头像首字 + 单行截断名称（Hover 气泡看全称）+ 紧凑摘要行，把原 3 层嵌套压成 1 张高密度卡片。</span></div>
+          <div class="pin-row"><span class="mock-pin">2</span><span><strong>富选项 Popover：</strong>个人租户自动规范化为「个人空间」+ 次级等宽邮箱，部门明细与配额进度条收进清晰区块。</span></div>
+          <div class="pin-row"><span class="mock-pin">3</span><span><strong>侧栏底部账户栏：</strong>完整处理超长昵称与长邮箱，右侧图标退出按钮 <code>shrink-0</code> 永不被挤换行。</span></div>
+          <div class="pin-row"><span class="mock-pin">4</span><span><strong>全站单选一致：</strong>Agent 模式 / 连接器协议 / 记忆作用域同步切到 Radix <code>Select</code>，视觉完全统一。</span></div>
+        </div>
+
+        <h3>9.2 文档详情页重设计原型（Desktop 1280px &amp; Mobile 390px）</h3>
+        <div class="mobile-row">
+          <!-- Desktop Frame -->
+          <div class="device">
+            <div class="device-bar">
+              <div class="device-dots"><span></span><span></span><span></span></div>
+              <span>Desktop 1280px · 文档详情阅读与分块检验工作台</span>
+              <span>Markdown / PDF 自适应</span>
+            </div>
+            <div class="device-screen">
+              <div class="mock-doc-wrap">
+                <!-- Compact Sticky Topbar -->
+                <div class="mock-doc-bar">
+                  <div style="display:flex;align-items:center;gap:7px;min-width:0;flex:1;">
+                    <span style="padding:3px 7px;border-radius:6px;border:1px solid var(--border);font-size:11px;color:var(--muted);flex-shrink:0;">← 返回</span>
+                    <span style="color:var(--muted);font-size:11px;flex-shrink:0;">平台规则 /</span>
+                    <span style="font-weight:700;font-size:12.5px;" class="mock-trunc">supermarket.md</span>
+                    <span class="mock-pill" style="background:var(--ok-bg);color:var(--ok);">已就绪</span>
+                    <span style="font-family:var(--font-mono);font-size:10.5px;color:var(--muted);white-space:nowrap;">v1 · plain-text · 5 分块</span>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                    <div class="mock-seg">
+                      <span class="on">精读</span>
+                      <span>源码对照</span>
+                      <span>原始 MD</span>
+                    </div>
+                    <span style="padding:4px 8px;border-radius:7px;border:1px solid var(--border);font-size:11px;background:#fff;">复制</span>
+                    <span style="padding:4px 8px;border-radius:7px;background:var(--accent);color:#fff;font-size:11px;font-weight:600;">去问答引用</span>
+                  </div>
+                </div>
+
+                <!-- Adaptive 2-col Workbench -->
+                <div class="mock-doc-grid">
+                  <!-- Main Reading Canvas -->
+                  <div class="mock-doc-main">
+                    <!-- Parsed YAML Frontmatter Strip -->
+                    <div class="mock-yaml-strip">
+                      <span style="font-weight:700;color:var(--text);">文档元信息</span>
+                      <span class="mock-pill muted">分类：操作指南</span>
+                      <span class="mock-pill muted">更新：2026-11-10</span>
+                      <span class="mock-pill">煤炭超市</span>
+                      <span class="mock-pill">挂单</span>
+                      <span class="mock-pill">保证金</span>
+                      <span class="mock-pill muted">+6 标签</span>
+                    </div>
+
+                    <div>
+                      <div style="font-size:18px;font-weight:700;letter-spacing:-0.015em;margin-bottom:6px;">煤炭超市交易操作指南</div>
+                      <p style="font-size:12px;color:var(--muted);margin-bottom:10px;">
+                        煤炭超市是「卖方挂牌、买方直接下单」的标准化现货交易模式。以下规则适用于平台所有已完成企业认证的交易主体。
+                      </p>
+
+                      <!-- Highlighted Linked Chunk Passage -->
+                      <div class="mock-prose-hl">
+                        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
+                          <span style="font-family:var(--font-mono);font-size:10.5px;font-weight:700;color:var(--accent);">● 已定位 Chunk #02 · 挂牌与下单流程</span>
+                          <span style="font-family:var(--font-mono);font-size:10px;color:var(--muted);">chars 860–1526</span>
+                        </div>
+                        卖方发布固定价格与数量的货源后，系统自动冻结卖方履约保证金；买方核对热值、硫分指标并确认交割库后，可一键下单锁定库存，并在 <strong>30 分钟内</strong>完成买方保证金缴纳。
+                      </div>
+
+                      <div style="margin-top:10px;font-size:12px;color:var(--text);">
+                        <strong>三、定向商品与一键上架</strong><br/>
+                        <span style="color:var(--muted);">对于长期协议客户，卖方可在发布页勾选「定向商品」并指定白名单企业代码，非名单内买家不可见。</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- Collapsible Chunk / TOC Inspector Rail -->
+                  <div class="mock-doc-rail">
+                    <div style="display:flex;align-items:center;justify-content:space-between;">
+                      <div class="mock-seg">
+                        <span class="on">分块 (5)</span>
+                        <span>大纲</span>
+                      </div>
+                      <span style="font-size:11px;color:var(--muted);">收起 ⇥</span>
+                    </div>
+                    <div style="padding:5px 8px;border:1px solid var(--border);border-radius:7px;background:#fff;font-size:11px;color:#7a8f8a;">
+                      🔍 过滤分块内容…
+                    </div>
+                    <div class="mock-chunk-item">
+                      <div class="mock-row" style="margin-bottom:3px;">
+                        <span style="font-family:var(--font-mono);font-weight:700;color:var(--muted);">#01</span>
+                        <span style="font-size:10px;color:var(--muted);">870 字</span>
+                      </div>
+                      <div style="color:var(--muted);line-height:1.4;">煤炭超市是「卖方挂牌、买方直接下单」的交易模式…</div>
+                    </div>
+                    <div class="mock-chunk-item active">
+                      <div class="mock-row" style="margin-bottom:3px;">
+                        <span style="font-family:var(--font-mono);font-weight:700;color:var(--accent);">#02 · 当前高亮</span>
+                        <span style="font-size:10px;color:var(--accent);">666 字</span>
+                      </div>
+                      <div style="color:var(--text);line-height:1.4;">卖方发布固定价格与数量的货源后，系统自动冻结保证金…</div>
+                    </div>
+                    <div class="mock-chunk-item">
+                      <div class="mock-row" style="margin-bottom:3px;">
+                        <span style="font-family:var(--font-mono);font-weight:700;color:var(--muted);">#03</span>
+                        <span style="font-size:10px;color:var(--muted);">876 字</span>
+                      </div>
+                      <div style="color:var(--muted);line-height:1.4;">定向商品与一键上架：针对长协客户支持白名单可见…</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Mobile 390px Frame -->
+          <div class="device">
+            <div class="device-bar">
+              <div class="device-dots"><span></span><span></span><span></span></div>
+              <span>Mobile 390px</span>
+            </div>
+            <div class="device-screen">
+              <div style="background:#fff;padding:10px 12px;border-bottom:1px solid var(--rule);display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                <span style="font-size:11.5px;color:var(--muted);">← 文档</span>
+                <span style="font-weight:700;font-size:12px;" class="mock-trunc">supermarket.md</span>
+                <span class="mock-pill">分块 (5)</span>
+              </div>
+              <div style="padding:12px;background:#fff;display:flex;flex-direction:column;gap:10px;">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <span class="mock-pill" style="background:var(--ok-bg);color:var(--ok);">已就绪</span>
+                  <span style="font-family:var(--font-mono);font-size:10.5px;color:var(--muted);">v1 · 5 分块 · 操作指南</span>
+                </div>
+                <div style="font-size:15px;font-weight:700;">煤炭超市交易操作指南</div>
+                <div class="mock-prose-hl" style="font-size:11.5px;">
+                  <div style="font-family:var(--font-mono);font-size:10px;color:var(--accent);font-weight:700;margin-bottom:3px;">● Chunk #02</div>
+                  卖方发布固定价格与数量的货源后，买方核对指标并一键下单，30 分钟内完成保证金缴纳。
+                </div>
+                <div style="display:flex;gap:6px;padding-top:6px;border-top:1px solid var(--rule);">
+                  <span style="flex:1;text-align:center;padding:6px;border:1px solid var(--border);border-radius:8px;font-size:11px;">上一个分块</span>
+                  <span style="flex:1;text-align:center;padding:6px;border:1px solid var(--border);border-radius:8px;font-size:11px;">下一个分块</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 11 EXECUTION PHASES -->
+      <section class="card" id="phases">
+        <div class="sec-head">
+          <h2>十一、分阶段实施路线图</h2>
+          <span class="sec-tag">EXECUTION PHASES</span>
+        </div>
+
+        <div class="phase-list">
+          <div class="phase-item">
+            <div class="phase-top">
+              <span class="phase-title">Phase 1 · Redux Toolkit 底座、shadcn 生态依赖与组件统一配置层</span>
+              <span class="badge accent">可独立提交 · 零业务破坏</span>
+            </div>
+            <ul>
+              <li>安装依赖：<code>@reduxjs/toolkit</code>、<code>react-redux</code>、<code>class-variance-authority</code>、<code>clsx</code>、<code>tailwind-merge</code>、<code>@radix-ui/react-{popover,tooltip,tabs,dropdown-menu,dialog,scroll-area}</code>、<code>cmdk</code>、<code>sonner</code>、<code>react-resizable-panels</code>。</li>
+              <li>升级 <code>apps/web/lib/utils.ts</code> 为 <code>twMerge(clsx(...))</code>；新建 <code>apps/web/lib/ui-config.ts</code> 与 <code>apps/web/store/{index,hooks,provider}.tsx</code> 及 4 个 slice（<code>uiConfigSlice</code> / <code>tenantSlice</code> / <code>userSlice</code> / <code>workspaceSlice</code>），在 <code>app/layout.tsx</code> 挂载 <code>&lt;AppProviders&gt;</code>（含 <code>TooltipProvider</code> + <code>Toaster</code> + <code>data-density</code> 同步）。</li>
+              <li>按统一配置补齐 shadcn 原语：<code>ui/{select,popover,tooltip,command,tabs,dropdown-menu,sheet,scroll-area,resizable,skeleton}.tsx</code>，并新增 <code>apps/web/lib/display-format.ts</code> 与单元测试。</li>
+            </ul>
+          </div>
+
+          <div class="phase-item">
+            <div class="phase-top">
+              <span class="phase-title">Phase 2 · 全站下拉框替换与超长用户名/侧栏重构</span>
+              <span class="badge accent">依赖 Phase 1</span>
+            </div>
+            <ul>
+              <li>重写 <code>apps/web/components/platform/tenant-switcher.tsx</code> 为 Popover 富卡片切换器 + 等高 <code>TenantSwitcherSkeleton</code>（修复侧栏 120px CLS）。</li>
+              <li>升级 <code>apps/web/components/chat-sidebar.tsx</code> 底部 User Profile 身份栏（头像 + 截断昵称/邮箱 + 图标态退出按钮）。</li>
+              <li>将 <code>agents-hub-view.tsx</code> 全部 3 处原生 <code>&lt;select&gt;</code> 替换为统一 <code>Select</code>；将 <code>knowledge-base-filter.tsx</code> 与 <code>document-filter.tsx</code> 的 <code>&lt;details&gt;</code> 升级为 Radix <code>Popover</code>（带搜索与碰撞防裁切）。</li>
+            </ul>
+          </div>
+
+          <div class="phase-item">
+            <div class="phase-top">
+              <span class="phase-title">Phase 3 · 全站四级加载态补齐</span>
+              <span class="badge ok">可与 Phase 4 并行</span>
+            </div>
+            <ul>
+              <li>在 <code>workspace.tsx</code> 新增 <code>loadingDocuments</code>、<code>loadingDetail</code>、<code>switchingTenant</code> 与 <code>loadingTenants</code> 状态，接入顶部 <code>TopProgressBar</code> 与 <code>DocumentsTableSkeleton</code>。</li>
+              <li>为 <code>agents-hub-view.tsx</code>、<code>business-data-view.tsx</code>、<code>eval-lab-view.tsx</code>、<code>models-view.tsx</code> 替换纯文字 loading 为几何匹配的骨架屏与保旧刷新态。</li>
+            </ul>
+          </div>
+
+          <div class="phase-item">
+            <div class="phase-top">
+              <span class="phase-title">Phase 4 · 文档详情页阅读工作台重设计</span>
+              <span class="badge ok">可与 Phase 3 并行</span>
+            </div>
+            <ul>
+              <li>重构 <code>apps/web/components/document-detail-view.tsx</code>：紧凑单行吸顶顶栏、自适应布局（Markdown 单栏精读 + 可折叠右侧分块/大纲栏；PDF 双栏可切三档比例）、分块搜索、点击 Chunk 联动滚动高亮、详情骨架屏、移动端抽屉与上一/下一分块栏。</li>
+              <li>升级 <code>apps/web/components/document-markdown.tsx</code>：Frontmatter 剥离与元信息条渲染、标题大纲 ID 注入、正文分块高亮段渲染、表格/代码块排版打磨。</li>
+              <li>更新 <code>document-detail-view.test.tsx</code>、<code>document-markdown.test.tsx</code>、<code>platform-views.test.tsx</code> 与 <code>workspace.test.tsx</code>。</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- 12 QA & ACCEPTANCE -->
+      <section class="card" id="qa">
+        <div class="sec-head">
+          <h2>十二、可测试验收标准与视觉 QA 矩阵</h2>
+          <span class="sec-tag">ACCEPTANCE &amp; VISUAL QA</span>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>检查项</th>
+                <th>测试条件 / 极端用例</th>
+                <th>可观测验收标准 (Pass Gate)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>零原生 Select 残留</strong></td>
+                <td>静态检索 <code>apps/web/components/**/*.tsx</code></td>
+                <td>除隐藏文件 <code>&lt;input type="file"&gt;</code> 外，原生 <code>&lt;select</code> 与筛选器 <code>&lt;details</code> 出现次数为 <strong>0</strong>；所有下拉支持键盘 <code>↑/↓/Enter/Esc</code>。</td>
+              </tr>
+              <tr>
+                <td><strong>超长用户名/邮箱压测</strong></td>
+                <td>注入 56 字符邮箱与 32 字符中文企业名，在 <code>1280px</code> 与 <code>390px</code> 实测</td>
+                <td>侧栏、下拉触发器、弹层选项、底部用户栏、文档表均无换行错位，<code>documentElement.scrollWidth &lt;= clientWidth</code>，Hover/Focus 均可读到完整原文。</td>
+              </tr>
+              <tr>
+                <td><strong>零 CLS 加载态</strong></td>
+                <td>人为延迟 <code>/api/platform/tenants</code>、<code>/api/documents</code>、<code>/api/documents/:id</code> 800ms 实测</td>
+                <td>侧栏「新建聊天」按钮在租户加载前后 Y 坐标变化 <strong>&lt; 2px</strong>；点击文档「查看」100ms 内切入详情骨架；切换租户期间不出现白屏或整表清空。</td>
+              </tr>
+              <tr>
+                <td><strong>文档详情页阅读与联动</strong></td>
+                <td>打开含 YAML Frontmatter 的 <code>supermarket.md</code> 与多页 PDF 文档</td>
+                <td>首屏直接可见正文标题与首段（无 4 张冗余大指标卡）；YAML 转结构化元信息条；点击 Chunk #02 后阅读区自动滚动并出现高亮左边框；页面无嵌套双滚动条；Markdown 源码对照与 PDF 三档比例切换正常。</td>
+              </tr>
+              <tr>
+                <td><strong>自动化回归与控制台</strong></td>
+                <td>运行 <code>pnpm test</code>、<code>pnpm build</code> 与浏览器 1280px / 390px 巡检</td>
+                <td>Vitest 全部用例通过；Next.js 生产构建无 TypeScript / CSS 错误；浏览器 Console <code>0 errors</code>。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 13 HANDOFF -->
+      <section class="card" id="handoff">
+        <div class="sec-head">
+          <h2>十三、实施交接清单</h2>
+          <span class="sec-tag">IMPLEMENTATION HANDOFF</span>
+        </div>
+        <pre># 1. 依赖安装（Phase 1）
+cd apps/web &amp;&amp; pnpm add \
+  @reduxjs/toolkit react-redux \
+  class-variance-authority clsx tailwind-merge \
+  @radix-ui/react-popover @radix-ui/react-tooltip @radix-ui/react-tabs \
+  @radix-ui/react-dropdown-menu @radix-ui/react-dialog @radix-ui/react-scroll-area \
+  cmdk sonner react-resizable-panels
+
+# 2. 重点新增 / 改造文件
+apps/web/store/{index,hooks,provider}.tsx           # Redux Store + AppProviders (Tooltip + Sonner + data-density)
+apps/web/store/slices/{uiConfig,tenant,user,workspace}Slice.ts
+apps/web/lib/ui-config.ts                           # 全站 shadcn 组件统一配置表（密度/圆角/弹层/焦点环）
+apps/web/lib/display-format.ts                      # 个人租户名规范化 / 路径中间省略 / YAML Frontmatter 解析
+apps/web/components/ui/{select,popover,tooltip,command,tabs,dropdown-menu,sheet,scroll-area,resizable,skeleton}.tsx
+apps/web/components/platform/tenant-switcher.tsx    # Popover + Command 富租户切换器 + 0-CLS 骨架
+apps/web/components/chat-sidebar.tsx                # 底部账户身份卡 + DropdownMenu 密度切换 + 退出
+apps/web/components/knowledge-base-filter.tsx       # 升级为 Popover + Command 多选搜索
+apps/web/components/document-filter.tsx             # 升级为 Popover + Command 多选搜索
+apps/web/components/document-detail-view.tsx        # Resizable 可拖拽阅读与分块检验工作台 + 详情骨架
+apps/web/components/document-markdown.tsx           # Frontmatter 剥离 + 标题大纲 + Chunk 高亮
+apps/web/components/workspace.tsx                   # 接入 Redux tenant/workspace/uiConfig + TopProgressBar
+apps/web/components/platform/{agents-hub,business-data,eval-lab}-view.tsx
+apps/web/components/models-view.tsx
+
+# 3. 验收命令
+cd apps/web &amp;&amp; pnpm test -- --run &amp;&amp; pnpm build</pre>
+      </section>
+    </main>
+  </div>
+</body>
+</html>
