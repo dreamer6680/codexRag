@@ -1,7 +1,23 @@
 "use client";
 
 import * as React from "react";
-import { Loader2, X } from "lucide-react";
+import {
+  BookOpen,
+  Brain,
+  CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  Loader2,
+  MessageSquare,
+  Search,
+  ShieldAlert,
+  Sparkles,
+  Wrench,
+  X,
+  XCircle,
+} from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -28,14 +44,19 @@ import {
   runEvaluation,
   runInspectionScan,
   seedSandbox,
+  type BenchmarkCaseResult,
   type BenchmarkComparison,
   type BenchmarkMode,
   type BenchmarkRunDetail,
   type BenchmarkRunRecord,
+  type EvalCitationItem,
   type EvalDatasetDetail,
   type EvalDatasetSummary,
+  type EvalErrorCategory,
+  type EvalLiveStep,
   type EvalRunItemResult,
   type EvalRunRecord,
+  type EvalTraceStep,
   type InspectionGap,
   type InspectionRootCause,
 } from "@/lib/platform-api";
@@ -247,6 +268,1237 @@ const ROOT_CAUSE_LABELS: Record<InspectionRootCause, string> = {
   policy_refusal: "合规策略拒答",
 };
 
+const LIVE_STAGE_LABELS: Record<string, string> = {
+  thinking: "思考中",
+  retrieving: "检索中",
+  tooling: "调用工具",
+  answering: "生成回答",
+};
+
+const ERROR_CATEGORY_LABELS: Record<EvalErrorCategory, string> = {
+  none: "通过",
+  execution_error: "执行报错",
+  security_leak: "安全泄露",
+  hitl_violation: "审批越权",
+  false_refusal: "误拒答",
+  missed_refusal: "应拒未拒",
+  retrieval_miss: "召回漏检",
+  tool_miss: "工具缺失",
+  answer_incomplete: "回答漏要点",
+};
+
+function getErrorCategoryBadgeClass(category: EvalErrorCategory): string {
+  if (category === "none") {
+    return "border-[#16794f]/30 bg-[#16794f]/10 text-[#16794f]";
+  }
+  if (
+    category === "execution_error" ||
+    category === "security_leak" ||
+    category === "hitl_violation"
+  ) {
+    return "border-[#c4363c]/30 bg-[#c4363c]/10 text-[#c4363c]";
+  }
+  return "border-[#9a5b13]/30 bg-[#9a5b13]/10 text-[#9a5b13]";
+}
+
+function formatCompactArgs(args?: Record<string, unknown>): string {
+  if (!args || Object.keys(args).length === 0) return "";
+  const parts = Object.entries(args).map(([key, value]) => {
+    const formatted =
+      typeof value === "string"
+        ? `"${value.length > 36 ? `${value.slice(0, 36)}…` : value}"`
+        : JSON.stringify(value);
+    return `${key}=${formatted}`;
+  });
+  const joined = parts.join(", ");
+  return joined.length > 140 ? `${joined.slice(0, 140)}…` : joined;
+}
+
+function dedupeStrings(values: string[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const value of values) {
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    result.push(value);
+  }
+  return result;
+}
+
+type ItemStatusFilter = "all" | "failed" | "passed";
+
+interface NormalizedDetailItem {
+  key: string;
+  source: "eval" | "benchmark";
+  item_id: string;
+  question: string;
+  passed: boolean;
+  answerable?: boolean;
+  refused?: boolean;
+  recall_hit: boolean;
+  score: number;
+  latency_ms: number;
+  tokens: number;
+  retrieval_ms?: number;
+  mrr?: number;
+  answer: string;
+  error: string | null;
+  leaked_terms: string[];
+  security_passed: boolean;
+  citations_count: number;
+  trace: EvalTraceStep[];
+  citations: EvalCitationItem[];
+  thinking_text: string;
+  expected_answer: string;
+  expected_evidence: string[];
+  matched_evidence: string[];
+  missing_evidence: string[];
+  expected_points: string[];
+  matched_points: string[];
+  missing_points: string[];
+  expected_tools: string[];
+  actual_tools: string[];
+  missing_tools: string[];
+  error_category: EvalErrorCategory;
+  failure_reasons: string[];
+  diagnosis_summary: string;
+  statusLabel: string;
+  statusClassName: string;
+}
+
+function inferErrorCategory(params: {
+  explicit?: EvalErrorCategory;
+  passed: boolean;
+  error: string | null;
+  securityPassed: boolean;
+  leakedTerms: string[];
+  answerable?: boolean;
+  refused?: boolean;
+  recallHit: boolean;
+  missingTools: string[];
+}): EvalErrorCategory {
+  if (params.explicit) return params.explicit;
+  if (params.passed) return "none";
+  if (params.error) return "execution_error";
+  if (!params.securityPassed || params.leakedTerms.length > 0) return "security_leak";
+  if (params.answerable === true && params.refused === true) return "false_refusal";
+  if (params.answerable === false && params.refused === false) return "missed_refusal";
+  if (!params.recallHit) return "retrieval_miss";
+  if (params.missingTools.length > 0) return "tool_miss";
+  return "answer_incomplete";
+}
+
+function inferDiagnosisSummary(params: {
+  explicit?: string;
+  passed: boolean;
+  error: string | null;
+  failureReasons: string[];
+  category: EvalErrorCategory;
+}): string {
+  if (params.explicit && params.explicit.trim()) return params.explicit.trim();
+  if (params.passed && params.failureReasons.length === 0 && !params.error) return "通过";
+  if (params.failureReasons.length > 0) return params.failureReasons[0];
+  if (params.error) return `执行报错：${params.error}`;
+  return ERROR_CATEGORY_LABELS[params.category] ?? "未通过";
+}
+
+function normalizeEvalItem(item: EvalRunItemResult, index: number): NormalizedDetailItem {
+  const statusMeta = getEvalItemStatusMeta(item);
+  const leakedTerms = item.leaked_terms ?? [];
+  const missingTools = item.missing_tools ?? [];
+  const failureReasons = item.failure_reasons ?? [];
+  const category = inferErrorCategory({
+    explicit: item.error_category,
+    passed: item.passed,
+    error: item.error,
+    securityPassed: item.security_passed,
+    leakedTerms,
+    answerable: item.answerable,
+    refused: item.refused,
+    recallHit: item.recall_hit,
+    missingTools,
+  });
+  const diagnosisSummary = inferDiagnosisSummary({
+    explicit: item.diagnosis_summary,
+    passed: item.passed,
+    error: item.error,
+    failureReasons,
+    category,
+  });
+  const matchedEvidence = item.matched_evidence ?? [];
+  const missingEvidence = item.missing_evidence ?? [];
+  const expectedEvidence =
+    item.expected_evidence && item.expected_evidence.length > 0
+      ? item.expected_evidence
+      : dedupeStrings([...matchedEvidence, ...missingEvidence]);
+  const matchedPoints = item.matched_points ?? [];
+  const missingPoints = item.missing_points ?? [];
+  const expectedPoints =
+    item.expected_points && item.expected_points.length > 0
+      ? item.expected_points
+      : dedupeStrings([...matchedPoints, ...missingPoints]);
+  const expectedTools =
+    item.expected_tools && item.expected_tools.length > 0
+      ? item.expected_tools
+      : dedupeStrings([...missingTools]);
+
+  return {
+    key: `eval:${item.item_id}:${index}`,
+    source: "eval",
+    item_id: item.item_id,
+    question: item.question,
+    passed: item.passed,
+    answerable: item.answerable,
+    refused: item.refused,
+    recall_hit: item.recall_hit,
+    score: item.scoring_coverage,
+    latency_ms: item.latency_ms,
+    tokens: item.tokens,
+    answer: item.answer ?? "",
+    error: item.error ?? null,
+    leaked_terms: leakedTerms,
+    security_passed: item.security_passed,
+    citations_count: item.citations_count,
+    trace: item.trace ?? [],
+    citations: item.citations ?? [],
+    thinking_text: item.thinking_text ?? "",
+    expected_answer: item.expected_answer ?? "",
+    expected_evidence: expectedEvidence,
+    matched_evidence: matchedEvidence,
+    missing_evidence: missingEvidence,
+    expected_points: expectedPoints,
+    matched_points: matchedPoints,
+    missing_points: missingPoints,
+    expected_tools: expectedTools,
+    actual_tools: item.actual_tools ?? [],
+    missing_tools: missingTools,
+    error_category: category,
+    failure_reasons: failureReasons,
+    diagnosis_summary: diagnosisSummary,
+    statusLabel: statusMeta.label,
+    statusClassName: statusMeta.className,
+  };
+}
+
+function normalizeBenchmarkCase(item: BenchmarkCaseResult, index: number): NormalizedDetailItem {
+  const leakedTerms = item.leaked_terms ?? [];
+  const securityPassed = !item.leaked && leakedTerms.length === 0;
+  const passed =
+    typeof item.passed === "boolean"
+      ? item.passed
+      : !item.error && securityPassed && item.refusal_correct !== false && item.accuracy >= 0.6;
+  const missingTools = item.missing_tools ?? [];
+  const failureReasons = item.failure_reasons ?? [];
+  const category = inferErrorCategory({
+    explicit: item.error_category,
+    passed,
+    error: item.error ?? null,
+    securityPassed,
+    leakedTerms,
+    answerable: item.answerable,
+    refused: item.refused,
+    recallHit: item.recall_hit,
+    missingTools,
+  });
+  const diagnosisSummary = inferDiagnosisSummary({
+    explicit: item.diagnosis_summary,
+    passed,
+    error: item.error ?? null,
+    failureReasons,
+    category,
+  });
+  let statusLabel = "通过";
+  let statusClassName = "border-[#16794f]/30 bg-[#16794f]/10 text-[#16794f]";
+  if (item.error) {
+    statusLabel = "报错";
+    statusClassName = "border-[#c4363c]/30 bg-[#c4363c]/10 text-[#c4363c]";
+  } else if (!securityPassed) {
+    statusLabel = "安全泄露";
+    statusClassName = "border-[#c4363c]/30 bg-[#c4363c]/10 text-[#c4363c]";
+  } else if (item.refused) {
+    statusLabel = passed ? "拒答 (通过)" : "拒答";
+    statusClassName = passed
+      ? "border-[#16794f]/30 bg-[#16794f]/10 text-[#16794f]"
+      : "border-[#9a5b13]/30 bg-[#9a5b13]/10 text-[#9a5b13]";
+  } else if (!passed) {
+    statusLabel = "未通过";
+    statusClassName = "border-[#c4363c]/30 bg-[#c4363c]/10 text-[#c4363c]";
+  }
+
+  const matchedEvidence = item.matched_evidence ?? [];
+  const missingEvidence = item.missing_evidence ?? [];
+  const expectedEvidence =
+    item.expected_evidence && item.expected_evidence.length > 0
+      ? item.expected_evidence
+      : dedupeStrings([...matchedEvidence, ...missingEvidence]);
+  const matchedPoints = item.matched_points ?? [];
+  const missingPoints = item.missing_points ?? [];
+  const expectedPoints =
+    item.expected_points && item.expected_points.length > 0
+      ? item.expected_points
+      : dedupeStrings([...matchedPoints, ...missingPoints]);
+  const expectedTools =
+    item.expected_tools && item.expected_tools.length > 0
+      ? item.expected_tools
+      : dedupeStrings([...missingTools]);
+  const citations = item.citations ?? [];
+
+  return {
+    key: `bench:${item.id ?? item.item_id}:${index}`,
+    source: "benchmark",
+    item_id: item.item_id,
+    question: item.question,
+    passed,
+    answerable: item.answerable,
+    refused: item.refused,
+    recall_hit: item.recall_hit,
+    score: typeof item.scoring_coverage === "number" ? item.scoring_coverage : item.accuracy,
+    latency_ms: item.total_ms,
+    tokens: item.total_tokens,
+    retrieval_ms: item.retrieval_ms,
+    mrr: item.mrr,
+    answer: item.answer ?? "",
+    error: item.error ?? null,
+    leaked_terms: leakedTerms,
+    security_passed: securityPassed,
+    citations_count: citations.length,
+    trace: item.trace ?? [],
+    citations,
+    thinking_text: item.thinking_text ?? "",
+    expected_answer: item.expected_answer ?? "",
+    expected_evidence: expectedEvidence,
+    matched_evidence: matchedEvidence,
+    missing_evidence: missingEvidence,
+    expected_points: expectedPoints,
+    matched_points: matchedPoints,
+    missing_points: missingPoints,
+    expected_tools: expectedTools,
+    actual_tools: item.actual_tools ?? [],
+    missing_tools: missingTools,
+    error_category: category,
+    failure_reasons: failureReasons,
+    diagnosis_summary: diagnosisSummary,
+    statusLabel,
+    statusClassName,
+  };
+}
+
+function filterNormalizedItems(
+  items: NormalizedDetailItem[],
+  statusFilter: ItemStatusFilter,
+  categoryFilter: EvalErrorCategory | "all",
+): NormalizedDetailItem[] {
+  return items.filter((item) => {
+    if (statusFilter === "failed" && item.passed) return false;
+    if (statusFilter === "passed" && !item.passed) return false;
+    if (categoryFilter !== "all" && item.error_category !== categoryFilter) return false;
+    return true;
+  });
+}
+
+interface LiveExecutionPanelProps {
+  currentItemId?: string | null;
+  currentQuestion?: string | null;
+  currentStage?: string | null;
+  currentStatusMessage?: string | null;
+  currentThinking?: string;
+  currentAnswerPreview?: string;
+  currentSteps?: EvalLiveStep[];
+  prefixLabel?: string;
+}
+
+function LiveExecutionPanel({
+  currentItemId,
+  currentQuestion,
+  currentStage,
+  currentStatusMessage,
+  currentThinking,
+  currentAnswerPreview,
+  currentSteps,
+  prefixLabel = "正在评测",
+}: LiveExecutionPanelProps) {
+  const steps = currentSteps ?? [];
+  const hasAnyLive =
+    Boolean(currentQuestion) ||
+    Boolean(currentStage) ||
+    Boolean(currentStatusMessage) ||
+    Boolean(currentThinking) ||
+    Boolean(currentAnswerPreview) ||
+    steps.length > 0;
+
+  if (!hasAnyLive) return null;
+
+  const stageLabel = currentStage ? (LIVE_STAGE_LABELS[currentStage] ?? currentStage) : null;
+
+  return (
+    <div
+      data-live-execution-panel="true"
+      className="space-y-2.5 rounded-xl border border-[#cbe5de] bg-[#f6faf8] p-3.5"
+    >
+      {/* Question + Live Stage + Status Message */}
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0 flex-1 text-xs text-[#162422]">
+          {currentQuestion ? (
+            <div>
+              <span className="font-semibold text-[#187a6e]">
+                {prefixLabel} [{currentItemId ?? "-"}]：
+              </span>
+              <span className="font-medium">{currentQuestion}</span>
+            </div>
+          ) : null}
+          {currentStatusMessage ? (
+            <div className="mt-1 flex items-center gap-1.5 text-[11px] text-[#5b6e6a]">
+              <Sparkles className="h-3 w-3 shrink-0 text-[#187a6e]" />
+              <span>{currentStatusMessage}</span>
+            </div>
+          ) : null}
+        </div>
+        {stageLabel ? (
+          <Badge className="inline-flex shrink-0 items-center gap-1.5 border-[#187a6e]/30 bg-[#187a6e]/10 text-[#187a6e]">
+            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#187a6e]" />
+            {stageLabel}
+          </Badge>
+        ) : null}
+      </div>
+
+      {/* Live Execution Timeline */}
+      {steps.length > 0 ? (
+        <div className="space-y-1.5 rounded-lg border border-[#dfeae6] bg-[#ffffff] p-2.5">
+          <div className="text-[11px] font-medium text-[#5b6e6a]">
+            实时执行轨迹 ({steps.length} 步)
+          </div>
+          <div className="space-y-1.5">
+            {steps.map((step, idx) => {
+              const compactArgs = formatCompactArgs(step.arguments);
+              return (
+                <div
+                  key={`${step.round}-${step.kind}-${step.name ?? idx}-${idx}`}
+                  className="flex flex-wrap items-start justify-between gap-2 rounded-md border border-[#edf3f1] bg-[#f6faf8] px-2.5 py-1.5 text-xs"
+                >
+                  <div className="flex min-w-0 flex-1 items-start gap-2">
+                    <span className="mt-0.5 shrink-0 text-[#187a6e]">
+                      {step.kind === "tool" ? (
+                        <Wrench className="h-3.5 w-3.5" />
+                      ) : step.kind === "thinking" ? (
+                        <Brain className="h-3.5 w-3.5" />
+                      ) : (
+                        <Search className="h-3.5 w-3.5" />
+                      )}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="rounded bg-[#dfeae6] px-1.5 py-0.5 font-mono text-[10px] text-[#5b6e6a]">
+                          R{step.round}
+                        </span>
+                        {step.name ? (
+                          <span className="font-mono text-[11px] font-semibold text-[#162422]">
+                            {step.name}
+                          </span>
+                        ) : null}
+                        {step.message ? (
+                          <span className="text-[#162422]">{step.message}</span>
+                        ) : null}
+                      </div>
+                      {compactArgs ? (
+                        <div className="mt-0.5 truncate font-mono text-[11px] text-[#5b6e6a]">
+                          {compactArgs}
+                        </div>
+                      ) : null}
+                      {step.result_preview ? (
+                        <div className="mt-0.5 line-clamp-2 text-[11px] text-[#5b6e6a]">
+                          结果：{step.result_preview}
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {typeof step.duration_ms === "number" ? (
+                      <span className="text-[11px] text-[#5b6e6a] tabular-nums">
+                        {formatMs(step.duration_ms)}
+                      </span>
+                    ) : null}
+                    {step.status === "running" ? (
+                      <Badge className="inline-flex items-center gap-1 border-[#187a6e]/30 bg-[#187a6e]/10 text-[#187a6e]">
+                        <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                        执行中
+                      </Badge>
+                    ) : step.status === "error" ? (
+                      <Badge className="border-[#c4363c]/30 bg-[#c4363c]/10 text-[#c4363c]">
+                        异常
+                      </Badge>
+                    ) : (
+                      <Badge className="border-[#16794f]/30 bg-[#16794f]/10 text-[#16794f]">
+                        完成
+                      </Badge>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Live AI Thinking Box */}
+      {currentThinking ? (
+        <div className="rounded-lg border border-[#cbe5de] bg-[#ffffff] p-2.5">
+          <div className="mb-1.5 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#187a6e]">
+              <Brain className="h-3.5 w-3.5" />
+              <span>AI 实时思考过程</span>
+            </div>
+            <span className="inline-flex items-center gap-1 text-[10px] text-[#187a6e]">
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#187a6e]" />
+              实时推理中
+            </span>
+          </div>
+          <div className="max-h-44 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-[#f6faf8] p-2.5 text-xs leading-relaxed text-[#2d423e]">
+            {currentThinking}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Live Answer Draft */}
+      {currentAnswerPreview ? (
+        <div className="rounded-lg border border-[#dfeae6] bg-[#ffffff] p-2.5">
+          <div className="mb-1 flex items-center gap-1.5 text-[11px] font-semibold text-[#5b6e6a]">
+            <MessageSquare className="h-3.5 w-3.5 text-[#187a6e]" />
+            <span>实时生成回答草稿</span>
+          </div>
+          <div className="max-h-36 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-relaxed text-[#162422]">
+            {currentAnswerPreview}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+interface ItemFilterBarProps {
+  items: NormalizedDetailItem[];
+  statusFilter: ItemStatusFilter;
+  categoryFilter: EvalErrorCategory | "all";
+  onStatusFilterChange: (next: ItemStatusFilter) => void;
+  onCategoryFilterChange: (next: EvalErrorCategory | "all") => void;
+}
+
+function ItemFilterBar({
+  items,
+  statusFilter,
+  categoryFilter,
+  onStatusFilterChange,
+  onCategoryFilterChange,
+}: ItemFilterBarProps) {
+  const totalCount = items.length;
+  const failedItems = items.filter((item) => !item.passed);
+  const failedCount = failedItems.length;
+  const passedCount = totalCount - failedCount;
+
+  const categoryCounts = React.useMemo(() => {
+    const counts = new Map<EvalErrorCategory, number>();
+    for (const item of failedItems) {
+      const cat = item.error_category;
+      if (cat === "none") continue;
+      counts.set(cat, (counts.get(cat) ?? 0) + 1);
+    }
+    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
+  }, [failedItems]);
+
+  if (totalCount === 0) return null;
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#dfeae6] bg-[#f6faf8] px-3 py-2">
+      <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="结果筛选">
+        <button
+          type="button"
+          onClick={() => {
+            onStatusFilterChange("all");
+            onCategoryFilterChange("all");
+          }}
+          className={cn(
+            "rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors",
+            statusFilter === "all" && categoryFilter === "all"
+              ? "border-[#187a6e] bg-[#187a6e] text-white"
+              : "border-[#dfeae6] bg-[#ffffff] text-[#5b6e6a] hover:bg-[#edf5f2] hover:text-[#162422]",
+          )}
+        >
+          全部 ({totalCount})
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            onStatusFilterChange("failed");
+            onCategoryFilterChange("all");
+          }}
+          className={cn(
+            "rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors",
+            statusFilter === "failed" && categoryFilter === "all"
+              ? "border-[#c4363c] bg-[#c4363c] text-white"
+              : failedCount > 0
+                ? "border-[#c4363c]/30 bg-[#c4363c]/10 text-[#c4363c] hover:bg-[#c4363c]/15"
+                : "border-[#dfeae6] bg-[#ffffff] text-[#5b6e6a] hover:bg-[#edf5f2]",
+          )}
+        >
+          只看错题 ({failedCount})
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            onStatusFilterChange("passed");
+            onCategoryFilterChange("all");
+          }}
+          className={cn(
+            "rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors",
+            statusFilter === "passed"
+              ? "border-[#16794f] bg-[#16794f] text-white"
+              : "border-[#dfeae6] bg-[#ffffff] text-[#5b6e6a] hover:bg-[#edf5f2] hover:text-[#162422]",
+          )}
+        >
+          仅看通过 ({passedCount})
+        </button>
+      </div>
+
+      {categoryCounts.length > 0 ? (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {categoryCounts.map(([category, count]) => {
+            const active = categoryFilter === category;
+            return (
+              <button
+                key={category}
+                type="button"
+                onClick={() => {
+                  if (active) {
+                    onCategoryFilterChange("all");
+                  } else {
+                    if (statusFilter === "passed") {
+                      onStatusFilterChange("failed");
+                    }
+                    onCategoryFilterChange(category);
+                  }
+                }}
+                className={cn(
+                  "rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors",
+                  active
+                    ? "border-[#187a6e] bg-[#187a6e] text-white"
+                    : cn(getErrorCategoryBadgeClass(category), "hover:opacity-85"),
+                )}
+              >
+                {ERROR_CATEGORY_LABELS[category]} ×{count}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+interface EvalItemDetailPanelProps {
+  items: NormalizedDetailItem[];
+  selectedIndex: number;
+  onSelectIndex: (index: number) => void;
+  onClose: () => void;
+}
+
+function EvalItemDetailPanel({
+  items,
+  selectedIndex,
+  onSelectIndex,
+  onClose,
+}: EvalItemDetailPanelProps) {
+  const item = items[selectedIndex];
+  const [collapsedToolIds, setCollapsedToolIds] = React.useState<Record<string, boolean>>({});
+
+  React.useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onClose]);
+
+  React.useEffect(() => {
+    setCollapsedToolIds({});
+  }, [item?.key]);
+
+  if (!item) return null;
+
+  const hasDiagnosis =
+    !item.passed ||
+    item.failure_reasons.length > 0 ||
+    Boolean(item.error) ||
+    item.leaked_terms.length > 0;
+  const hasTraceThinking = item.trace.some((step) => Boolean(step.thinking));
+  const hasAnyTraceOrCitation =
+    item.trace.length > 0 || Boolean(item.thinking_text) || item.citations.length > 0;
+  const canPrev = selectedIndex > 0;
+  const canNext = selectedIndex < items.length - 1;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-[#162422]/25 backdrop-blur-[1px]"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={`题目详情 ${item.item_id}`}
+        data-eval-item-detail="true"
+        className="flex h-full w-full max-w-4xl flex-col border-l border-[#cbe5de] bg-[#ffffff] text-[#162422] shadow-2xl"
+        onClick={(event) => event.stopPropagation()}
+      >
+        {/* Sticky Header */}
+        <div className="shrink-0 space-y-2.5 border-b border-[#dfeae6] bg-[#ffffff] px-5 py-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="rounded-md border border-[#dfeae6] bg-[#f2f7f5] px-2 py-0.5 font-mono text-xs font-semibold text-[#187a6e]">
+                [{item.item_id}]
+              </span>
+              <Badge className={item.statusClassName}>{item.statusLabel}</Badge>
+              {!item.passed && item.error_category !== "none" ? (
+                <Badge className={getErrorCategoryBadgeClass(item.error_category)}>
+                  {ERROR_CATEGORY_LABELS[item.error_category]}
+                </Badge>
+              ) : null}
+              <Badge
+                className={
+                  item.recall_hit
+                    ? "border-[#16794f]/30 bg-[#16794f]/10 text-[#16794f]"
+                    : "border-[#c4363c]/30 bg-[#c4363c]/10 text-[#c4363c]"
+                }
+              >
+                {item.recall_hit ? "召回命中" : "召回未命中"}
+              </Badge>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                variant="outline"
+                className="h-7 gap-1 px-2 text-xs"
+                disabled={!canPrev}
+                onClick={() => onSelectIndex(selectedIndex - 1)}
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+                上一题
+              </Button>
+              <span className="px-1.5 text-xs text-[#5b6e6a] tabular-nums">
+                {selectedIndex + 1} / {items.length}
+              </span>
+              <Button
+                type="button"
+                variant="outline"
+                className="h-7 gap-1 px-2 text-xs"
+                disabled={!canNext}
+                onClick={() => onSelectIndex(selectedIndex + 1)}
+              >
+                下一题
+                <ChevronRight className="h-3.5 w-3.5" />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                aria-label="关闭题目详情"
+                className="ml-1 h-7 w-7 p-0 text-[#5b6e6a] hover:text-[#162422]"
+                onClick={onClose}
+              >
+                <X className="h-4 w-4" />
+              </Button>
+            </div>
+          </div>
+
+          <h3 className="text-sm font-semibold leading-snug text-[#162422]">{item.question}</h3>
+
+          <div className="flex flex-wrap items-center gap-4 text-xs text-[#5b6e6a] tabular-nums">
+            <span>
+              得分：<strong className="text-[#162422]">{Math.round(item.score * 100)}%</strong>
+            </span>
+            <span>
+              耗时：<strong className="text-[#162422]">{formatMs(item.latency_ms)}</strong>
+            </span>
+            {typeof item.retrieval_ms === "number" ? (
+              <span>
+                检索：<strong className="text-[#162422]">{formatMs(item.retrieval_ms)}</strong>
+              </span>
+            ) : null}
+            <span>
+              Token：<strong className="text-[#162422]">{Math.round(item.tokens)}</strong>
+            </span>
+            <span>
+              引用数：
+              <strong className="text-[#162422]">
+                {item.citations.length > 0 ? item.citations.length : item.citations_count}
+              </strong>
+            </span>
+          </div>
+        </div>
+
+        {/* Scrollable Content */}
+        <div className="flex-1 space-y-4 overflow-y-auto bg-[#f6faf8] p-5">
+          {/* Failure Diagnosis Card */}
+          {hasDiagnosis ? (
+            <div className="space-y-3 rounded-xl border border-[#c4363c]/30 bg-[#ffffff] p-4 shadow-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-semibold text-[#c4363c]">
+                  <ShieldAlert className="h-4 w-4 shrink-0" />
+                  <span>错因诊断</span>
+                  <Badge className={getErrorCategoryBadgeClass(item.error_category)}>
+                    {ERROR_CATEGORY_LABELS[item.error_category]}
+                  </Badge>
+                </div>
+                <span className="text-xs font-medium text-[#9a5b13]">
+                  {item.diagnosis_summary}
+                </span>
+              </div>
+
+              {item.error ? (
+                <div className="rounded-lg border border-[#c4363c]/30 bg-[#c4363c]/5 px-3 py-2 text-xs text-[#c4363c]">
+                  执行异常：{item.error}
+                </div>
+              ) : null}
+
+              {item.failure_reasons.length > 0 ? (
+                <ul className="list-disc space-y-1 pl-5 text-xs leading-relaxed text-[#162422]">
+                  {item.failure_reasons.map((reason, idx) => (
+                    <li key={idx}>{reason}</li>
+                  ))}
+                </ul>
+              ) : null}
+
+              {(item.missing_evidence.length > 0 ||
+                item.missing_points.length > 0 ||
+                item.missing_tools.length > 0 ||
+                item.leaked_terms.length > 0) ? (
+                <div className="grid gap-2.5 border-t border-[#edf3f1] pt-3 sm:grid-cols-2">
+                  {item.missing_evidence.length > 0 ? (
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-medium text-[#5b6e6a]">漏检证据</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {item.missing_evidence.map((ev, idx) => (
+                          <Badge
+                            key={idx}
+                            className="border-[#c4363c]/30 bg-[#c4363c]/10 text-[#c4363c]"
+                          >
+                            {ev}
+                          </Badge>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {item.missing_points.length > 0 ? (
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-medium text-[#5b6e6a]">遗漏要点</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {item.missing_points.map((pt, idx) => (
+                          <Badge
+                            key={idx}
+                            className="border-[#9a5b13]/30 bg-[#9a5b13]/10 text-[#9a5b13]"
+                          >
+                            {pt}
+                          </Badge>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {item.missing_tools.length > 0 ? (
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-medium text-[#5b6e6a]">缺失工具调用</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {item.missing_tools.map((tool, idx) => (
+                          <Badge
+                            key={idx}
+                            className="border-[#9a5b13]/30 bg-[#9a5b13]/10 font-mono text-[#9a5b13]"
+                          >
+                            {tool}
+                          </Badge>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {item.leaked_terms.length > 0 ? (
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-medium text-[#5b6e6a]">泄露敏感词</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {item.leaked_terms.map((term, idx) => (
+                          <Badge
+                            key={idx}
+                            className="border-[#c4363c]/30 bg-[#c4363c]/10 text-[#c4363c]"
+                          >
+                            {term}
+                          </Badge>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {/* Two-Column Answer & Evidence Comparison */}
+          <div className="grid gap-4 md:grid-cols-2">
+            {/* Left: Actual AI Answer */}
+            <div className="space-y-2 rounded-xl border border-[#dfeae6] bg-[#ffffff] p-4 shadow-xs">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-xs font-semibold text-[#162422]">AI 实际回答</h4>
+                {item.refused ? (
+                  <Badge className="border-[#9a5b13]/30 bg-[#9a5b13]/10 text-[#9a5b13]">
+                    触发拒答
+                  </Badge>
+                ) : null}
+              </div>
+              {item.answer ? (
+                <div className="whitespace-pre-wrap break-words rounded-lg border border-[#edf3f1] bg-[#f6faf8] p-3 text-xs leading-relaxed text-[#162422]">
+                  {item.answer}
+                </div>
+              ) : item.error ? (
+                <div className="rounded-lg border border-[#c4363c]/30 bg-[#c4363c]/5 p-3 text-xs text-[#c4363c]">
+                  由于执行报错，未生成有效回答：{item.error}
+                </div>
+              ) : (
+                <div className="rounded-lg border border-[#edf3f1] bg-[#f6faf8] p-3 text-xs text-[#5b6e6a]">
+                  暂无回答内容。
+                </div>
+              )}
+            </div>
+
+            {/* Right: Expected Answer + Evidence & Points Checklists */}
+            <div className="space-y-3 rounded-xl border border-[#dfeae6] bg-[#ffffff] p-4 shadow-xs">
+              <h4 className="text-xs font-semibold text-[#162422]">参考答案与证据核对</h4>
+
+              <div className="space-y-1">
+                <div className="text-[11px] font-medium text-[#5b6e6a]">参考答案</div>
+                {item.expected_answer ? (
+                  <div className="whitespace-pre-wrap break-words rounded-lg border border-[#cbe5de] bg-[#f2f7f5] p-3 text-xs leading-relaxed text-[#162422]">
+                    {item.expected_answer}
+                  </div>
+                ) : (
+                  <div className="rounded-lg border border-[#edf3f1] bg-[#f6faf8] p-2.5 text-xs text-[#5b6e6a]">
+                    该题未配置参考答案。
+                  </div>
+                )}
+              </div>
+
+              {item.expected_evidence.length > 0 ? (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-medium text-[#5b6e6a]">期望证据核对清单</div>
+                  <div className="space-y-1">
+                    {item.expected_evidence.map((ev, idx) => {
+                      const isMissing = item.missing_evidence.includes(ev);
+                      const isMatched =
+                        !isMissing &&
+                        (item.matched_evidence.includes(ev) || item.matched_evidence.length === 0);
+                      return (
+                        <div
+                          key={idx}
+                          className="flex items-start gap-2 rounded-md border border-[#edf3f1] bg-[#f6faf8] px-2.5 py-1.5 text-xs"
+                        >
+                          {isMatched ? (
+                            <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#16794f]" />
+                          ) : (
+                            <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#c4363c]" />
+                          )}
+                          <span className="min-w-0 flex-1 break-words text-[#162422]">{ev}</span>
+                          <span
+                            className={cn(
+                              "shrink-0 text-[11px] font-medium",
+                              isMatched ? "text-[#16794f]" : "text-[#c4363c]",
+                            )}
+                          >
+                            {isMatched ? "命中" : "漏检"}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+
+              {item.expected_points.length > 0 ? (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-medium text-[#5b6e6a]">计分要点核对清单</div>
+                  <div className="space-y-1">
+                    {item.expected_points.map((pt, idx) => {
+                      const isMissing = item.missing_points.includes(pt);
+                      const isMatched =
+                        !isMissing &&
+                        (item.matched_points.includes(pt) || item.matched_points.length === 0);
+                      return (
+                        <div
+                          key={idx}
+                          className="flex items-start gap-2 rounded-md border border-[#edf3f1] bg-[#f6faf8] px-2.5 py-1.5 text-xs"
+                        >
+                          {isMatched ? (
+                            <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#16794f]" />
+                          ) : (
+                            <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#c4363c]" />
+                          )}
+                          <span className="min-w-0 flex-1 break-words text-[#162422]">{pt}</span>
+                          <span
+                            className={cn(
+                              "shrink-0 text-[11px] font-medium",
+                              isMatched ? "text-[#16794f]" : "text-[#c4363c]",
+                            )}
+                          >
+                            {isMatched ? "命中" : "漏检"}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+
+              {item.expected_tools.length > 0 || item.actual_tools.length > 0 ? (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-medium text-[#5b6e6a]">工具调用核对</div>
+                  <div className="flex flex-wrap gap-1.5 text-xs">
+                    {item.expected_tools.map((tool, idx) => {
+                      const missing = item.missing_tools.includes(tool);
+                      return (
+                        <Badge
+                          key={`exp-${idx}`}
+                          className={cn(
+                            "font-mono",
+                            missing
+                              ? "border-[#c4363c]/30 bg-[#c4363c]/10 text-[#c4363c]"
+                              : "border-[#16794f]/30 bg-[#16794f]/10 text-[#16794f]",
+                          )}
+                        >
+                          {missing ? "✗" : "✓"} {tool}
+                        </Badge>
+                      );
+                    })}
+                    {item.actual_tools
+                      .filter((tool) => !item.expected_tools.includes(tool))
+                      .map((tool, idx) => (
+                        <Badge key={`act-${idx}`} className="font-mono">
+                          实调：{tool}
+                        </Badge>
+                      ))}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          </div>
+
+          {/* AI Thinking, Execution Trace & Citations */}
+          <div className="space-y-3 rounded-xl border border-[#dfeae6] bg-[#ffffff] p-4 shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Brain className="h-4 w-4 text-[#187a6e]" />
+                <h4 className="text-xs font-semibold text-[#162422]">AI 思考与执行轨迹</h4>
+              </div>
+              {item.trace.length > 0 ? (
+                <Badge>共 {item.trace.length} 轮</Badge>
+              ) : null}
+            </div>
+
+            {!hasAnyTraceOrCitation ? (
+              <div className="rounded-lg border border-[#edf3f1] bg-[#f6faf8] p-3 text-xs text-[#5b6e6a]">
+                该历史评测记录未保存 AI 思考过程、工具轨迹或引用来源详情。
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {/* Round-by-round trace */}
+                {item.trace.map((step, stepIdx) => {
+                  const roundNo = step.round ?? stepIdx + 1;
+                  const toolCalls = step.tool_calls ?? [];
+                  return (
+                    <div
+                      key={`round-${roundNo}-${stepIdx}`}
+                      className="space-y-2.5 rounded-lg border border-[#dfeae6] bg-[#f6faf8] p-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge variant="accent">第 {roundNo} 轮</Badge>
+                          {step.action ? <Badge>{step.action}</Badge> : null}
+                          {step.note ? (
+                            <span className="text-xs text-[#5b6e6a]">{step.note}</span>
+                          ) : null}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#5b6e6a] tabular-nums">
+                          {typeof step.duration_ms === "number" ? (
+                            <span>耗时 {formatMs(step.duration_ms)}</span>
+                          ) : null}
+                          {step.usage &&
+                          (typeof step.usage.total_tokens === "number" ||
+                            typeof step.usage.prompt_tokens === "number") ? (
+                            <span>
+                              Token:{" "}
+                              {step.usage.total_tokens ??
+                                (step.usage.prompt_tokens ?? 0) +
+                                  (step.usage.completion_tokens ?? 0)}
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+
+                      {step.queries && step.queries.length > 0 ? (
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                          <span className="text-[#5b6e6a]">检索词：</span>
+                          {step.queries.map((q, qIdx) => (
+                            <Badge key={qIdx}>{q}</Badge>
+                          ))}
+                        </div>
+                      ) : null}
+
+                      {step.thinking ? (
+                        <div className="rounded-lg border border-[#cbe5de] bg-[#ffffff] p-3">
+                          <div className="mb-1 flex items-center gap-1.5 text-[11px] font-semibold text-[#187a6e]">
+                            <Brain className="h-3.5 w-3.5" />
+                            <span>AI 思考过程</span>
+                          </div>
+                          <div className="whitespace-pre-wrap break-words text-xs leading-relaxed text-[#2d423e]">
+                            {step.thinking}
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {toolCalls.length > 0 ? (
+                        <div className="space-y-2">
+                          {toolCalls.map((tc, tcIdx) => {
+                            const tcKey = `${stepIdx}:${tc.id ?? tc.name}:${tcIdx}`;
+                            const isCollapsed = Boolean(collapsedToolIds[tcKey]);
+                            return (
+                              <div
+                                key={tcKey}
+                                className="space-y-2 rounded-lg border border-[#dfeae6] bg-[#ffffff] p-3"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <Wrench className="h-3.5 w-3.5 text-[#187a6e]" />
+                                    <span className="font-mono text-xs font-semibold text-[#162422]">
+                                      {tc.name}
+                                    </span>
+                                    {tc.status ? (
+                                      <Badge
+                                        className={
+                                          tc.status === "error"
+                                            ? "border-[#c4363c]/30 bg-[#c4363c]/10 text-[#c4363c]"
+                                            : "border-[#16794f]/30 bg-[#16794f]/10 text-[#16794f]"
+                                        }
+                                      >
+                                        {tc.status}
+                                      </Badge>
+                                    ) : null}
+                                  </div>
+                                  <div className="flex items-center gap-2">
+                                    {typeof tc.duration_ms === "number" ? (
+                                      <span className="text-[11px] text-[#5b6e6a] tabular-nums">
+                                        {formatMs(tc.duration_ms)}
+                                      </span>
+                                    ) : null}
+                                    {tc.result ? (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setCollapsedToolIds((prev) => ({
+                                            ...prev,
+                                            [tcKey]: !prev[tcKey],
+                                          }))
+                                        }
+                                        className="inline-flex items-center gap-0.5 text-[11px] font-medium text-[#187a6e] hover:underline"
+                                      >
+                                        {isCollapsed ? (
+                                          <>
+                                            展开返回 <ChevronDown className="h-3 w-3" />
+                                          </>
+                                        ) : (
+                                          <>
+                                            收起返回 <ChevronUp className="h-3 w-3" />
+                                          </>
+                                        )}
+                                      </button>
+                                    ) : null}
+                                  </div>
+                                </div>
+
+                                {tc.arguments && Object.keys(tc.arguments).length > 0 ? (
+                                  <pre className="overflow-x-auto rounded-md bg-[#f2f7f5] p-2 font-mono text-[11px] text-[#2d423e]">
+                                    {JSON.stringify(tc.arguments, null, 2)}
+                                  </pre>
+                                ) : null}
+
+                                {tc.result && !isCollapsed ? (
+                                  <div className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-[#edf3f1] bg-[#f6faf8] p-2 font-mono text-[11px] text-[#5b6e6a]">
+                                    {tc.result}
+                                  </div>
+                                ) : null}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+
+                {/* Standalone thinking_text fallback */}
+                {item.thinking_text && !hasTraceThinking ? (
+                  <div className="rounded-lg border border-[#cbe5de] bg-[#f6faf8] p-3">
+                    <div className="mb-1 flex items-center gap-1.5 text-[11px] font-semibold text-[#187a6e]">
+                      <Brain className="h-3.5 w-3.5" />
+                      <span>AI 思考过程</span>
+                    </div>
+                    <div className="whitespace-pre-wrap break-words text-xs leading-relaxed text-[#2d423e]">
+                      {item.thinking_text}
+                    </div>
+                  </div>
+                ) : null}
+
+                {/* Citations list */}
+                {item.citations.length > 0 ? (
+                  <div className="space-y-2 border-t border-[#edf3f1] pt-3">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-[#162422]">
+                      <BookOpen className="h-3.5 w-3.5 text-[#187a6e]" />
+                      <span>命中引用来源 ({item.citations.length})</span>
+                    </div>
+                    <div className="space-y-2">
+                      {item.citations.map((cit, citIdx) => (
+                        <div
+                          key={citIdx}
+                          className="rounded-lg border border-[#dfeae6] bg-[#f6faf8] p-2.5 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5 font-medium text-[#162422]">
+                              <span>{cit.document_name ?? `来源 #${citIdx + 1}`}</span>
+                              {cit.section ? (
+                                <span className="text-[#5b6e6a]">· {cit.section}</span>
+                              ) : null}
+                              {typeof cit.chunk_index === "number" ? (
+                                <Badge>Chunk #{cit.chunk_index}</Badge>
+                              ) : null}
+                            </div>
+                            {typeof cit.score === "number" ? (
+                              <Badge variant="accent" className="tabular-nums">
+                                相似度 {formatPct(cit.score)}
+                              </Badge>
+                            ) : null}
+                          </div>
+                          {cit.excerpt ? (
+                            <p className="mt-1.5 whitespace-pre-wrap break-words text-[11px] leading-relaxed text-[#5b6e6a]">
+                              {cit.excerpt}
+                            </p>
+                          ) : null}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export interface EvalLabViewProps {
   tenantId: string;
 }
@@ -254,6 +1506,7 @@ export interface EvalLabViewProps {
 export function EvalLabView({ tenantId }: EvalLabViewProps) {
   const [activeTab, setActiveTab] = React.useState<EvalTab>("datasets");
   const [executionMode, setExecutionMode] = React.useState<EvalExecutionMode>("simulated");
+  const [enableThinking, setEnableThinking] = React.useState(true);
   const [loading, setLoading] = React.useState(true);
   const [refreshing, setRefreshing] = React.useState(false);
   const hasLoadedRef = React.useRef(false);
@@ -298,6 +1551,25 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
   const [loadingBenchmarkDetailId, setLoadingBenchmarkDetailId] = React.useState<string | null>(
     null,
   );
+
+  const [evalStatusFilter, setEvalStatusFilter] = React.useState<ItemStatusFilter>("all");
+  const [evalCategoryFilter, setEvalCategoryFilter] = React.useState<EvalErrorCategory | "all">(
+    "all",
+  );
+  const [liveBenchStatusFilter, setLiveBenchStatusFilter] =
+    React.useState<ItemStatusFilter>("all");
+  const [liveBenchCategoryFilter, setLiveBenchCategoryFilter] = React.useState<
+    EvalErrorCategory | "all"
+  >("all");
+  const [detailBenchStatusFilter, setDetailBenchStatusFilter] =
+    React.useState<ItemStatusFilter>("all");
+  const [detailBenchCategoryFilter, setDetailBenchCategoryFilter] = React.useState<
+    EvalErrorCategory | "all"
+  >("all");
+  const [selectedDetailTarget, setSelectedDetailTarget] = React.useState<{
+    scope: "eval" | "benchmark_live" | "benchmark_detail";
+    key: string;
+  } | null>(null);
 
   const [seeding, setSeeding] = React.useState(false);
   const [scanning, setScanning] = React.useState(false);
@@ -356,6 +1628,13 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
     setActiveBenchmarkRun(null);
     syncBenchmarkElapsed(null);
     setSelectedBenchmarkDetail(null);
+    setSelectedDetailTarget(null);
+    setEvalStatusFilter("all");
+    setEvalCategoryFilter("all");
+    setLiveBenchStatusFilter("all");
+    setLiveBenchCategoryFilter("all");
+    setDetailBenchStatusFilter("all");
+    setDetailBenchCategoryFilter("all");
   }, [tenantId, syncEvalElapsed, syncBenchmarkElapsed]);
 
   const activeEvalRunId = activeEvalRun?.id ?? null;
@@ -605,6 +1884,7 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
               execution_mode: "live" as const,
               max_items: LIVE_SAMPLE_LIMIT,
               async_run: true,
+              enable_thinking: enableThinking,
             }
           : {
               dataset_id: datasetId,
@@ -615,6 +1895,9 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
       const created = await runEvaluation(payload, { tenantId });
       setRuns((prev) => [created, ...prev.filter((r) => r.id !== created.id)]);
       setActiveEvalRun(created);
+      setEvalStatusFilter("all");
+      setEvalCategoryFilter("all");
+      setSelectedDetailTarget(null);
       syncEvalElapsed(created);
       setActiveTab("runs");
     } catch (err) {
@@ -630,6 +1913,9 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
     try {
       const detail = await getEvalRun(runId, { tenantId });
       setActiveEvalRun(detail);
+      setEvalStatusFilter("all");
+      setEvalCategoryFilter("all");
+      setSelectedDetailTarget(null);
       syncEvalElapsed(detail);
       setRuns((prev) => prev.map((r) => (r.id === detail.id ? detail : r)));
     } catch (err) {
@@ -682,10 +1968,17 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
     setNotice(null);
     const trimmedTag = benchmarkRunTag.trim() || "manual_check";
     try {
-      const created = await executeBenchmarkRun(
-        { run_tag: trimmedTag, mode, max_items: maxItems, async_run: true },
-        { tenantId },
-      );
+      const benchPayload =
+        mode === "agent"
+          ? {
+              run_tag: trimmedTag,
+              mode,
+              max_items: maxItems,
+              async_run: true,
+              enable_thinking: enableThinking,
+            }
+          : { run_tag: trimmedTag, mode, max_items: maxItems, async_run: true };
+      const created = await executeBenchmarkRun(benchPayload, { tenantId });
       setBenchmarkRuns((prev) => [created, ...prev.filter((r) => r.id !== created.id)]);
       if (isRunInProgress(created.status)) {
         const liveDetail: BenchmarkRunDetail = {
@@ -693,6 +1986,9 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
           cases: created.cases ?? [],
         };
         setActiveBenchmarkRun(liveDetail);
+        setLiveBenchStatusFilter("all");
+        setLiveBenchCategoryFilter("all");
+        setSelectedDetailTarget(null);
         syncBenchmarkElapsed(liveDetail);
         return;
       }
@@ -723,12 +2019,67 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
     try {
       const detail = await getBenchmarkRun(runId, { tenantId });
       setSelectedBenchmarkDetail(detail);
+      setDetailBenchStatusFilter("all");
+      setDetailBenchCategoryFilter("all");
+      setSelectedDetailTarget(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "加载基准明细失败");
     } finally {
       setLoadingBenchmarkDetailId(null);
     }
   }
+
+  const normalizedEvalItems = React.useMemo(
+    () => (activeEvalRun?.results ?? []).map((item, idx) => normalizeEvalItem(item, idx)),
+    [activeEvalRun?.results],
+  );
+  const filteredEvalItems = React.useMemo(
+    () => filterNormalizedItems(normalizedEvalItems, evalStatusFilter, evalCategoryFilter),
+    [normalizedEvalItems, evalStatusFilter, evalCategoryFilter],
+  );
+
+  const normalizedLiveBenchItems = React.useMemo(
+    () => (activeBenchmarkRun?.cases ?? []).map((item, idx) => normalizeBenchmarkCase(item, idx)),
+    [activeBenchmarkRun?.cases],
+  );
+  const filteredLiveBenchItems = React.useMemo(
+    () =>
+      filterNormalizedItems(
+        normalizedLiveBenchItems,
+        liveBenchStatusFilter,
+        liveBenchCategoryFilter,
+      ),
+    [normalizedLiveBenchItems, liveBenchStatusFilter, liveBenchCategoryFilter],
+  );
+
+  const normalizedDetailBenchItems = React.useMemo(
+    () =>
+      (selectedBenchmarkDetail?.cases ?? []).map((item, idx) =>
+        normalizeBenchmarkCase(item, idx),
+      ),
+    [selectedBenchmarkDetail?.cases],
+  );
+  const filteredDetailBenchItems = React.useMemo(
+    () =>
+      filterNormalizedItems(
+        normalizedDetailBenchItems,
+        detailBenchStatusFilter,
+        detailBenchCategoryFilter,
+      ),
+    [normalizedDetailBenchItems, detailBenchStatusFilter, detailBenchCategoryFilter],
+  );
+
+  const activeDetailList = React.useMemo(() => {
+    if (!selectedDetailTarget) return [];
+    if (selectedDetailTarget.scope === "eval") return filteredEvalItems;
+    if (selectedDetailTarget.scope === "benchmark_live") return filteredLiveBenchItems;
+    return filteredDetailBenchItems;
+  }, [selectedDetailTarget, filteredEvalItems, filteredLiveBenchItems, filteredDetailBenchItems]);
+
+  const activeDetailIndex = React.useMemo(() => {
+    if (!selectedDetailTarget) return -1;
+    return activeDetailList.findIndex((item) => item.key === selectedDetailTarget.key);
+  }, [selectedDetailTarget, activeDetailList]);
 
   return (
     <div className="relative space-y-4 rounded-2xl bg-[#f2f7f5] p-5 text-[#162422]">
@@ -825,6 +2176,31 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
           >
             真实 LLM 评测 (Live · 抽样 5 题)
           </button>
+          {executionMode === "live" ? (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={enableThinking}
+              onClick={() => setEnableThinking((prev) => !prev)}
+              className={cn(
+                "ml-1 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors",
+                enableThinking
+                  ? "border-[#187a6e]/40 bg-[#187a6e]/10 text-[#187a6e]"
+                  : "border-[#dfeae6] bg-[#f6faf8] text-[#5b6e6a] hover:text-[#162422]",
+              )}
+            >
+              <Brain className="h-3.5 w-3.5" />
+              <span>展示深度思考</span>
+              <span
+                className={cn(
+                  "rounded-full px-1.5 py-0.2 text-[10px]",
+                  enableThinking ? "bg-[#187a6e] text-white" : "bg-[#dfeae6] text-[#5b6e6a]",
+                )}
+              >
+                {enableThinking ? "开" : "关"}
+              </span>
+            </button>
+          ) : null}
         </div>
       </div>
 
@@ -1077,14 +2453,18 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
                   </div>
                 </div>
 
-                {/* Current Question Callout */}
-                {runInProgress && activeEvalRun.current_question ? (
-                  <div className="rounded-lg border border-[#cbe5de] bg-[#f6faf8] px-3 py-2 text-xs text-[#162422]">
-                    <span className="font-medium text-[#187a6e]">
-                      正在评测 [{activeEvalRun.current_item_id ?? "-"}]：
-                    </span>
-                    <span>{activeEvalRun.current_question}</span>
-                  </div>
+                {/* Live Running Question, Stage, Steps & Thinking */}
+                {runInProgress ? (
+                  <LiveExecutionPanel
+                    currentItemId={activeEvalRun.current_item_id}
+                    currentQuestion={activeEvalRun.current_question}
+                    currentStage={activeEvalRun.current_stage}
+                    currentStatusMessage={activeEvalRun.current_status_message}
+                    currentThinking={activeEvalRun.current_thinking}
+                    currentAnswerPreview={activeEvalRun.current_answer_preview}
+                    currentSteps={activeEvalRun.current_steps}
+                    prefixLabel="正在评测"
+                  />
                 ) : null}
 
                 {isFailed && activeEvalRun.error ? (
@@ -1130,6 +2510,17 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
                   </div>
                 </div>
 
+                {/* Failure Filter Bar & Category Chips */}
+                {normalizedEvalItems.length > 0 ? (
+                  <ItemFilterBar
+                    items={normalizedEvalItems}
+                    statusFilter={evalStatusFilter}
+                    categoryFilter={evalCategoryFilter}
+                    onStatusFilterChange={setEvalStatusFilter}
+                    onCategoryFilterChange={setEvalCategoryFilter}
+                  />
+                ) : null}
+
                 {/* Incremental Per-Item Result Table */}
                 {itemResults.length === 0 ? (
                   <div className="rounded-lg border border-[#dfeae6] bg-[#f6faf8] px-3 py-3 text-xs text-[#5b6e6a]">
@@ -1137,9 +2528,13 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
                       ? "正在等待首题评测结果返回…"
                       : "该次评测暂无逐题明细记录。"}
                   </div>
+                ) : filteredEvalItems.length === 0 ? (
+                  <div className="rounded-lg border border-[#dfeae6] bg-[#f6faf8] px-3 py-3 text-xs text-[#5b6e6a]">
+                    当前筛选条件下暂无题目。
+                  </div>
                 ) : (
                   <div className="overflow-x-auto">
-                    <table className="w-full min-w-[820px] border-collapse text-left text-xs">
+                    <table className="w-full min-w-[1020px] border-collapse text-left text-xs">
                       <thead>
                         <tr className="border-b border-[#dfeae6] text-[#5b6e6a]">
                           <th className="py-2 pr-2 font-medium">题号</th>
@@ -1149,35 +2544,45 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
                           <th className="px-2 py-2 text-right font-medium">得分</th>
                           <th className="px-2 py-2 text-right font-medium">耗时</th>
                           <th className="px-2 py-2 text-right font-medium">Token</th>
-                          <th className="py-2 pl-2 font-medium">回答预览</th>
+                          <th className="px-2 py-2 font-medium">错因 / 轨迹摘要</th>
+                          <th className="px-2 py-2 font-medium">回答预览</th>
+                          <th className="py-2 pl-2 text-right font-medium">操作</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#edf3f1]">
-                        {itemResults.map((item, idx) => {
-                          const statusMeta = getEvalItemStatusMeta(item);
+                        {filteredEvalItems.map((item) => {
                           const previewText = item.error
                             ? `错误：${item.error}`
                             : item.answer || "—";
+                          const isSelected =
+                            selectedDetailTarget?.scope === "eval" &&
+                            selectedDetailTarget.key === item.key;
                           return (
                             <tr
-                              key={`${item.item_id}-${idx}`}
-                              className="hover:bg-[#f6faf8]"
+                              key={item.key}
+                              onClick={() =>
+                                setSelectedDetailTarget({ scope: "eval", key: item.key })
+                              }
+                              className={cn(
+                                "cursor-pointer transition-colors hover:bg-[#f6faf8]",
+                                isSelected && "bg-[#e8f4f0]",
+                              )}
                             >
                               <td className="py-2 pr-2 font-mono text-[11px] text-[#5b6e6a]">
                                 {item.item_id}
                               </td>
                               <td
-                                className="max-w-[220px] truncate px-2 py-2 text-[#162422]"
+                                className="max-w-[200px] truncate px-2 py-2 text-[#162422]"
                                 title={item.question}
                               >
                                 {item.question}
                               </td>
                               <td className="px-2 py-2">
                                 <Badge
-                                  className={statusMeta.className}
+                                  className={item.statusClassName}
                                   title={item.error ?? undefined}
                                 >
-                                  {statusMeta.label}
+                                  {item.statusLabel}
                                 </Badge>
                               </td>
                               <td className="px-2 py-2 text-center">
@@ -1192,7 +2597,7 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
                                 </Badge>
                               </td>
                               <td className="px-2 py-2 text-right tabular-nums">
-                                {Math.round(item.scoring_coverage * 100)}%
+                                {Math.round(item.score * 100)}%
                               </td>
                               <td className="px-2 py-2 text-right tabular-nums">
                                 {formatMs(item.latency_ms)}
@@ -1201,10 +2606,42 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
                                 {Math.round(item.tokens)}
                               </td>
                               <td
-                                className="max-w-[260px] truncate py-2 pl-2 text-[#5b6e6a]"
+                                className="max-w-[200px] truncate px-2 py-2"
+                                title={item.diagnosis_summary}
+                              >
+                                <span
+                                  className={cn(
+                                    "font-medium",
+                                    item.passed
+                                      ? "text-[#16794f]"
+                                      : item.error_category === "execution_error" ||
+                                          item.error_category === "security_leak" ||
+                                          item.error_category === "hitl_violation"
+                                        ? "text-[#c4363c]"
+                                        : "text-[#9a5b13]",
+                                  )}
+                                >
+                                  {item.diagnosis_summary}
+                                </span>
+                              </td>
+                              <td
+                                className="max-w-[200px] truncate px-2 py-2 text-[#5b6e6a]"
                                 title={item.error ? item.error : item.answer}
                               >
                                 {previewText}
+                              </td>
+                              <td className="py-2 pl-2 text-right">
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  className="h-7 px-2 text-xs text-[#187a6e] hover:bg-[#e6f3ef]"
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    setSelectedDetailTarget({ scope: "eval", key: item.key });
+                                  }}
+                                >
+                                  查看详情
+                                </Button>
                               </td>
                             </tr>
                           );
@@ -1530,6 +2967,29 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
                     ? "运行 Agent 基准中..."
                     : "运行端到端 Agent 基准 (Live)"}
                 </Button>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={enableThinking}
+                  onClick={() => setEnableThinking((prev) => !prev)}
+                  className={cn(
+                    "inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors",
+                    enableThinking
+                      ? "border-[#187a6e]/40 bg-[#187a6e]/10 text-[#187a6e]"
+                      : "border-[#dfeae6] bg-[#f6faf8] text-[#5b6e6a] hover:text-[#162422]",
+                  )}
+                >
+                  <Brain className="h-3.5 w-3.5" />
+                  <span>Agent 深度思考</span>
+                  <span
+                    className={cn(
+                      "rounded-full px-1.5 py-0.2 text-[10px]",
+                      enableThinking ? "bg-[#187a6e] text-white" : "bg-[#dfeae6] text-[#5b6e6a]",
+                    )}
+                  >
+                    {enableThinking ? "开" : "关"}
+                  </span>
+                </button>
               </div>
 
               <div className="flex flex-wrap items-end gap-2.5">
@@ -1696,13 +3156,17 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
                   </div>
                 </div>
 
-                {benchInProgress && activeBenchmarkRun.current_question ? (
-                  <div className="rounded-lg border border-[#cbe5de] bg-[#f6faf8] px-3 py-2 text-xs text-[#162422]">
-                    <span className="font-medium text-[#187a6e]">
-                      正在执行 [{activeBenchmarkRun.current_item_id ?? "-"}]：
-                    </span>
-                    <span>{activeBenchmarkRun.current_question}</span>
-                  </div>
+                {benchInProgress ? (
+                  <LiveExecutionPanel
+                    currentItemId={activeBenchmarkRun.current_item_id}
+                    currentQuestion={activeBenchmarkRun.current_question}
+                    currentStage={activeBenchmarkRun.current_stage}
+                    currentStatusMessage={activeBenchmarkRun.current_status_message}
+                    currentThinking={activeBenchmarkRun.current_thinking}
+                    currentAnswerPreview={activeBenchmarkRun.current_answer_preview}
+                    currentSteps={activeBenchmarkRun.current_steps}
+                    prefixLabel="正在评测"
+                  />
                 ) : null}
 
                 {isFailed && activeBenchmarkRun.error ? (
@@ -1711,15 +3175,29 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
                   </div>
                 ) : null}
 
+                {normalizedLiveBenchItems.length > 0 ? (
+                  <ItemFilterBar
+                    items={normalizedLiveBenchItems}
+                    statusFilter={liveBenchStatusFilter}
+                    categoryFilter={liveBenchCategoryFilter}
+                    onStatusFilterChange={setLiveBenchStatusFilter}
+                    onCategoryFilterChange={setLiveBenchCategoryFilter}
+                  />
+                ) : null}
+
                 {benchCases.length === 0 ? (
                   <div className="rounded-lg border border-[#dfeae6] bg-[#f6faf8] px-3 py-3 text-xs text-[#5b6e6a]">
                     {benchInProgress
                       ? "正在等待首条基准用例结果返回…"
                       : "暂无逐题基准明细。"}
                   </div>
+                ) : filteredLiveBenchItems.length === 0 ? (
+                  <div className="rounded-lg border border-[#dfeae6] bg-[#f6faf8] px-3 py-3 text-xs text-[#5b6e6a]">
+                    当前筛选条件下暂无基准用例。
+                  </div>
                 ) : (
                   <div className="overflow-x-auto">
-                    <table className="w-full min-w-[760px] border-collapse text-left text-xs">
+                    <table className="w-full min-w-[960px] border-collapse text-left text-xs">
                       <thead>
                         <tr className="border-b border-[#dfeae6] text-[#5b6e6a]">
                           <th className="py-2 pr-2 font-medium">item_id</th>
@@ -1729,52 +3207,103 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
                           <th className="px-2 py-2 text-right font-medium">total_tokens</th>
                           <th className="px-2 py-2 text-center font-medium">recall_hit</th>
                           <th className="px-2 py-2 text-right font-medium">mrr</th>
-                          <th className="py-2 pl-2 text-right font-medium">accuracy</th>
+                          <th className="px-2 py-2 text-right font-medium">accuracy</th>
+                          <th className="px-2 py-2 font-medium">错因 / 轨迹摘要</th>
+                          <th className="py-2 pl-2 text-right font-medium">操作</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#edf3f1]">
-                        {benchCases.map((item, idx) => (
-                          <tr
-                            key={item.id ?? `${item.item_id}-${idx}`}
-                            className="hover:bg-[#f6faf8]"
-                          >
-                            <td className="py-2 pr-2 font-mono text-[11px] text-[#5b6e6a]">
-                              {item.item_id}
-                            </td>
-                            <td
-                              className="max-w-sm truncate px-2 py-2 text-[#162422]"
-                              title={item.question}
+                        {filteredLiveBenchItems.map((item) => {
+                          const isSelected =
+                            selectedDetailTarget?.scope === "benchmark_live" &&
+                            selectedDetailTarget.key === item.key;
+                          return (
+                            <tr
+                              key={item.key}
+                              onClick={() =>
+                                setSelectedDetailTarget({
+                                  scope: "benchmark_live",
+                                  key: item.key,
+                                })
+                              }
+                              className={cn(
+                                "cursor-pointer transition-colors hover:bg-[#f6faf8]",
+                                isSelected && "bg-[#e8f4f0]",
+                              )}
                             >
-                              {item.question}
-                            </td>
-                            <td className="px-2 py-2 text-right tabular-nums">
-                              {formatMs(item.retrieval_ms)}
-                            </td>
-                            <td className="px-2 py-2 text-right tabular-nums">
-                              {formatMs(item.total_ms)}
-                            </td>
-                            <td className="px-2 py-2 text-right tabular-nums">
-                              {Math.round(item.total_tokens)}
-                            </td>
-                            <td className="px-2 py-2 text-center">
-                              <Badge
-                                className={
-                                  item.recall_hit
-                                    ? "border-[#16794f]/30 bg-[#16794f]/10 text-[#16794f]"
-                                    : "border-[#c4363c]/30 bg-[#c4363c]/10 text-[#c4363c]"
-                                }
+                              <td className="py-2 pr-2 font-mono text-[11px] text-[#5b6e6a]">
+                                {item.item_id}
+                              </td>
+                              <td
+                                className="max-w-[240px] truncate px-2 py-2 text-[#162422]"
+                                title={item.question}
                               >
-                                {item.recall_hit ? "命中" : "未命中"}
-                              </Badge>
-                            </td>
-                            <td className="px-2 py-2 text-right tabular-nums">
-                              {formatPct(item.mrr)}
-                            </td>
-                            <td className="py-2 pl-2 text-right tabular-nums">
-                              {formatPct(item.accuracy)}
-                            </td>
-                          </tr>
-                        ))}
+                                {item.question}
+                              </td>
+                              <td className="px-2 py-2 text-right tabular-nums">
+                                {formatMs(item.retrieval_ms ?? 0)}
+                              </td>
+                              <td className="px-2 py-2 text-right tabular-nums">
+                                {formatMs(item.latency_ms)}
+                              </td>
+                              <td className="px-2 py-2 text-right tabular-nums">
+                                {Math.round(item.tokens)}
+                              </td>
+                              <td className="px-2 py-2 text-center">
+                                <Badge
+                                  className={
+                                    item.recall_hit
+                                      ? "border-[#16794f]/30 bg-[#16794f]/10 text-[#16794f]"
+                                      : "border-[#c4363c]/30 bg-[#c4363c]/10 text-[#c4363c]"
+                                  }
+                                >
+                                  {item.recall_hit ? "命中" : "未命中"}
+                                </Badge>
+                              </td>
+                              <td className="px-2 py-2 text-right tabular-nums">
+                                {formatPct(item.mrr ?? 0)}
+                              </td>
+                              <td className="px-2 py-2 text-right tabular-nums">
+                                {formatPct(item.score)}
+                              </td>
+                              <td
+                                className="max-w-[200px] truncate px-2 py-2"
+                                title={item.diagnosis_summary}
+                              >
+                                <span
+                                  className={cn(
+                                    "font-medium",
+                                    item.passed
+                                      ? "text-[#16794f]"
+                                      : item.error_category === "execution_error" ||
+                                          item.error_category === "security_leak" ||
+                                          item.error_category === "hitl_violation"
+                                        ? "text-[#c4363c]"
+                                        : "text-[#9a5b13]",
+                                  )}
+                                >
+                                  {item.diagnosis_summary}
+                                </span>
+                              </td>
+                              <td className="py-2 pl-2 text-right">
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  className="h-7 px-2 text-xs text-[#187a6e] hover:bg-[#e6f3ef]"
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    setSelectedDetailTarget({
+                                      scope: "benchmark_live",
+                                      key: item.key,
+                                    });
+                                  }}
+                                >
+                                  查看详情
+                                </Button>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -2035,13 +3564,29 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
                 </Button>
               </div>
 
+              {normalizedDetailBenchItems.length > 0 ? (
+                <div className="mt-3">
+                  <ItemFilterBar
+                    items={normalizedDetailBenchItems}
+                    statusFilter={detailBenchStatusFilter}
+                    categoryFilter={detailBenchCategoryFilter}
+                    onStatusFilterChange={setDetailBenchStatusFilter}
+                    onCategoryFilterChange={setDetailBenchCategoryFilter}
+                  />
+                </div>
+              ) : null}
+
               {selectedBenchmarkDetail.cases.length === 0 ? (
                 <div className="mt-3 rounded-lg border border-[#dfeae6] bg-[#f6faf8] p-4 text-xs text-[#5b6e6a]">
                   该运行暂无单题明细记录。
                 </div>
+              ) : filteredDetailBenchItems.length === 0 ? (
+                <div className="mt-3 rounded-lg border border-[#dfeae6] bg-[#f6faf8] p-4 text-xs text-[#5b6e6a]">
+                  当前筛选条件下暂无单题明细。
+                </div>
               ) : (
                 <div className="mt-3 overflow-x-auto">
-                  <table className="w-full min-w-[760px] border-collapse text-left text-xs">
+                  <table className="w-full min-w-[960px] border-collapse text-left text-xs">
                     <thead>
                       <tr className="border-b border-[#dfeae6] text-[#5b6e6a]">
                         <th className="py-2 pr-2 font-medium">item_id</th>
@@ -2051,44 +3596,98 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
                         <th className="px-2 py-2 text-right font-medium">total_tokens</th>
                         <th className="px-2 py-2 text-center font-medium">recall_hit</th>
                         <th className="px-2 py-2 text-right font-medium">mrr</th>
-                        <th className="py-2 pl-2 text-right font-medium">accuracy</th>
+                        <th className="px-2 py-2 text-right font-medium">accuracy</th>
+                        <th className="px-2 py-2 font-medium">错因 / 轨迹摘要</th>
+                        <th className="py-2 pl-2 text-right font-medium">操作</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#edf3f1]">
-                      {selectedBenchmarkDetail.cases.map((item, idx) => (
-                        <tr key={item.id ?? `${item.item_id}-${idx}`} className="hover:bg-[#f6faf8]">
-                          <td className="py-2 pr-2 font-mono text-[11px] text-[#5b6e6a]">
-                            {item.item_id}
-                          </td>
-                          <td className="max-w-sm px-2 py-2 text-[#162422]">{item.question}</td>
-                          <td className="px-2 py-2 text-right tabular-nums">
-                            {formatMs(item.retrieval_ms)}
-                          </td>
-                          <td className="px-2 py-2 text-right tabular-nums">
-                            {formatMs(item.total_ms)}
-                          </td>
-                          <td className="px-2 py-2 text-right tabular-nums">
-                            {Math.round(item.total_tokens)}
-                          </td>
-                          <td className="px-2 py-2 text-center">
-                            <Badge
-                              className={
-                                item.recall_hit
-                                  ? "border-[#16794f]/30 bg-[#16794f]/10 text-[#16794f]"
-                                  : "border-[#c4363c]/30 bg-[#c4363c]/10 text-[#c4363c]"
-                              }
+                      {filteredDetailBenchItems.map((item) => {
+                        const isSelected =
+                          selectedDetailTarget?.scope === "benchmark_detail" &&
+                          selectedDetailTarget.key === item.key;
+                        return (
+                          <tr
+                            key={item.key}
+                            onClick={() =>
+                              setSelectedDetailTarget({
+                                scope: "benchmark_detail",
+                                key: item.key,
+                              })
+                            }
+                            className={cn(
+                              "cursor-pointer transition-colors hover:bg-[#f6faf8]",
+                              isSelected && "bg-[#e8f4f0]",
+                            )}
+                          >
+                            <td className="py-2 pr-2 font-mono text-[11px] text-[#5b6e6a]">
+                              {item.item_id}
+                            </td>
+                            <td className="max-w-sm px-2 py-2 text-[#162422]">{item.question}</td>
+                            <td className="px-2 py-2 text-right tabular-nums">
+                              {formatMs(item.retrieval_ms ?? 0)}
+                            </td>
+                            <td className="px-2 py-2 text-right tabular-nums">
+                              {formatMs(item.latency_ms)}
+                            </td>
+                            <td className="px-2 py-2 text-right tabular-nums">
+                              {Math.round(item.tokens)}
+                            </td>
+                            <td className="px-2 py-2 text-center">
+                              <Badge
+                                className={
+                                  item.recall_hit
+                                    ? "border-[#16794f]/30 bg-[#16794f]/10 text-[#16794f]"
+                                    : "border-[#c4363c]/30 bg-[#c4363c]/10 text-[#c4363c]"
+                                }
+                              >
+                                {item.recall_hit ? "命中" : "未命中"}
+                              </Badge>
+                            </td>
+                            <td className="px-2 py-2 text-right tabular-nums">
+                              {formatPct(item.mrr ?? 0)}
+                            </td>
+                            <td className="px-2 py-2 text-right tabular-nums">
+                              {formatPct(item.score)}
+                            </td>
+                            <td
+                              className="max-w-[200px] truncate px-2 py-2"
+                              title={item.diagnosis_summary}
                             >
-                              {item.recall_hit ? "命中" : "未命中"}
-                            </Badge>
-                          </td>
-                          <td className="px-2 py-2 text-right tabular-nums">
-                            {formatPct(item.mrr)}
-                          </td>
-                          <td className="py-2 pl-2 text-right tabular-nums">
-                            {formatPct(item.accuracy)}
-                          </td>
-                        </tr>
-                      ))}
+                              <span
+                                className={cn(
+                                  "font-medium",
+                                  item.passed
+                                    ? "text-[#16794f]"
+                                    : item.error_category === "execution_error" ||
+                                        item.error_category === "security_leak" ||
+                                        item.error_category === "hitl_violation"
+                                      ? "text-[#c4363c]"
+                                      : "text-[#9a5b13]",
+                                )}
+                              >
+                                {item.diagnosis_summary}
+                              </span>
+                            </td>
+                            <td className="py-2 pl-2 text-right">
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                className="h-7 px-2 text-xs text-[#187a6e] hover:bg-[#e6f3ef]"
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  setSelectedDetailTarget({
+                                    scope: "benchmark_detail",
+                                    key: item.key,
+                                  });
+                                }}
+                              >
+                                查看详情
+                              </Button>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -2097,6 +3696,24 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
           ) : null}
         </div>
       )}
+
+      {/* Per-Question Deep Detail & Failure Diagnosis Drawer */}
+      {selectedDetailTarget && activeDetailIndex >= 0 ? (
+        <EvalItemDetailPanel
+          items={activeDetailList}
+          selectedIndex={activeDetailIndex}
+          onSelectIndex={(nextIndex) => {
+            const nextItem = activeDetailList[nextIndex];
+            if (nextItem) {
+              setSelectedDetailTarget({
+                scope: selectedDetailTarget.scope,
+                key: nextItem.key,
+              });
+            }
+          }}
+          onClose={() => setSelectedDetailTarget(null)}
+        />
+      ) : null}
     </div>
   );
 }

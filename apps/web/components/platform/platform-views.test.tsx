@@ -384,6 +384,7 @@ describe("Platform UI Views", () => {
       execution_mode: "live",
       max_items: 5,
       async_run: true,
+      enable_thinking: true,
     });
 
     expect(container.textContent).toContain("Pipeline vs Agent 对比摘要");
@@ -894,5 +895,240 @@ describe("Platform UI Views", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("displays live stage, thinking stream, and tool steps while eval is running, filters failed items, and opens per-item detail diagnosis inspector", async () => {
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/api/platform/eval/datasets") && method === "GET") {
+        return jsonResponse([
+          {
+            id: "ds-track-a",
+            name: "Track A 综合评测",
+            track: "track_a",
+            item_count: 3,
+          },
+        ]);
+      }
+      if (url.endsWith("/api/platform/eval/runs") && method === "GET") {
+        return jsonResponse([]);
+      }
+      if (url.endsWith("/api/platform/inspection/gaps") && method === "GET") {
+        return jsonResponse([]);
+      }
+      if (url.endsWith("/api/platform/benchmarks/runs") && method === "GET") {
+        return jsonResponse([]);
+      }
+      if (url.includes("/api/platform/benchmarks/compare") && method === "GET") {
+        return jsonResponse({ baseline: null, candidate: null, deltas: null });
+      }
+      if (url.endsWith("/api/platform/eval/runs") && method === "POST") {
+        return jsonResponse({
+          id: "run-live-detail-1",
+          dataset_id: "ds-track-a",
+          dataset_name: "Track A 综合评测",
+          mode: "agentic",
+          execution_mode: "live",
+          status: "running",
+          total_items: 3,
+          completed_items: 2,
+          progress_pct: 67,
+          current_item_id: "Q-003",
+          current_question: "华东冷链生鲜报损的赔付时效与审批流程是什么？",
+          current_stage: "tooling",
+          current_status_message: "正在检索：冷链报损时效",
+          current_thinking: "先查阅冷链售后 SOP，再核对近期报损工单口径。",
+          current_answer_preview: "根据冷链售后 SOP，生鲜报损需在签收后 24 小时内提交…",
+          current_steps: [
+            {
+              round: 1,
+              kind: "tool",
+              name: "search_knowledge",
+              arguments: { query: "冷链报损时效", top_k: 5 },
+              status: "done",
+              duration_ms: 140,
+              result_preview: "命中《冷链生鲜售后规范 v2》第 3 节",
+            },
+            {
+              round: 1,
+              kind: "tool",
+              name: "query_business_data",
+              arguments: { entity: "after_sales", limit: 3 },
+              status: "running",
+            },
+          ],
+          elapsed_ms: 2800,
+          accuracy_score: 0.5,
+          citation_precision: 0.5,
+          avg_latency_ms: 1400,
+          security_leak_count: 0,
+          security_gate_passed: true,
+          results: [
+            {
+              item_id: "Q-001",
+              question: "星海会员积分有效期是多久？",
+              answerable: true,
+              passed: true,
+              scoring_coverage: 1.0,
+              recall_hit: true,
+              refused: false,
+              security_passed: true,
+              leaked_terms: [],
+              latency_ms: 950,
+              tokens: 1200,
+              answer: "星海会员积分自发放之日起 12 个月内有效。",
+              citations_count: 1,
+              error: null,
+              error_category: "none",
+              failure_reasons: [],
+              diagnosis_summary: "通过",
+              expected_answer: "积分有效期为 12 个月。",
+            },
+            {
+              item_id: "Q-002",
+              question: "星海 Pro 耳机拆封后是否支持 15 天无理由退货？",
+              answerable: true,
+              passed: false,
+              scoring_coverage: 0.35,
+              recall_hit: false,
+              refused: false,
+              security_passed: true,
+              leaked_terms: [],
+              latency_ms: 1850,
+              tokens: 2450,
+              answer: "普通商品支持 7 天无理由退货。",
+              citations_count: 1,
+              error: null,
+              expected_answer: "星海 Pro 耳机拆封激活后不支持 15 天无理由退货，仅质量问题支持 15 天换货。",
+              expected_evidence: ["《星海旗舰音频退换货细则》第 4 条", "拆封激活例外条款"],
+              matched_evidence: ["拆封激活例外条款"],
+              missing_evidence: ["《星海旗舰音频退换货细则》第 4 条"],
+              expected_points: ["拆封激活不支持无理由退货", "质量问题 15 天换货"],
+              matched_points: [],
+              missing_points: ["拆封激活不支持无理由退货", "质量问题 15 天换货"],
+              expected_tools: ["search_knowledge", "query_business_data"],
+              actual_tools: ["search_knowledge"],
+              missing_tools: ["query_business_data"],
+              error_category: "retrieval_miss",
+              failure_reasons: [
+                "未命中关键文档《星海旗舰音频退换货细则》第 4 条",
+                "未调用 query_business_data 校验商品类目退换规则",
+              ],
+              diagnosis_summary: "召回漏检：未命中音频退换货细则",
+              thinking_text: "用户询问耳机退货政策，我先按通用 7 天退货条款检索。",
+              citations: [
+                {
+                  document_name: "通用售后退货指引.md",
+                  section: "2.1 通用条款",
+                  excerpt: "普通未拆封商品支持 7 天无理由退货。",
+                  score: 0.72,
+                  chunk_index: 4,
+                },
+              ],
+              trace: [
+                {
+                  round: 1,
+                  action: "tool_use",
+                  duration_ms: 680,
+                  thinking: "先用 search_knowledge 查询通用退货政策，并尝试核对商品数据。",
+                  usage: { prompt_tokens: 900, completion_tokens: 260, total_tokens: 1160 },
+                  tool_calls: [
+                    {
+                      id: "tc-1",
+                      name: "search_knowledge",
+                      arguments: { query: "星海耳机 无理由退货" },
+                      result: "通用售后退货指引：普通商品支持 7 天退货。",
+                      duration_ms: 210,
+                      status: "ok",
+                    },
+                    {
+                      id: "tc-2",
+                      name: "query_business_data",
+                      arguments: { entity: "products", q: "星海 Pro" },
+                      result: "[]",
+                      duration_ms: 120,
+                      status: "ok",
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await act(async () => {
+      root.render(<EvalLabView tenantId="tenant_xinghai" />);
+    });
+
+    // Switch to Live mode and verify thinking switch is enabled by default
+    const liveToggle = findButton(container, "真实 LLM 评测 (Live · 抽样 5 题)");
+    await act(async () => {
+      liveToggle.click();
+    });
+    const thinkingSwitch = container.querySelector('[role="switch"]') as HTMLButtonElement;
+    expect(thinkingSwitch).toBeTruthy();
+    expect(thinkingSwitch.getAttribute("aria-checked")).toBe("true");
+
+    const runBtn = findButton(container, "运行 Agentic 评测");
+    await act(async () => {
+      runBtn.click();
+    });
+
+    // Live execution panel shows current question, stage, status message, thinking, answer draft, and tool steps
+    const livePanel = container.querySelector('[data-live-execution-panel="true"]');
+    expect(livePanel).toBeTruthy();
+    const liveText = livePanel?.textContent ?? "";
+    expect(liveText).toContain("正在评测 [Q-003]");
+    expect(liveText).toContain("华东冷链生鲜报损的赔付时效与审批流程是什么？");
+    expect(liveText).toContain("调用工具");
+    expect(liveText).toContain("正在检索：冷链报损时效");
+    expect(liveText).toContain("先查阅冷链售后 SOP，再核对近期报损工单口径。");
+    expect(liveText).toContain("search_knowledge");
+    expect(liveText).toContain("query_business_data");
+    expect(liveText).toContain("根据冷链售后 SOP，生鲜报损需在签收后 24 小时内提交…");
+
+    // Filter bar: clicking 只看错题 filters out passed Q-001 and keeps failed Q-002
+    const failedFilterBtn = findButton(container, "只看错题 (1)");
+    expect(container.textContent).toContain("召回漏检 ×1");
+    await act(async () => {
+      failedFilterBtn.click();
+    });
+
+    const tableRows = container.querySelectorAll('[data-eval-status-panel="true"] tbody tr');
+    expect(tableRows.length).toBe(1);
+    expect(tableRows[0]?.textContent).toContain("Q-002");
+    expect(tableRows[0]?.textContent).not.toContain("Q-001");
+    expect(tableRows[0]?.textContent).toContain("召回漏检：未命中音频退换货细则");
+
+    // Clicking 查看详情 opens Per-Question Detail Inspector with diagnosis, comparison, thinking & tool trace
+    const inspectBtn = findButton(container, "查看详情");
+    await act(async () => {
+      inspectBtn.click();
+    });
+
+    const detailDrawer = container.querySelector('[data-eval-item-detail="true"]');
+    expect(detailDrawer).toBeTruthy();
+    const drawerText = detailDrawer?.textContent ?? "";
+    expect(drawerText).toContain("[Q-002]");
+    expect(drawerText).toContain("未命中关键文档《星海旗舰音频退换货细则》第 4 条");
+    expect(drawerText).toContain("未调用 query_business_data 校验商品类目退换规则");
+    expect(drawerText).toContain("《星海旗舰音频退换货细则》第 4 条");
+    expect(drawerText).toContain("星海 Pro 耳机拆封激活后不支持 15 天无理由退货，仅质量问题支持 15 天换货。");
+    expect(drawerText).toContain("普通商品支持 7 天无理由退货。");
+    expect(drawerText).toContain("先用 search_knowledge 查询通用退货政策，并尝试核对商品数据。");
+    expect(drawerText).toContain("search_knowledge");
+    expect(drawerText).toContain("query_business_data");
+    expect(drawerText).toContain("通用售后退货指引.md");
+
+    // Pressing Escape closes the inspector
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    });
+    expect(container.querySelector('[data-eval-item-detail="true"]')).toBeNull();
   });
 });

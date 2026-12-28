@@ -181,6 +181,60 @@ export interface EvalDatasetDetail extends EvalDatasetSummary {
   items: EvalItem[];
 }
 
+export interface EvalLiveStep {
+  round: number;
+  kind: "status" | "thinking" | "tool";
+  name?: string;
+  arguments?: Record<string, unknown>;
+  status: "running" | "done" | "error";
+  message?: string;
+  result_preview?: string;
+  duration_ms?: number;
+}
+
+export interface EvalTraceToolCall {
+  id?: string;
+  name: string;
+  arguments?: Record<string, unknown>;
+  result?: string;
+  duration_ms?: number;
+  status?: string;
+}
+
+export interface EvalTraceStep {
+  round?: number;
+  action?: string;
+  queries?: string[];
+  note?: string;
+  thinking?: string;
+  duration_ms?: number;
+  usage?: {
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    total_tokens?: number;
+  };
+  tool_calls?: EvalTraceToolCall[];
+}
+
+export interface EvalCitationItem {
+  document_name?: string;
+  section?: string;
+  excerpt?: string;
+  score?: number;
+  chunk_index?: number;
+}
+
+export type EvalErrorCategory =
+  | "none"
+  | "execution_error"
+  | "security_leak"
+  | "hitl_violation"
+  | "false_refusal"
+  | "missed_refusal"
+  | "retrieval_miss"
+  | "tool_miss"
+  | "answer_incomplete";
+
 export interface EvalRunItemResult {
   item_id: string;
   question: string;
@@ -196,6 +250,22 @@ export interface EvalRunItemResult {
   answer: string;
   citations_count: number;
   error: string | null;
+  trace?: EvalTraceStep[];
+  citations?: EvalCitationItem[];
+  thinking_text?: string;
+  expected_answer?: string;
+  expected_evidence?: string[];
+  matched_evidence?: string[];
+  missing_evidence?: string[];
+  expected_points?: string[];
+  matched_points?: string[];
+  missing_points?: string[];
+  expected_tools?: string[];
+  actual_tools?: string[];
+  missing_tools?: string[];
+  error_category?: EvalErrorCategory;
+  failure_reasons?: string[];
+  diagnosis_summary?: string;
 }
 
 export interface EvalRunRecord {
@@ -211,6 +281,11 @@ export interface EvalRunRecord {
   progress_pct?: number;
   current_item_id?: string | null;
   current_question?: string | null;
+  current_stage?: string | null;
+  current_status_message?: string | null;
+  current_thinking?: string;
+  current_answer_preview?: string;
+  current_steps?: EvalLiveStep[];
   elapsed_ms?: number;
   error?: string | null;
   accuracy_score: number;
@@ -233,7 +308,10 @@ export interface CreateEvalRunPayload {
   split?: "dev" | "holdout" | "all";
   agent_id?: string;
   async_run?: boolean;
+  enable_thinking?: boolean;
 }
+
+export type RunEvaluationPayload = CreateEvalRunPayload;
 
 export type InspectionRootCause =
   | "missing_knowledge"
@@ -269,6 +347,11 @@ export interface BenchmarkRunRecord {
   progress_pct?: number;
   current_item_id?: string | null;
   current_question?: string | null;
+  current_stage?: string | null;
+  current_status_message?: string | null;
+  current_thinking?: string;
+  current_answer_preview?: string;
+  current_steps?: EvalLiveStep[];
   elapsed_ms?: number;
   error?: string | null;
   avg_retrieval_ms: number;
@@ -313,6 +396,28 @@ export interface BenchmarkCaseResult {
   cache_hit?: boolean;
   leaked?: boolean;
   error?: string | null;
+  trace?: EvalTraceStep[];
+  citations?: EvalCitationItem[];
+  thinking_text?: string;
+  expected_answer?: string;
+  expected_evidence?: string[];
+  matched_evidence?: string[];
+  missing_evidence?: string[];
+  expected_points?: string[];
+  matched_points?: string[];
+  missing_points?: string[];
+  expected_tools?: string[];
+  actual_tools?: string[];
+  missing_tools?: string[];
+  error_category?: EvalErrorCategory;
+  failure_reasons?: string[];
+  diagnosis_summary?: string;
+  answer?: string;
+  refused?: boolean;
+  passed?: boolean;
+  scoring_coverage?: number;
+  answerable?: boolean;
+  leaked_terms?: string[];
 }
 
 export interface BenchmarkRunDetail extends BenchmarkRunRecord {
@@ -342,6 +447,7 @@ export interface ExecuteBenchmarkPayload {
   dataset_id?: string;
   max_items?: number;
   async_run?: boolean;
+  enable_thinking?: boolean;
 }
 
 export interface PlatformRequestOptions {
