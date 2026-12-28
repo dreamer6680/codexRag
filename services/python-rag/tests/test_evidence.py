@@ -59,3 +59,9 @@ def test_exact_question_terms_break_close_vector_score_ties():
     )
 
     assert decision.citations[0] == title_page
+
+
+def test_english_lexical_overlap_respects_word_boundaries():
+    # Cross-word bigrams like "wt" ("hoW To") or "od" ("tO Deploy") must not match.
+    assert EvidencePolicy._lexical_overlap("how to deploy", "wtod unrelated") == 0.0
+    assert EvidencePolicy._lexical_overlap("how to deploy", "deploy steps") == 1 / 3

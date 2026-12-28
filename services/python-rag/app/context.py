@@ -9,11 +9,18 @@ class ContextBuilder:
     def build(self, citations: list[Citation]) -> tuple[str, list[Citation]]:
         blocks: list[str] = []
         selected: list[Citation] = []
-        seen: set[str] = set()
+        seen: set[tuple[str, int, int | None, str | None, str]] = set()
         used = 0
         for citation in citations:
             normalized = " ".join(citation.excerpt.split())
-            if not normalized or normalized in seen:
+            key = (
+                citation.document_id,
+                citation.version,
+                citation.page,
+                citation.section,
+                normalized,
+            )
+            if not normalized or key in seen:
                 continue
             label = len(selected) + 1
             block = f"[{label}] {normalized}"
@@ -24,6 +31,6 @@ class ContextBuilder:
                 block = block[: remaining - 1] + "…"
             blocks.append(block)
             selected.append(citation)
-            seen.add(normalized)
+            seen.add(key)
             used += len(block) + 2
         return "\n\n".join(blocks), selected

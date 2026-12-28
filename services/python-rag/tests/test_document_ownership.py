@@ -41,7 +41,7 @@ def test_list_documents_always_filters_by_owner(monkeypatch):
     assert catalog.list_documents(OWNER) == []
 
     sql, params = connection.calls[-1]
-    assert "WHERE owner_id = %s" in sql
+    assert "WHERE d.owner_id = %s" in sql
     assert params == (OWNER,)
 
 
@@ -54,5 +54,5 @@ def test_get_document_requires_matching_owner(monkeypatch):
     assert catalog.get("doc-1", OWNER) is None
 
     sql, params = connection.calls[-1]
-    assert "document_id = %s AND owner_id = %s" in sql
+    assert "d.document_id = %s AND d.owner_id = %s" in sql
     assert params == ("doc-1", OWNER)

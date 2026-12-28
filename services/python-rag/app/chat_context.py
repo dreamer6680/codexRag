@@ -46,18 +46,25 @@ class ChatContextBuilder:
         retrieval_parts.append(f"当前问题：{question.strip()}")
         retrieval_query = "\n".join(retrieval_parts)
 
-        history_parts = []
-        if summary.strip():
-            history_parts.append(f"较早对话摘要：\n{summary.strip()}")
-        if recent:
-            rendered = "\n".join(
-                f"{'用户' if item.role == 'user' else '助手'}：{item.content.strip()}"
-                for item in recent
-            )
-            history_parts.append(f"最近对话：\n{rendered}")
-        prompt_history = "\n\n".join(history_parts)
+        summary_text = summary.strip()
+        summary_block = f"较早对话摘要：\n{summary_text}" if summary_text else ""
+        kept_recent = list(recent)
+        while True:
+            history_parts = []
+            if summary_block:
+                history_parts.append(summary_block)
+            if kept_recent:
+                rendered = "\n".join(
+                    f"{'用户' if item.role == 'user' else '助手'}：{item.content.strip()}"
+                    for item in kept_recent
+                )
+                history_parts.append(f"最近对话：\n{rendered}")
+            prompt_history = "\n\n".join(history_parts)
+            if len(prompt_history) <= self.max_chars or not kept_recent:
+                break
+            kept_recent.pop(0)
         if len(prompt_history) > self.max_chars:
-            prompt_history = prompt_history[-self.max_chars :]
+            prompt_history = prompt_history[: self.max_chars]
 
         return ChatContext(
             recent_messages=recent,

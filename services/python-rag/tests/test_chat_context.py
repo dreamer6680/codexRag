@@ -62,3 +62,19 @@ def test_context_does_not_resummarize_messages_already_in_rolling_summary():
 
     assert all(item.id != messages[0].id for item in context.messages_to_summarize)
     assert context.messages_to_summarize[0].id == messages[12].id
+
+
+def test_prompt_history_preserves_summary_and_drops_oldest_messages_first():
+    messages = [
+        message("user", "最早的一条非常长的消息 " + "旧" * 60),
+        message("assistant", "最早的回复 " + "旧" * 60),
+        message("user", "最新问题"),
+        message("assistant", "最新回答"),
+    ]
+
+    context = ChatContextBuilder(max_chars=80).build("核心约束：只用中文", messages, "继续")
+
+    assert "较早对话摘要：\n核心约束：只用中文" in context.prompt_history
+    assert "最新回答" in context.prompt_history
+    assert "最早的一条非常长的消息" not in context.prompt_history
+    assert len(context.prompt_history) <= 80

@@ -22,7 +22,7 @@ def citation_key(citation: Citation) -> tuple[str, int, int | None, str | None, 
         citation.version,
         citation.page,
         citation.section,
-        citation.excerpt,
+        " ".join(citation.excerpt.split()),
     )
 
 
@@ -167,12 +167,15 @@ class HybridReranker:
         candidates: list[FusedCandidate],
         top_k: int,
     ) -> list[tuple[int, float]]:
+        from .channel_probe import _validate_probe_url
+
         if ref.provider == "openai_compatible":
             endpoint = f"{normalize_openai_base(ref.base_url)}/rerank"
         elif ref.provider == "ollama":
             endpoint = f"{normalize_ollama_base(ref.base_url)}/api/rerank"
         else:
             raise ValueError(f"unsupported rerank provider: {ref.provider}")
+        _validate_probe_url(endpoint)
 
         headers: dict[str, str] = {}
         api_key = (ref.api_key or "").strip()
@@ -209,9 +212,9 @@ class HybridReranker:
             lexical = _lexical_signal(query, candidate.citation.excerpt)
             multi_source = len(candidate.sources) >= 2
 
-            if not multi_source and best < 0.52:
-                # Single-channel weak noise below the evidence floor must never
-                # be artificially inflated past 0.52.
+            if best < 0.52 and (lexical <= 0.0 or not multi_source or (best < 0.42 and lexical < 0.35)):
+                # Weak noise below the evidence floor must never be
+                # artificially inflated past 0.52.
                 if lexical <= 0.0:
                     confidence = best
                 else:
@@ -254,14 +257,17 @@ class HybridReranker:
         if ref is None:
             return self._local_hybrid_rerank(query, candidates, top_k, duration_ms=elapsed_ms())
 
+        rerank_pool = candidates[: max(top_k * 2, 20)]
         try:
-            ranked_pairs = await self._call_model_rerank(ref, query, candidates, top_k)
-            max_rrf = max((candidate.rrf_score for candidate in candidates), default=0.0)
+            ranked_pairs = await self._call_model_rerank(ref, query, rerank_pool, top_k)
+            max_rrf = max((candidate.rrf_score for candidate in rerank_pool), default=0.0)
             blended_items: list[tuple[float, float, Citation]] = []
             for index, model_score in ranked_pairs:
-                candidate = candidates[index]
+                candidate = rerank_pool[index]
                 rrf_norm = (candidate.rrf_score / max_rrf) if max_rrf > 0.0 else 0.0
                 blended = min(1.0, max(0.0, round(0.75 * model_score + 0.25 * rrf_norm, 4)))
+                if model_score < 0.52:
+                    blended = min(blended, model_score)
                 blended_items.append(
                     (
                         blended,

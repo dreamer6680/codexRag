@@ -32,7 +32,3 @@ class OllamaEmbedding(LangChainEmbedding):
         # `client` is accepted for backwards compatibility; embedding is now
         # owned by LangChain rather than by the HTTP client.
         super().__init__(client.embeddings() if client else OllamaClient().embeddings())
-
-
-def default_embedding() -> BaseEmbedding:
-    return LangChainEmbedding(OllamaClient().embeddings())

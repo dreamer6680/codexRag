@@ -30,11 +30,14 @@ def _client_factory(handler):
 
 @pytest.fixture
 def api_client():
+    from app.auth import require_admin
     main_module.app.dependency_overrides[require_user] = lambda: USER
+    main_module.app.dependency_overrides[require_admin] = lambda: USER
     try:
         yield TestClient(main_module.app)
     finally:
         main_module.app.dependency_overrides.pop(require_user, None)
+        main_module.app.dependency_overrides.pop(require_admin, None)
 
 
 def test_ollama_probe_normalizes_url_parses_metadata_and_infers_capabilities():

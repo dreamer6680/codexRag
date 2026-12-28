@@ -81,3 +81,23 @@ def test_answer_refuses_if_context_builder_drops_every_citation(monkeypatch):
     assert result["citations"] == []
     assert result["confidence"] == "none"
     assert result["reason"] == "empty_context"
+
+
+def test_run_query_short_circuits_catalog_unavailable_without_pipeline_fallback(monkeypatch):
+    from app.graph import run_query
+    from app.retrieval import CatalogUnavailableError
+
+    async def broken_agent(*_args, **_kwargs):
+        raise CatalogUnavailableError("db down")
+
+    async def must_not_fallback(*_args, **_kwargs):
+        raise AssertionError("CatalogUnavailableError must not fall back to pipeline")
+
+    monkeypatch.setattr("app.graph.AgentRunner.run", broken_agent)
+    monkeypatch.setattr("app.graph._run_pipeline", must_not_fallback)
+
+    result = asyncio.run(run_query("问题", OWNER, mode="agent"))
+
+    assert result.status == "unavailable"
+    assert result.reason == "catalog_unavailable"
+    assert result.mode == "agent"

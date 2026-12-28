@@ -31,17 +31,23 @@ class EvidencePolicy:
 
     @staticmethod
     def _lexical_overlap(question: str, excerpt: str) -> float:
-        normalized_question = re.sub(r"[\W_]+", "", question.lower())
+        lowered_q = question.lower()
+        lowered_e = excerpt.lower()
+        ascii_tokens = {word for word in re.findall(r"[a-z0-9]+", lowered_q) if len(word) >= 2}
+        excerpt_ascii = set(re.findall(r"[a-z0-9]+", lowered_e))
+
+        cjk_q = re.sub(r"[\W_a-z0-9]+", "", lowered_q)
         for phrase in ("请问", "这篇", "是什么", "有哪些", "需要", "哪些", "如何", "为什么", "的"):
-            normalized_question = normalized_question.replace(phrase, "")
-        normalized_excerpt = re.sub(r"[\W_]+", "", excerpt.lower())
-        grams = {
-            normalized_question[index : index + 2]
-            for index in range(max(0, len(normalized_question) - 1))
-        }
-        if not grams:
+            cjk_q = cjk_q.replace(phrase, "")
+        cjk_e = re.sub(r"[\W_a-z0-9]+", "", lowered_e)
+        cjk_grams = {cjk_q[index : index + 2] for index in range(max(0, len(cjk_q) - 1))}
+
+        total = len(ascii_tokens) + len(cjk_grams)
+        if not total:
             return 0.0
-        return sum(gram in normalized_excerpt for gram in grams) / len(grams)
+        hits = sum(token in excerpt_ascii for token in ascii_tokens)
+        hits += sum(gram in cjk_e for gram in cjk_grams)
+        return hits / total
 
     def filter(self, citations: list[Citation], question: str = "") -> EvidenceDecision:
         relevant = [item for item in citations if item.confidence >= self.min_score]

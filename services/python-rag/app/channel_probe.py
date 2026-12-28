@@ -6,8 +6,11 @@ both draft (unsaved) and persisted channel configurations deterministically.
 
 from __future__ import annotations
 
+import ipaddress
+import socket
 import time
 from typing import Any, Literal
+from urllib.parse import unquote, urlparse
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
@@ -73,7 +76,59 @@ def _auth_headers(api_key: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {clean}"} if clean else {}
 
 
+def _is_forbidden_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return (
+        addr.is_link_local
+        or addr.is_multicast
+        or addr.is_unspecified
+        or addr.is_reserved
+    )
+
+
+def _validate_probe_url(url: str, *, resolve_dns: bool = False) -> None:
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError("接口地址必须使用 http 或 https 协议")
+    if parsed.username or parsed.password:
+        raise ValueError("接口地址不允许包含用户名或密码")
+    host = unquote(parsed.hostname or "").strip().lower().rstrip(".")
+    host = host.split("%", 1)[0]
+    if not host:
+        raise ValueError("接口地址缺少主机名")
+    if host in ("metadata.google.internal", "metadata"):
+        raise ValueError("不允许访问元数据地址")
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        addr = None
+    if addr is None:
+        try:
+            addr = ipaddress.IPv4Address(socket.inet_aton(host))
+        except OSError:
+            addr = None
+    if addr is not None:
+        if _is_forbidden_ip(addr):
+            raise ValueError("不允许访问链路本地或保留地址")
+        return
+    if resolve_dns and host != "localhost":
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except socket.gaierror:
+            return
+        for info in infos:
+            ip_str = str(info[4][0]).split("%", 1)[0]
+            try:
+                resolved_addr = ipaddress.ip_address(ip_str)
+            except ValueError:
+                continue
+            if _is_forbidden_ip(resolved_addr):
+                raise ValueError("不允许访问链路本地或保留地址")
+
+
 def build_probe_request(target: ChannelTarget) -> tuple[str, dict[str, str]]:
+    _validate_probe_url(target.base_url)
     if target.provider == "ollama":
         endpoint = f"{normalize_ollama_base(target.base_url)}/api/tags"
     elif target.provider == "openai_compatible":
@@ -90,13 +145,19 @@ def _effective_openai_capability(
 ) -> Literal["chat", "embedding", "rerank"]:
     if capability != "auto":
         return capability
-    return "embedding" if guess_capabilities(model_id)[1] else "chat"
+    _, is_embedding, is_rerank = guess_capabilities(model_id)
+    if is_rerank:
+        return "rerank"
+    if is_embedding:
+        return "embedding"
+    return "chat"
 
 
 def _build_model_probe_request(
     target: ChannelTarget,
     model_id: str,
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
+    _validate_probe_url(target.base_url)
     headers = _auth_headers(target.api_key)
     if target.provider == "ollama":
         endpoint = f"{normalize_ollama_base(target.base_url)}/api/show"
@@ -106,6 +167,12 @@ def _build_model_probe_request(
         base = normalize_openai_base(target.base_url)
         if effective == "embedding":
             return f"{base}/embeddings", headers, {"model": model_id, "input": "ping"}
+        if effective == "rerank":
+            return (
+                f"{base}/rerank",
+                headers,
+                {"model": model_id, "query": "ping", "documents": ["ping"], "top_n": 1},
+            )
         return (
             f"{base}/chat/completions",
             headers,
@@ -271,7 +338,8 @@ async def probe_channel(
 
     status_code: int | None = None
     try:
-        async with client_factory(timeout=timeout) as client:
+        _validate_probe_url(endpoint, resolve_dns=True)
+        async with client_factory(timeout=timeout, follow_redirects=False) as client:
             if payload is not None:
                 response = await client.post(endpoint, headers=headers, json=payload)
             else:

@@ -16,6 +16,13 @@ from .retrieval import (
     format_retrieval_summary,
 )
 from .settings import settings
+from .stream_events import (
+    StreamEventCallback,
+    emit_stream_event,
+    get_stream_callback,
+    reset_stream_callback,
+    set_stream_callback,
+)
 
 MAX_TRACE_RESULT_CHARS = 4000
 
@@ -73,6 +80,7 @@ async def retrieve(state: RAGState) -> RAGState:
         "document_ids": doc_ids,
         "knowledge_base_ids": kb_ids,
     }
+    await emit_stream_event({"type": "status", "stage": "retrieving", "message": "正在检索知识库并核验证据…"})
     started = time.perf_counter()
     try:
         retriever = MultiStrategyRetriever()
@@ -237,8 +245,22 @@ async def answer(state: RAGState) -> RAGState:
         question=f"当前问题：{state['question']}",
         evidence=evidence,
     )
+    await emit_stream_event({
+        "type": "status",
+        "stage": "generating",
+        "message": f"已定位 {len(citations)} 条证据，正在生成回答…",
+    })
     started = time.perf_counter()
-    text = await client.chat(model, messages[0].content, messages[1].content)
+    callback = get_stream_callback()
+    if callback is not None and hasattr(client, "chat_stream"):
+        text = await client.chat_stream(
+            model,
+            messages[0].content,
+            messages[1].content,
+            on_delta=lambda delta: emit_stream_event({"type": "delta", "delta": delta}),
+        )
+    else:
+        text = await client.chat(model, messages[0].content, messages[1].content)
     elapsed_ms = max(0, int((time.perf_counter() - started) * 1000))
     raw_usage = getattr(client, "last_usage", None)
     usage = raw_usage if isinstance(raw_usage, TokenUsage) else None
@@ -327,43 +349,74 @@ async def run_query(
     prompt_history: str | None = None,
     mode: str | None = None,
     knowledge_base_ids: list[str] | None = None,
+    on_event: StreamEventCallback | None = None,
+    thinking: bool | None = None,
 ) -> QueryResponse:
     """Dispatch to the agentic loop or the fixed pipeline.
 
     The agent is an added capability, never a single point of failure: any failure
     inside the loop degrades to the deterministic pipeline instead of an error.
     """
-    if (mode or settings.rag_default_mode or "pipeline").lower() != "agent":
-        return await _run_pipeline(
-            question,
-            owner_id,
-            document_ids,
-            strategy,
-            retrieval_query,
-            prompt_history,
-            knowledge_base_ids,
-        )
+    token = set_stream_callback(on_event) if on_event is not None else None
     try:
-        return await AgentRunner().run(
-            question, owner_id, document_ids, strategy, prompt_history or "", knowledge_base_ids
-        )
-    except Exception:
-        result = await _run_pipeline(
-            question,
-            owner_id,
-            document_ids,
-            strategy,
-            retrieval_query,
-            prompt_history,
-            knowledge_base_ids,
-        )
-        result.trace = [
-            AgentStep(
-                round=0,
-                kind="status",
-                title="Agent 异常，已降级为 RAG 流程",
-                note="pipeline_fallback",
-            ),
-            *result.trace,
-        ]
-        return result
+        if (mode or settings.rag_default_mode or "pipeline").lower() != "agent":
+            # Fixed pipeline answers directly from retrieved evidence without reasoning mode.
+            return await _run_pipeline(
+                question,
+                owner_id,
+                document_ids,
+                strategy,
+                retrieval_query,
+                prompt_history,
+                knowledge_base_ids,
+            )
+        try:
+            return await AgentRunner().run(
+                question,
+                owner_id,
+                document_ids,
+                strategy,
+                prompt_history or "",
+                knowledge_base_ids,
+                thinking=thinking,
+            )
+        except CatalogUnavailableError:
+            return QueryResponse(
+                status="unavailable",
+                answer="文档目录当前不可用。",
+                citations=[],
+                confidence="none",
+                reason="catalog_unavailable",
+                mode="agent",
+                trace=[
+                    AgentStep(
+                        round=1,
+                        kind="status",
+                        title="文档目录不可用",
+                        note="catalog_unavailable",
+                    )
+                ],
+            )
+        except Exception:
+            result = await _run_pipeline(
+                question,
+                owner_id,
+                document_ids,
+                strategy,
+                retrieval_query,
+                prompt_history,
+                knowledge_base_ids,
+            )
+            result.trace = [
+                AgentStep(
+                    round=0,
+                    kind="status",
+                    title="Agent 异常，已降级为 RAG 流程",
+                    note="pipeline_fallback",
+                ),
+                *result.trace,
+            ]
+            return result
+    finally:
+        if token is not None:
+            reset_stream_callback(token)

@@ -20,6 +20,7 @@ USER = AuthenticatedUser(id=OWNER, email="models@example.com")
 def models():
     catalog = ModelCatalog()
     with model_db_connect() as conn:
+        previous_settings = conn.execute("SELECT * FROM model_runtime_settings WHERE id = TRUE").fetchone()
         conn.execute("DELETE FROM model_runtime_settings WHERE id = TRUE")
     created = []
 
@@ -32,6 +33,14 @@ def models():
         for channel_id in created:
             conn.execute("DELETE FROM model_channels WHERE id = %s", (channel_id,))
         conn.execute("DELETE FROM model_runtime_settings WHERE id = TRUE")
+        if previous_settings is not None:
+            conn.execute(
+                """INSERT INTO model_runtime_settings
+                       (id, chat_model_id, fallback_chat_model_id, embedding_model_id, rerank_model_id)
+                   VALUES (TRUE, %(chat_model_id)s, %(fallback_chat_model_id)s,
+                           %(embedding_model_id)s, %(rerank_model_id)s)""",
+                previous_settings,
+            )
 
 
 def test_env_defaults_are_used_until_runtime_settings_exist(models):
@@ -46,11 +55,14 @@ def test_env_defaults_are_used_until_runtime_settings_exist(models):
 
 def test_bootstrap_imports_env_models_into_editable_rows(models):
     catalog, track = models
+    before_ids = {UUID(str(channel["id"])) for channel in catalog.list_channels()}
 
     payload = catalog.bootstrap_from_env()
     channels = catalog.list_channels()
     for channel in channels:
-        track(UUID(str(channel["id"])))
+        channel_id = UUID(str(channel["id"]))
+        if channel_id not in before_ids:
+            track(channel_id)
 
     assert payload["source"] == "database"
     assert payload["chat_model_id"] is not None
@@ -184,7 +196,9 @@ def test_database_chat_channel_is_used_by_the_client(models, monkeypatch):
 
 def test_model_management_endpoints_are_protected_and_work(models):
     catalog, track = models
+    from app.auth import require_admin
     app.dependency_overrides[require_user] = lambda: USER
+    app.dependency_overrides[require_admin] = lambda: USER
     try:
         client = TestClient(app)
         assert client.get("/rag/model-channels").status_code == 200
@@ -210,3 +224,4 @@ def test_model_management_endpoints_are_protected_and_work(models):
         assert client.delete(f"/rag/model-channels/{channel_id}").status_code == 204
     finally:
         app.dependency_overrides.pop(require_user, None)
+        app.dependency_overrides.pop(require_admin, None)

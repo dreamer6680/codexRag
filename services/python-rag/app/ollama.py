@@ -8,8 +8,11 @@ The public methods keep their original signatures so callers and tests do not
 need to know which framework is behind them.
 """
 
+import inspect
 import json
+import re
 import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -28,6 +31,53 @@ SUMMARY_PROMPT = ChatPromptTemplate.from_messages([
     ("system", "{instruction}"),
     ("human", "{transcript}"),
 ])
+
+TITLE_PROMPT = ChatPromptTemplate.from_messages([
+    (
+        "system",
+        "请根据对话内容生成一个简短的会话标题，概括核心主题。"
+        "要求：4到16个中文字符（若用户使用其他语言则保持与用户语言一致），"
+        "仅输出纯文本标题本身，不要加引号、书名号、前缀（如“标题：”）、Markdown 格式或结尾标点。",
+    ),
+    ("human", "用户问题：{question}\n助手回复：{answer}"),
+])
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.IGNORECASE | re.DOTALL)
+_UNCLOSED_THINK_RE = re.compile(r"<think>.*", flags=re.IGNORECASE | re.DOTALL)
+_TITLE_PREFIX_RE = re.compile(r"^(?:标题|title)\s*[:：]\s*", flags=re.IGNORECASE)
+_SURROUNDING_QUOTE_CHARS = "\"'`“”‘’"
+_SURROUNDING_BRACKET_PAIRS = (
+    ("《", "》"),
+    ("「", "」"),
+    ("【", "】"),
+)
+_TRAILING_PUNCTUATION = "。！？，；：.!?,;:"
+
+
+def clean_generated_title(raw: str, max_chars: int = 24) -> str | None:
+    """Sanitize LLM output into a single concise plain-text conversation title."""
+    if not raw:
+        return None
+    cleaned, _ = _split_inline_think(raw)
+    lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+    if not lines:
+        return None
+    title = lines[0]
+    while True:
+        previous = title
+        title = title.strip()
+        title = _TITLE_PREFIX_RE.sub("", title).strip()
+        title = title.strip(_SURROUNDING_QUOTE_CHARS).strip()
+        for left, right in _SURROUNDING_BRACKET_PAIRS:
+            if title.startswith(left) and title.endswith(right) and len(title) >= len(left) + len(right):
+                title = title[len(left) : -len(right)].strip()
+        title = title.rstrip(_TRAILING_PUNCTUATION).strip()
+        if title == previous:
+            break
+    title = " ".join(title.split())
+    if max_chars > 0 and len(title) > max_chars:
+        title = title[:max_chars].strip()
+    return title or None
 
 
 def _is_cjk(ch: str) -> bool:
@@ -114,6 +164,18 @@ def _ollama_auth_kwargs(ref: str | ModelRef | None) -> dict:
     return {}
 
 
+_TAGS_CACHE_TTL_SECONDS = 30.0
+_TAGS_CACHE: dict[tuple[str, str], tuple[float, set[str]]] = {}
+_CAPABILITIES_CACHE: dict[tuple[str, str, str], set[str]] = {}
+_THINK_MODEL_PREFIXES = ("qwen3", "deepseek-r1", "qwq", "gemma4")
+
+
+def clear_tags_cache() -> None:
+    """Clear the short-lived Ollama `/api/tags` discovery and capability caches."""
+    _TAGS_CACHE.clear()
+    _CAPABILITIES_CACHE.clear()
+
+
 class OllamaClient:
     def __init__(self) -> None:
         self.base_url = normalize_ollama_base(settings.ollama_base_url)
@@ -122,13 +184,49 @@ class OllamaClient:
 
     # -- model discovery (Ollama REST, no LangChain equivalent) -------------
 
-    async def tags(self, base_url: str | None = None, api_key: str = "") -> set[str]:
+    async def tags(self, base_url: str | None = None, api_key: str = "", *, use_cache: bool = True) -> set[str]:
+        from .channel_probe import _validate_probe_url
+
         url = normalize_ollama_base(base_url or self.base_url)
-        headers = {"Authorization": f"Bearer {api_key.strip()}"} if api_key.strip() else {}
+        _validate_probe_url(url)
+        token = api_key.strip()
+        cache_key = (url, token)
+        now = time.monotonic()
+        if use_cache:
+            cached = _TAGS_CACHE.get(cache_key)
+            if cached is not None and (now - cached[0]) < _TAGS_CACHE_TTL_SECONDS:
+                return set(cached[1])
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
         async with httpx.AsyncClient(timeout=8) as client:
             response = await client.get(f"{url}/api/tags", headers=headers)
             response.raise_for_status()
-            return {model["name"] for model in response.json().get("models", [])}
+            raw_models = response.json().get("models", [])
+            models: set[str] = set()
+            for model in raw_models:
+                name = model.get("name")
+                if not isinstance(name, str) or not name:
+                    continue
+                models.add(name)
+                caps = model.get("capabilities")
+                if isinstance(caps, list):
+                    _CAPABILITIES_CACHE[(url, token, name)] = {str(c).lower() for c in caps}
+        if use_cache:
+            _TAGS_CACHE[cache_key] = (now, set(models))
+        return models
+
+    def _supports_thinking(self, model: str | ModelRef) -> bool | None:
+        base_url = normalize_ollama_base(model.base_url if isinstance(model, ModelRef) else self.base_url)
+        token = model.api_key.strip() if isinstance(model, ModelRef) else ""
+        model_id = model.model_id if isinstance(model, ModelRef) else str(model)
+        caps = _CAPABILITIES_CACHE.get((base_url, token, model_id))
+        if caps is None and ":" not in model_id:
+            caps = _CAPABILITIES_CACHE.get((base_url, token, f"{model_id}:latest"))
+        if caps is not None:
+            return "thinking" in caps
+        lowered = model_id.lower()
+        if any(lowered.startswith(prefix) for prefix in _THINK_MODEL_PREFIXES):
+            return True
+        return None
 
     @staticmethod
     def _resolve_model(requested: str, models: set[str]) -> str | None:
@@ -190,7 +288,7 @@ class OllamaClient:
 
     # -- LangChain model factories -----------------------------------------
 
-    def chat_model(self, model: str | ModelRef) -> BaseChatModel:
+    def chat_model(self, model: str | ModelRef, *, thinking: bool | None = None) -> BaseChatModel:
         if isinstance(model, ModelRef) and model.provider == "openai_compatible":
             from langchain_openai import ChatOpenAI
 
@@ -203,7 +301,22 @@ class OllamaClient:
                 max_retries=1,
             )
         base_url = normalize_ollama_base(model.base_url if isinstance(model, ModelRef) else self.base_url)
-        return ChatOllama(model=str(model), base_url=base_url, temperature=0, **_ollama_auth_kwargs(model))
+        desired = settings.ollama_enable_thinking if thinking is None else thinking
+        supports = self._supports_thinking(model)
+        if desired:
+            # Passing reasoning=True to non-thinking models (e.g. gemma3) returns HTTP 400.
+            reasoning_arg: bool | None = True if supports is True else None
+        else:
+            reasoning_arg = False if supports is not False else None
+        extra_kwargs: dict[str, Any] = dict(_ollama_auth_kwargs(model))
+        if reasoning_arg is not None:
+            extra_kwargs["reasoning"] = reasoning_arg
+        return ChatOllama(
+            model=str(model),
+            base_url=base_url,
+            temperature=0,
+            **extra_kwargs,
+        )
 
     def embeddings(self):
         catalog = self._catalog()
@@ -223,21 +336,57 @@ class OllamaClient:
 
     # -- generation ---------------------------------------------------------
 
-    async def chat(self, model: str, system: str, prompt: str) -> str:
+    async def chat(self, model: str, system: str, prompt: str, *, thinking: bool | None = None) -> str:
         messages = ChatPromptTemplate.from_messages(
             [("system", "{system}"), ("human", "{prompt}")]
         ).format_messages(system=system, prompt=prompt)
         started = time.perf_counter()
-        result: AIMessage = await self.chat_model(model).ainvoke(messages)
+        llm = self.chat_model(model, thinking=thinking) if thinking is not None else self.chat_model(model)
+        result: AIMessage = await llm.ainvoke(messages)
         elapsed_ms = max(0, int((time.perf_counter() - started) * 1000))
         content = result.content if isinstance(result.content, str) else str(result.content)
         self.last_usage = extract_token_usage(result, f"{system}\n{prompt}", content)
         self.last_duration_ms = elapsed_ms
         return content
 
-    async def chat_tools(self, model: str, messages: list[dict], tools: list[dict]) -> dict:
+    async def chat_stream(
+        self,
+        model: str,
+        system: str,
+        prompt: str,
+        on_delta: Callable[[str], Awaitable[None]] | None = None,
+    ) -> str:
+        messages = ChatPromptTemplate.from_messages(
+            [("system", "{system}"), ("human", "{prompt}")]
+        ).format_messages(system=system, prompt=prompt)
+        started = time.perf_counter()
+        merged: Any = None
+        chunks: list[str] = []
+        async for chunk in self.chat_model(model).astream(messages):
+            merged = chunk if merged is None else merged + chunk
+            delta = _extract_chunk_text(chunk.content)
+            if delta:
+                chunks.append(delta)
+                if on_delta is not None:
+                    await on_delta(delta)
+        elapsed_ms = max(0, int((time.perf_counter() - started) * 1000))
+        content = "".join(chunks)
+        message_for_usage = merged if isinstance(merged, AIMessage) else AIMessage(content=content)
+        self.last_usage = extract_token_usage(message_for_usage, f"{system}\n{prompt}", content)
+        self.last_duration_ms = elapsed_ms
+        return content
+
+    async def chat_tools(
+        self,
+        model: str,
+        messages: list[dict],
+        tools: list[dict],
+        *,
+        thinking: bool | None = None,
+    ) -> dict:
         """One stateless tool-capable turn, in the same dict shape as before."""
-        bound = self.chat_model(model).bind_tools(tools) if tools else self.chat_model(model)
+        llm = self.chat_model(model, thinking=thinking) if thinking is not None else self.chat_model(model)
+        bound = llm.bind_tools(tools) if tools else llm
         started = time.perf_counter()
         result: AIMessage = await bound.ainvoke(_to_langchain_messages(messages))
         elapsed_ms = max(0, int((time.perf_counter() - started) * 1000))
@@ -247,9 +396,12 @@ class OllamaClient:
                 "function": {"name": call.get("name", ""), "arguments": call.get("args", {})},
                 "id": call.get("id"),
             })
-        content = result.content if isinstance(result.content, str) else ""
+        raw_content = result.content if isinstance(result.content, str) else _extract_chunk_text(result.content)
+        reasoning = _extract_reasoning_text(result)
+        content, inline_thinking = _split_inline_think(raw_content)
+        thinking_text = (reasoning or inline_thinking).strip()
         input_text = _serialize_input_for_estimate(messages, tools)
-        output_parts = [content] if content else []
+        output_parts = [part for part in (thinking_text, content) if part]
         if calls:
             output_parts.append(json.dumps(calls, ensure_ascii=False))
         output_text = "\n".join(output_parts)
@@ -258,10 +410,102 @@ class OllamaClient:
         self.last_duration_ms = elapsed_ms
         return {
             "content": content,
+            "thinking": thinking_text,
             "tool_calls": calls,
             "usage": usage.model_dump(),
             "duration_ms": elapsed_ms,
         }
+
+    async def chat_tools_stream(
+        self,
+        model: str,
+        messages: list[dict],
+        tools: list[dict],
+        on_delta: Callable[[str], Awaitable[None]] | None = None,
+        on_thinking: Callable[[str], Awaitable[None]] | None = None,
+        on_promote_thinking: Callable[[str], Awaitable[None]] | None = None,
+        *,
+        thinking: bool | None = None,
+    ) -> dict:
+        """Stream one tool-capable turn; emits thinking and content deltas live."""
+        llm = self.chat_model(model, thinking=thinking) if thinking is not None else self.chat_model(model)
+        bound = llm.bind_tools(tools) if tools else llm
+        started = time.perf_counter()
+        merged: Any = None
+        body_chunks: list[str] = []
+        thinking_chunks: list[str] = []
+        think_parser = _InlineThinkStreamParser()
+
+        async def _dispatch_parsed(events: list[tuple[str, str]]) -> None:
+            for kind, text in events:
+                if not text:
+                    continue
+                if kind == "thinking":
+                    thinking_chunks.append(text)
+                    if on_thinking is not None:
+                        await on_thinking(text)
+                elif kind == "promote_to_thinking":
+                    body_chunks.clear()
+                    thinking_chunks.append(text)
+                    if on_promote_thinking is not None:
+                        await on_promote_thinking(text)
+                    elif on_thinking is not None:
+                        await on_thinking(text)
+                else:
+                    body_chunks.append(text)
+                    if on_delta is not None:
+                        await on_delta(text)
+
+        async for chunk in bound.astream(_to_langchain_messages(messages)):
+            merged = chunk if merged is None else merged + chunk
+            rc = _extract_reasoning_text(chunk)
+            if rc:
+                thinking_chunks.append(rc)
+                if on_thinking is not None:
+                    await on_thinking(rc)
+            delta = _extract_chunk_text(chunk.content)
+            if delta:
+                await _dispatch_parsed(think_parser.feed(delta))
+        await _dispatch_parsed(think_parser.flush())
+        elapsed_ms = max(0, int((time.perf_counter() - started) * 1000))
+        content = "".join(body_chunks).strip()
+        thinking_text = "".join(thinking_chunks).strip()
+        calls = []
+        for call in (getattr(merged, "tool_calls", None) or []):
+            calls.append({
+                "function": {"name": call.get("name", ""), "arguments": call.get("args", {})},
+                "id": call.get("id"),
+            })
+        input_text = _serialize_input_for_estimate(messages, tools)
+        output_parts = [part for part in (thinking_text, content) if part]
+        if calls:
+            output_parts.append(json.dumps(calls, ensure_ascii=False))
+        output_text = "\n".join(output_parts)
+        message_for_usage = merged if isinstance(merged, AIMessage) else AIMessage(content=content)
+        usage = extract_token_usage(message_for_usage, input_text, output_text)
+        self.last_usage = usage
+        self.last_duration_ms = elapsed_ms
+        return {
+            "content": content,
+            "thinking": thinking_text,
+            "tool_calls": calls,
+            "usage": usage.model_dump(),
+            "duration_ms": elapsed_ms,
+        }
+
+    async def summarize_title(self, question: str, answer: str = "") -> str | None:
+        model, _ = await self.choose_chat_model()
+        if not model:
+            return None
+        messages = TITLE_PROMPT.format_messages(
+            question=question.strip(),
+            answer=(answer or "").strip()[:300] or "无",
+        )
+        if "thinking" in inspect.signature(self.chat).parameters:
+            raw = await self.chat(model, str(messages[0].content), str(messages[1].content), thinking=False)
+        else:
+            raw = await self.chat(model, str(messages[0].content), str(messages[1].content))
+        return clean_generated_title(raw)
 
     async def summarize_conversation(self, existing_summary: str, transcript: str) -> str | None:
         model, _ = await self.choose_chat_model()
@@ -272,12 +516,189 @@ class OllamaClient:
             "只保留用户目标、已确认事实、约束、决定、未解决问题和提及的文档；删除寒暄和重复。"
             f"\n\n已有摘要：\n{existing_summary or '无'}"
         )
-        chain = SUMMARY_PROMPT | self.chat_model(model) | StrOutputParser()
+        chain = SUMMARY_PROMPT | self.chat_model(model, thinking=False) | StrOutputParser()
         summary = await chain.ainvoke({"instruction": instruction, "transcript": transcript})
-        return summary.strip()[:1000]
+        cleaned, _ = _split_inline_think(summary)
+        cleaned = cleaned.strip()
+        return cleaned[:1000] if cleaned else None
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         return await self.embeddings().aembed_documents(texts)
+
+
+def _extract_reasoning_text(message: Any) -> str:
+    extra = getattr(message, "additional_kwargs", None)
+    if isinstance(extra, dict):
+        for key in ("reasoning_content", "reasoning", "thinking"):
+            value = extra.get(key)
+            if isinstance(value, str) and value:
+                return value
+    return ""
+
+
+def _is_lone_close_think_boundary(before: str, after: str, *, eof: bool = True) -> bool:
+    if before.count("```") % 2 == 1:
+        return False
+    if before.rstrip(" \t").endswith("`") and after.lstrip(" \t").startswith("`"):
+        return False
+    starts_line = not before or before.endswith("\n")
+    ends_line = (eof and not after) or after.startswith(("\n", "\r"))
+    return starts_line or ends_line
+
+
+def _split_inline_think(raw: str) -> tuple[str, str]:
+    if not raw:
+        return raw, ""
+    lowered = raw.lower()
+    if "<think>" in lowered:
+        blocks = re.findall(r"<think>(.*?)</think>", raw, flags=re.IGNORECASE | re.DOTALL)
+        cleaned = _THINK_BLOCK_RE.sub("", raw)
+        cleaned = _UNCLOSED_THINK_RE.sub("", cleaned).strip()
+        return cleaned, "\n\n".join(part.strip() for part in blocks if part.strip())
+    close_idx = lowered.find("</think>")
+    if close_idx != -1:
+        before = raw[:close_idx]
+        after = raw[close_idx + len("</think>") :]
+        if _is_lone_close_think_boundary(before, after):
+            return after.strip(), before.strip()
+    return raw, ""
+
+
+def _partial_tag_suffix_len(text: str, tags: tuple[str, ...]) -> int:
+    lowered = text.lower()
+    max_len = 0
+    for tag in tags:
+        limit = min(len(lowered), len(tag) - 1)
+        for size in range(limit, 0, -1):
+            if lowered.endswith(tag[:size]):
+                if size > max_len:
+                    max_len = size
+                break
+    return max_len
+
+
+class _InlineThinkStreamParser:
+    """Incrementally separate `<think>...</think>` or lone `...</think>` from body chunks."""
+
+    _OPEN = "<think>"
+    _CLOSE = "</think>"
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._in_think = False
+        self._strip_leading_ws = False
+        self._emitted_body: list[str] = []
+
+    def feed(self, chunk: str) -> list[tuple[str, str]]:
+        self._buf += chunk
+        events: list[tuple[str, str]] = []
+        while self._buf:
+            lowered = self._buf.lower()
+            if self._in_think:
+                close_idx = lowered.find(self._CLOSE)
+                if close_idx != -1:
+                    if close_idx > 0:
+                        events.append(("thinking", self._buf[:close_idx]))
+                    self._buf = self._buf[close_idx + len(self._CLOSE) :]
+                    self._in_think = False
+                    self._strip_leading_ws = True
+                    continue
+                hold = _partial_tag_suffix_len(self._buf, (self._CLOSE,))
+                safe_len = len(self._buf) - hold
+                if safe_len > 0:
+                    events.append(("thinking", self._buf[:safe_len]))
+                    self._buf = self._buf[safe_len:]
+                break
+
+            if self._strip_leading_ws:
+                stripped = self._buf.lstrip()
+                if not stripped:
+                    self._buf = ""
+                    break
+                self._buf = stripped
+                self._strip_leading_ws = False
+                lowered = self._buf.lower()
+
+            open_idx = lowered.find(self._OPEN)
+            close_idx = lowered.find(self._CLOSE)
+            if open_idx != -1 and (close_idx == -1 or open_idx < close_idx):
+                if open_idx > 0:
+                    prefix = self._buf[:open_idx]
+                    self._emitted_body.append(prefix)
+                    events.append(("body", prefix))
+                self._buf = self._buf[open_idx + len(self._OPEN) :]
+                self._in_think = True
+                continue
+            if close_idx != -1:
+                before = "".join(self._emitted_body) + self._buf[:close_idx]
+                after = self._buf[close_idx + len(self._CLOSE) :]
+                starts_line = not before or before.endswith("\n")
+                if not starts_line and after.strip(" \t") == "":
+                    break
+                if _is_lone_close_think_boundary(before, after, eof=False):
+                    promoted = before.strip()
+                    self._emitted_body.clear()
+                    if promoted:
+                        events.append(("promote_to_thinking", promoted))
+                    self._buf = after
+                    self._strip_leading_ws = True
+                    continue
+                literal = self._buf[: close_idx + len(self._CLOSE)]
+                self._emitted_body.append(literal)
+                events.append(("body", literal))
+                self._buf = after
+                continue
+
+            hold = _partial_tag_suffix_len(self._buf, (self._OPEN, self._CLOSE))
+            safe_len = len(self._buf) - hold
+            if safe_len > 0:
+                safe = self._buf[:safe_len]
+                self._emitted_body.append(safe)
+                events.append(("body", safe))
+                self._buf = self._buf[safe_len:]
+            break
+        return events
+
+    def flush(self) -> list[tuple[str, str]]:
+        if not self._buf:
+            return []
+        tail = self._buf
+        self._buf = ""
+        if self._in_think:
+            return [("thinking", tail)]
+        if self._strip_leading_ws:
+            tail = tail.lstrip()
+        if not tail:
+            return []
+        close_idx = tail.lower().find(self._CLOSE)
+        if close_idx != -1:
+            before = "".join(self._emitted_body) + tail[:close_idx]
+            after = tail[close_idx + len(self._CLOSE) :]
+            if _is_lone_close_think_boundary(before, after, eof=True):
+                promoted = before.strip()
+                self._emitted_body.clear()
+                events: list[tuple[str, str]] = []
+                if promoted:
+                    events.append(("promote_to_thinking", promoted))
+                after = after.lstrip()
+                if after:
+                    events.append(("body", after))
+                return events
+        return [("body", tail)]
+
+
+def _extract_chunk_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "".join(parts)
+    return ""
 
 
 def _to_langchain_messages(messages: list[dict]) -> list[BaseMessage]:

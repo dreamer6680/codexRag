@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from uuid import UUID, uuid4
 
-from .document_catalog import apply_migrations
+from .document_catalog import ensure_schema_once
 from .models import KnowledgeBase
 from .settings import settings
 
@@ -33,8 +33,7 @@ class KnowledgeBaseCatalog:
         return psycopg.connect(settings.postgres_dsn, row_factory=dict_row)
 
     def ensure_schema(self) -> None:
-        with self._connect() as conn:
-            apply_migrations(conn)
+        ensure_schema_once(self, KnowledgeBaseCatalog._connect)
 
     def ensure_default(self, owner_id: UUID) -> KnowledgeBase:
         """Return the owner's default base, creating it on first use."""
@@ -103,6 +102,8 @@ class KnowledgeBaseCatalog:
     def create(self, owner_id: UUID, name: str, description: str = "") -> KnowledgeBase:
         self.ensure_schema()
         cleaned = " ".join(name.split())
+        if not cleaned:
+            raise ValueError("知识库名称不能为空")
         with self._connect() as conn:
             try:
                 row = conn.execute(
@@ -129,6 +130,9 @@ class KnowledgeBaseCatalog:
         base = self.get(knowledge_base_id, owner_id)
         if not base:
             return None
+        cleaned_name = " ".join(name.split()) if name is not None else None
+        if name is not None and not cleaned_name:
+            raise ValueError("知识库名称不能为空")
         self.ensure_schema()
         with self._connect() as conn:
             try:
@@ -141,7 +145,7 @@ class KnowledgeBaseCatalog:
                     WHERE id = %s AND owner_id = %s
                     """,
                     (
-                        " ".join(name.split()) if name is not None else None,
+                        cleaned_name,
                         description.strip() if description is not None else None,
                         base.id,
                         owner_id,
@@ -161,10 +165,15 @@ class KnowledgeBaseCatalog:
             raise KnowledgeBaseInUse("知识库中仍有资料，请先移动或删除这些资料")
         self.ensure_schema()
         with self._connect() as conn:
-            deleted = conn.execute(
-                "DELETE FROM knowledge_bases WHERE id = %s AND owner_id = %s RETURNING id",
-                (base.id, owner_id),
-            ).fetchone()
+            try:
+                deleted = conn.execute(
+                    "DELETE FROM knowledge_bases WHERE id = %s AND owner_id = %s RETURNING id",
+                    (base.id, owner_id),
+                ).fetchone()
+            except Exception as exc:
+                if "foreign key" in str(exc).lower() or exc.__class__.__name__ == "ForeignKeyViolation":
+                    raise KnowledgeBaseInUse("知识库中仍有资料，请先移动或删除这些资料") from exc
+                raise
         return deleted is not None
 
     def ensure_owned(self, owner_id: UUID, knowledge_base_ids: list[str]) -> list[UUID]:

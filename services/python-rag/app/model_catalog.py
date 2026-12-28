@@ -38,7 +38,7 @@ _ACTIVE_KIND_COLUMNS = {
     "rerank": "rerank_model_id",
 }
 
-_MODEL_JOIN_SQL = """SELECT m.*, c.name AS channel_name, c.provider AS channel_provider
+_MODEL_JOIN_SQL = """SELECT m.*, c.name AS channel_name, c.provider AS channel_provider, c.enabled AS channel_enabled
                      FROM model_catalog m JOIN model_channels c ON c.id = m.channel_id"""
 
 
@@ -63,13 +63,6 @@ def _ensure_schema_on(conn) -> None:
     _migrated_dsns.add(dsn)
 
 
-def _ensure_schema() -> None:
-    if settings.postgres_dsn in _migrated_dsns:
-        return
-    with _connect() as conn:
-        _ensure_schema_on(conn)
-
-
 def _payload_dict(payload: Any) -> dict[str, Any]:
     """Normalize Pydantic models, mappings, and simple attribute objects at the boundary."""
     if isinstance(payload, BaseModel):
@@ -87,7 +80,21 @@ def _payload_dict(payload: Any) -> dict[str, Any]:
 
 
 def _mask(key: str) -> str:
-    return f"****{key[-4:]}" if key else ""
+    if not key:
+        return ""
+    if len(key) < 12:
+        return "****"
+    return f"****{key[-4:]}"
+
+
+def _normalized_origin(url: str) -> tuple[str, str, int]:
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url.strip())
+    scheme = parsed.scheme.lower()
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    return (scheme, hostname, port)
 
 
 def _format_label(row: Mapping[str, Any]) -> str:
@@ -142,12 +149,16 @@ class ModelCatalog:
         return [{**row, "api_key": _mask(row["api_key"])} for row in rows]
 
     def create_channel(self, payload) -> dict:
+        from .channel_probe import _validate_probe_url
+
         data = _payload_dict(payload)
+        base_url = str(data.get("base_url") or "").rstrip("/")
+        _validate_probe_url(base_url)
         row = {
             "id": uuid4(),
             "name": str(data.get("name") or "").strip(),
             "provider": data.get("provider"),
-            "base_url": str(data.get("base_url") or "").rstrip("/"),
+            "base_url": base_url,
             "api_key": data.get("api_key") or "",
             "enabled": bool(data.get("enabled", True)),
         }
@@ -187,10 +198,21 @@ class ModelCatalog:
             }
             for field in values:
                 incoming = data.get(field)
-                if incoming is None or (field == "api_key" and incoming == ""):
+                if incoming is None:
+                    continue
+                if field == "api_key" and (
+                    incoming == ""
+                    or (
+                        isinstance(incoming, str)
+                        and incoming == _mask(current["api_key"])
+                    )
+                ):
                     continue
                 values[field] = incoming
+            from .channel_probe import _validate_probe_url
+
             values["base_url"] = values["base_url"].rstrip("/")
+            _validate_probe_url(values["base_url"])
             values["id"] = channel_id
             updated = conn.execute(
                 """UPDATE model_channels SET name=%(name)s, provider=%(provider)s,
@@ -214,6 +236,8 @@ class ModelCatalog:
             channel = self.get_channel(channel_id, reveal_key=True)
             if not channel:
                 raise LookupError("渠道不存在")
+            if _normalized_origin(str(data.get("base_url") or "")) != _normalized_origin(channel["base_url"]):
+                raise ValueError("测试地址与已保存渠道不一致，请重新填写 API Key")
             api_key = channel["api_key"]
         target = ChannelTarget(
             provider=data.get("provider"),
@@ -432,6 +456,10 @@ class ModelCatalog:
                 expected = "embedding" if field == "embedding" else "rerank" if field == "rerank" else "chat"
                 if not row.get(expected):
                     raise ValueError(f"模型 {row['model_id']} 未标记为{expected}用途")
+                if not row.get("enabled", True):
+                    raise ValueError(f"模型 {row['model_id']} 已禁用")
+                if not row.get("channel_enabled", True):
+                    raise ValueError(f"模型 {row['model_id']} 所属渠道已禁用")
 
             values = {
                 "chat_model_id": ids["chat"],

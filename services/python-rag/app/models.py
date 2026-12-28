@@ -58,6 +58,7 @@ class QueryRequest(BaseModel):
     conversation_id: str | None = None
     strategy: Literal["vector", "keyword", "mqe", "hyde", "hybrid"] | None = None
     mode: Literal["pipeline", "agent"] | None = None
+    thinking: bool | None = None
 
 
 class ModelChannel(BaseModel):
@@ -121,6 +122,7 @@ class CatalogModel(BaseModel):
     rerank: bool = False
     enabled: bool = True
     priority: int = 100
+    channel_enabled: bool = True
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -361,6 +363,11 @@ class CreateConversationRequest(BaseModel):
     title: str | None = Field(default=None, max_length=120)
 
 
+class ForkConversationRequest(BaseModel):
+    up_to_message_id: UUID | None = None
+    title: str | None = Field(default=None, max_length=120)
+
+
 class UpdateConversationRequest(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=120)
     document_ids: list[str] | None = None
@@ -369,6 +376,11 @@ class UpdateConversationRequest(BaseModel):
 
 class SendMessageRequest(BaseModel):
     question: str = Field(min_length=1, max_length=4000)
+    thinking: bool | None = None
+
+
+class RegenerateMessageRequest(BaseModel):
+    thinking: bool | None = None
 
 
 class SendMessageResponse(BaseModel):

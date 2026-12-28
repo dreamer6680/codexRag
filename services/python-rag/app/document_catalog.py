@@ -7,10 +7,29 @@ from .models import DocumentRecord
 from .settings import settings
 
 
+_MIGRATED_DSNS: set[str] = set()
+
+
+def reset_schema_cache() -> None:
+    _MIGRATED_DSNS.clear()
+
+
 def apply_migrations(conn) -> None:
     """Every .sql file in migrations/ is idempotent and runs in name order."""
     for migration in sorted((Path(__file__).resolve().parents[1] / "migrations").glob("*.sql")):
         conn.execute(migration.read_text(encoding="utf-8"))
+
+
+def ensure_schema_once(catalog_obj, default_connect) -> None:
+    """Run idempotent SQL migrations once per DSN unless `_connect` is stubbed."""
+    uses_default_connect = getattr(type(catalog_obj), "_connect", None) is default_connect and "_connect" not in getattr(catalog_obj, "__dict__", {})
+    dsn = settings.postgres_dsn
+    if uses_default_connect and dsn in _MIGRATED_DSNS:
+        return
+    with catalog_obj._connect() as conn:
+        apply_migrations(conn)
+    if uses_default_connect:
+        _MIGRATED_DSNS.add(dsn)
 
 
 class DocumentCatalog:
@@ -21,8 +40,7 @@ class DocumentCatalog:
         return psycopg.connect(settings.postgres_dsn, row_factory=dict_row)
 
     def ensure_schema(self) -> None:
-        with self._connect() as conn:
-            apply_migrations(conn)
+        ensure_schema_once(self, DocumentCatalog._connect)
 
     def upsert_user(self, user: AuthenticatedUser) -> None:
         self.ensure_schema()
@@ -240,20 +258,20 @@ class DocumentCatalog:
         params: list[object] = [owner_id]
         selected = ""
         if knowledge_base_id:
-            selected = " AND knowledge_base_id = %s"
+            selected = " AND d.knowledge_base_id = %s"
             params.append(UUID(str(knowledge_base_id)))
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT owner_id, document_id, document_name, version, content_type, parser, status,
-                       knowledge_base_id::text,
-                       (SELECT name FROM knowledge_bases WHERE id = rag_documents.knowledge_base_id)
-                           AS knowledge_base_name,
-                       page_count, pdf_type, chunk_count, original_object_key, markdown_object_key,
-                       created_at::text, updated_at::text
-                FROM rag_documents
-                WHERE owner_id = %s{selected}
-                ORDER BY updated_at DESC
+                SELECT d.owner_id, d.document_id, d.document_name, d.version, d.content_type,
+                       d.parser, d.status, d.knowledge_base_id::text,
+                       kb.name AS knowledge_base_name,
+                       d.page_count, d.pdf_type, d.chunk_count, d.original_object_key,
+                       d.markdown_object_key, d.created_at::text, d.updated_at::text
+                FROM rag_documents d
+                LEFT JOIN knowledge_bases kb ON kb.id = d.knowledge_base_id
+                WHERE d.owner_id = %s{selected}
+                ORDER BY d.updated_at DESC
                 """,
                 tuple(params),
             ).fetchall()
@@ -264,14 +282,14 @@ class DocumentCatalog:
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT owner_id, document_id, document_name, version, content_type, parser, status,
-                       knowledge_base_id::text,
-                       (SELECT name FROM knowledge_bases WHERE id = rag_documents.knowledge_base_id)
-                           AS knowledge_base_name,
-                       page_count, pdf_type, chunk_count, original_object_key, markdown_object_key,
-                       created_at::text, updated_at::text
-                FROM rag_documents
-                WHERE document_id = %s AND owner_id = %s
+                SELECT d.owner_id, d.document_id, d.document_name, d.version, d.content_type,
+                       d.parser, d.status, d.knowledge_base_id::text,
+                       kb.name AS knowledge_base_name,
+                       d.page_count, d.pdf_type, d.chunk_count, d.original_object_key,
+                       d.markdown_object_key, d.created_at::text, d.updated_at::text
+                FROM rag_documents d
+                LEFT JOIN knowledge_bases kb ON kb.id = d.knowledge_base_id
+                WHERE d.document_id = %s AND d.owner_id = %s
                 """,
                 (document_id, owner_id),
             ).fetchone()

@@ -93,3 +93,46 @@ def test_report_workflow_endpoints_are_owner_scoped(monkeypatch):
         assert foreign.status_code == 404
     finally:
         app.dependency_overrides.pop(require_user, None)
+
+
+def test_workflow_empty_draft_skips_review_and_resume_validates_thread():
+    class NoToolClient:
+        async def choose_chat_model(self):
+            return "fake-model", None
+
+        async def chat_tools(self, model, messages, tools):
+            return {"content": "信息不足", "tool_calls": []}
+
+    workflow = ReportWorkflow(client=NoToolClient())
+    thread_id = ReportWorkflow.thread_id(OWNER, "conv-empty")
+    started = asyncio.run(workflow.start(OWNER, "daily", "2026-11-20", "整理进展", thread_id))
+    assert started["status"] == "needs_input"
+    assert started["draft"] == ""
+
+    try:
+        asyncio.run(workflow.resume(thread_id, "确认"))
+        raise AssertionError("resuming non-interrupted thread must raise ValueError")
+    except ValueError:
+        pass
+
+
+def test_workflow_formats_citation_list_compactly_and_caps_length(monkeypatch):
+    from app.models import Citation
+    from app.settings import settings
+    from app.workflow import _format_tool_outcome
+
+    monkeypatch.setattr(settings, "agent_tool_result_chars", 220)
+    citations = [
+        Citation(
+            document_id="doc-1",
+            document_name="spec.pdf",
+            version=1,
+            page=3,
+            excerpt="长文本" * 120,
+            confidence=0.9,
+        )
+    ]
+    formatted = _format_tool_outcome(citations)
+    assert formatted.startswith("[1] spec.pdf · 第 3 页\n")
+    assert '"document_id"' not in formatted
+    assert len(formatted) <= 220
