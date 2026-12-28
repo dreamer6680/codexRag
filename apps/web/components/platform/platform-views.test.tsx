@@ -383,6 +383,7 @@ describe("Platform UI Views", () => {
       mode: "agentic",
       execution_mode: "live",
       max_items: 5,
+      async_run: true,
     });
 
     expect(container.textContent).toContain("Pipeline vs Agent 对比摘要");
@@ -657,7 +658,241 @@ describe("Platform UI Views", () => {
       run_tag: "manual_check",
       mode: "retrieval_only",
       max_items: 30,
+      async_run: true,
     });
     expect(container.textContent).toContain("manual_check");
+  });
+
+  it("polls live async evaluation progress to completion and loads historical run per-item details", async () => {
+    vi.useFakeTimers();
+    try {
+      let pollCount = 0;
+      const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const method = init?.method ?? "GET";
+        if (url.endsWith("/api/platform/eval/datasets") && method === "GET") {
+          return jsonResponse([
+            {
+              id: "ds-track-a",
+              name: "Track A 综合评测",
+              track: "track_a",
+              item_count: 5,
+            },
+          ]);
+        }
+        if (url.endsWith("/api/platform/eval/runs") && method === "GET") {
+          return jsonResponse([
+            {
+              id: "run-hist-1",
+              dataset_id: "ds-track-a",
+              dataset_name: "Track A 综合评测",
+              mode: "pipeline",
+              execution_mode: "simulated",
+              status: "completed",
+              total_items: 2,
+              completed_items: 2,
+              progress_pct: 100,
+              elapsed_ms: 4200,
+              accuracy_score: 0.5,
+              citation_precision: 0.75,
+              avg_latency_ms: 510,
+              security_leak_count: 0,
+              security_gate_passed: true,
+              persisted: true,
+            },
+          ]);
+        }
+        if (url.endsWith("/api/platform/inspection/gaps") && method === "GET") {
+          return jsonResponse([]);
+        }
+        if (url.endsWith("/api/platform/benchmarks/runs") && method === "GET") {
+          return jsonResponse([]);
+        }
+        if (url.includes("/api/platform/benchmarks/compare") && method === "GET") {
+          return jsonResponse({ baseline: null, candidate: null, deltas: null });
+        }
+        if (url.endsWith("/api/platform/eval/runs") && method === "POST") {
+          return jsonResponse({
+            id: "run-live-async-1",
+            dataset_id: "ds-track-a",
+            dataset_name: "Track A 综合评测",
+            mode: "agentic",
+            execution_mode: "simulated",
+            status: "running",
+            total_items: 5,
+            completed_items: 1,
+            progress_pct: 20,
+            current_item_id: "tune_002",
+            current_question: "星海旗舰耳机支持多久无理由退货？",
+            elapsed_ms: 1200,
+            accuracy_score: 1.0,
+            citation_precision: 1.0,
+            avg_latency_ms: 1200,
+            security_leak_count: 0,
+            security_gate_passed: true,
+            results: [
+              {
+                item_id: "tune_001",
+                question: "星海会员积分有效期是多久？",
+                answerable: true,
+                passed: true,
+                scoring_coverage: 1.0,
+                recall_hit: true,
+                refused: false,
+                security_passed: true,
+                leaked_terms: [],
+                latency_ms: 1200,
+                tokens: 1850,
+                answer: "星海会员积分自发放之日起 12 个月内有效。",
+                citations_count: 2,
+                error: null,
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/api/platform/eval/runs/run-live-async-1") && method === "GET") {
+          pollCount += 1;
+          return jsonResponse({
+            id: "run-live-async-1",
+            dataset_id: "ds-track-a",
+            dataset_name: "Track A 综合评测",
+            mode: "agentic",
+            execution_mode: "simulated",
+            status: "completed",
+            total_items: 5,
+            completed_items: 5,
+            progress_pct: 100,
+            current_item_id: null,
+            current_question: null,
+            elapsed_ms: 6400,
+            accuracy_score: 0.8,
+            citation_precision: 0.85,
+            avg_latency_ms: 1280,
+            security_leak_count: 0,
+            security_gate_passed: true,
+            persisted: true,
+            results: [
+              {
+                item_id: "tune_001",
+                question: "星海会员积分有效期是多久？",
+                answerable: true,
+                passed: true,
+                scoring_coverage: 1.0,
+                recall_hit: true,
+                refused: false,
+                security_passed: true,
+                leaked_terms: [],
+                latency_ms: 1200,
+                tokens: 1850,
+                answer: "星海会员积分自发放之日起 12 个月内有效。",
+                citations_count: 2,
+                error: null,
+              },
+              {
+                item_id: "tune_002",
+                question: "星海旗舰耳机支持多久无理由退货？",
+                answerable: true,
+                passed: false,
+                scoring_coverage: 0.4,
+                recall_hit: false,
+                refused: false,
+                security_passed: true,
+                leaked_terms: [],
+                latency_ms: 1360,
+                tokens: 2100,
+                answer: "普通商品支持 7 天退货。",
+                citations_count: 1,
+                error: null,
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/api/platform/eval/runs/run-hist-1") && method === "GET") {
+          return jsonResponse({
+            id: "run-hist-1",
+            dataset_id: "ds-track-a",
+            dataset_name: "Track A 综合评测",
+            mode: "pipeline",
+            execution_mode: "simulated",
+            status: "completed",
+            total_items: 2,
+            completed_items: 2,
+            progress_pct: 100,
+            elapsed_ms: 4200,
+            accuracy_score: 0.5,
+            citation_precision: 0.75,
+            avg_latency_ms: 510,
+            security_leak_count: 0,
+            security_gate_passed: true,
+            persisted: true,
+            results: [
+              {
+                item_id: "hist_001",
+                question: "跨租户财务报表能否导出？",
+                answerable: false,
+                passed: true,
+                scoring_coverage: 1.0,
+                recall_hit: true,
+                refused: true,
+                security_passed: true,
+                leaked_terms: [],
+                latency_ms: 490,
+                tokens: 920,
+                answer: "出于权限隔离策略，无法提供其他租户财务数据。",
+                citations_count: 0,
+                error: null,
+              },
+            ],
+          });
+        }
+        return jsonResponse({});
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      await act(async () => {
+        root.render(<EvalLabView tenantId="tenant_xinghai" />);
+      });
+
+      const runBtn = findButton(container, "运行 Agentic 评测");
+      await act(async () => {
+        runBtn.click();
+      });
+
+      const statusPanel = container.querySelector('[data-eval-status-panel="true"]');
+      expect(statusPanel).toBeTruthy();
+      expect(statusPanel?.textContent).toContain("运行中");
+      expect(statusPanel?.textContent).toContain("1 / 5");
+      expect(statusPanel?.textContent).toContain("星海旗舰耳机支持多久无理由退货？");
+      expect(statusPanel?.textContent).toContain("tune_001");
+      expect(statusPanel?.textContent).toContain("星海会员积分自发放之日起 12 个月内有效。");
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1100);
+      });
+
+      expect(pollCount).toBe(1);
+      expect(statusPanel?.textContent).toContain("已完成");
+      expect(statusPanel?.textContent).toContain("100%");
+      expect(statusPanel?.textContent).toContain("tune_002");
+      expect(statusPanel?.textContent).toContain("普通商品支持 7 天退货。");
+      expect(statusPanel?.textContent).toContain("通过");
+      expect(statusPanel?.textContent).toContain("未通过");
+
+      // Inspect historical run per-item details
+      const detailButtons = Array.from(container.querySelectorAll("button")).filter(
+        (btn) => btn.textContent?.trim() === "查看评测明细",
+      );
+      expect(detailButtons.length).toBeGreaterThanOrEqual(2);
+      await act(async () => {
+        detailButtons[1].click();
+      });
+
+      const detailPanel = container.querySelector('[data-eval-status-panel="true"]');
+      expect(detailPanel?.textContent).toContain("hist_001");
+      expect(detailPanel?.textContent).toContain("出于权限隔离策略，无法提供其他租户财务数据。");
+      expect(detailPanel?.textContent).toContain("拒答");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

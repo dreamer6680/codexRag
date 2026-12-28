@@ -181,6 +181,23 @@ export interface EvalDatasetDetail extends EvalDatasetSummary {
   items: EvalItem[];
 }
 
+export interface EvalRunItemResult {
+  item_id: string;
+  question: string;
+  answerable: boolean;
+  passed: boolean;
+  scoring_coverage: number;
+  recall_hit: boolean;
+  refused: boolean;
+  security_passed: boolean;
+  leaked_terms: string[];
+  latency_ms: number;
+  tokens: number;
+  answer: string;
+  citations_count: number;
+  error: string | null;
+}
+
 export interface EvalRunRecord {
   id: string;
   dataset_id: string;
@@ -188,13 +205,23 @@ export interface EvalRunRecord {
   mode: "pipeline" | "agentic" | "agent";
   execution_mode?: "simulated" | "live";
   persisted?: boolean;
+  status?: "pending" | "running" | "completed" | "failed";
+  total_items?: number;
+  completed_items?: number;
+  progress_pct?: number;
+  current_item_id?: string | null;
+  current_question?: string | null;
+  elapsed_ms?: number;
+  error?: string | null;
   accuracy_score: number;
+  accuracy?: number;
   citation_precision?: number;
   avg_latency_ms?: number;
   security_leak_count: number;
   security_gate_passed: boolean;
   leak_count?: number;
   safety_gate_passed?: boolean;
+  results?: EvalRunItemResult[];
   created_at?: string;
 }
 
@@ -205,6 +232,7 @@ export interface CreateEvalRunPayload {
   max_items?: number;
   split?: "dev" | "holdout" | "all";
   agent_id?: string;
+  async_run?: boolean;
 }
 
 export type InspectionRootCause =
@@ -235,6 +263,14 @@ export interface BenchmarkRunRecord {
   dataset_id: string;
   git_sha: string;
   sample_size: number;
+  status?: "pending" | "running" | "completed" | "failed";
+  total_items?: number;
+  completed_items?: number;
+  progress_pct?: number;
+  current_item_id?: string | null;
+  current_question?: string | null;
+  elapsed_ms?: number;
+  error?: string | null;
   avg_retrieval_ms: number;
   p95_retrieval_ms: number;
   avg_rerank_ms: number;
@@ -252,6 +288,7 @@ export interface BenchmarkRunRecord {
   cache_hit_rate: number;
   leak_rate: number;
   config_snapshot: Record<string, unknown>;
+  cases?: BenchmarkCaseResult[];
   created_at: string;
 }
 
@@ -304,6 +341,7 @@ export interface ExecuteBenchmarkPayload {
   mode?: BenchmarkMode;
   dataset_id?: string;
   max_items?: number;
+  async_run?: boolean;
 }
 
 export interface PlatformRequestOptions {
@@ -632,6 +670,17 @@ export const createEvalRun = runEvaluation;
 
 export function listEvalRuns(options?: PlatformRequestOptions): Promise<EvalRunRecord[]> {
   return platformFetch<EvalRunRecord[]>("eval/runs", { method: "GET" }, options);
+}
+
+export function getEvalRun(
+  runId: string,
+  opts?: PlatformRequestOptions,
+): Promise<EvalRunRecord> {
+  return platformFetch<EvalRunRecord>(
+    `eval/runs/${encodeURIComponent(runId)}`,
+    { method: "GET" },
+    opts,
+  );
 }
 
 export function runInspectionScan(
