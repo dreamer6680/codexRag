@@ -3,19 +3,37 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import inspect
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import threading
+import time
 from typing import Any, Awaitable
 from uuid import UUID
 
 from langchain_core.prompts import ChatPromptTemplate
+from qdrant_client import QdrantClient
 
-from .document_catalog import DocumentCatalog
+from .document_catalog import DocumentCatalog, _uses_default_connect, scope_cache_generation
+from .evidence import EvidencePolicy
 from .models import Citation
 from .ollama import OllamaClient
-from .reranker import HybridReranker, citation_key, fuse_rrf
+from .reranker import HybridReranker, citation_key, fuse_rrf, prune_reranked_citations
 from .settings import settings
-from .vector_store import VectorStore
+from .vector_store import VectorStore, vector_cache_generation
+
+_RETRIEVAL_CACHE_TTL_SECONDS = 120.0
+_RETRIEVAL_CACHE_MAX_SIZE = 256
+_RETRIEVAL_CACHE_LOCK = threading.RLock()
+_RETRIEVAL_CACHE: OrderedDict[
+    tuple[Any, ...], tuple[float, tuple[Citation, ...], "RetrievalReport"]
+] = OrderedDict()
+
+
+def clear_retrieval_cache() -> None:
+    """Clear the tenant-safe short-TTL retrieval result cache."""
+    with _RETRIEVAL_CACHE_LOCK:
+        _RETRIEVAL_CACHE.clear()
 
 EXPAND_PROMPT = ChatPromptTemplate.from_messages([
     ("system", "你是检索查询改写器。"),
@@ -47,6 +65,7 @@ class RetrievalReport:
     rerank_model: str | None = None
     rerank_duration_ms: int = 0
     rerank_fallback: str | None = None
+    cache_hit: bool = False
 
 
 def _channel_label(channel_name: str) -> str:
@@ -71,10 +90,13 @@ def format_retrieval_summary(report: RetrievalReport | None) -> str:
         rerank_text = f"{report.rerank_strategy} ({report.rerank_duration_ms} ms)"
     if report.rerank_fallback:
         rerank_text += " [已降级]"
-    return (
+    summary = (
         f"策略 {report.strategy} · 召回 {recall_text} · "
         f"RRF 融合 {report.fused_candidates} 条 · 重排 {rerank_text}"
     )
+    if report.cache_hit:
+        summary += " [缓存命中]"
+    return summary
 
 
 def _supports_kwarg(fn: Any, name: str) -> bool:
@@ -115,6 +137,59 @@ class MultiStrategyRetriever:
         doc = (await self.llm.chat(model, messages[0].content, messages[1].content)).strip()
         return [doc] if doc else []
 
+    def _can_use_retrieval_cache(self) -> bool:
+        return (
+            type(self.store) is VectorStore
+            and isinstance(getattr(self.store, "client", None), QdrantClient)
+            and type(self.catalog) is DocumentCatalog
+            and _uses_default_connect(self.catalog, DocumentCatalog._connect)
+            and type(self.reranker) is HybridReranker
+        )
+
+    @staticmethod
+    def _retrieval_cache_key(
+        question: str,
+        selected: str,
+        owner_id: UUID,
+        document_ids: list[str] | None,
+        knowledge_base_ids: list[str] | None,
+        tenant_context: Any | None,
+    ) -> tuple[Any, ...]:
+        normalized_q = " ".join(question.strip().split())
+        doc_key = tuple(sorted(str(item) for item in (document_ids or ())))
+        kb_key = tuple(sorted(str(item) for item in (knowledge_base_ids or ())))
+        if tenant_context is None:
+            tenant_key: tuple[Any, ...] = ("", "", "", ())
+        else:
+            depts = tuple(
+                sorted(
+                    str(item).strip()
+                    for item in (tenant_context.department_ids or ())
+                    if item is not None and str(item).strip()
+                )
+            )
+            tenant_key = (
+                str(tenant_context.tenant_id),
+                str(tenant_context.user_id),
+                str(tenant_context.role or ""),
+                depts,
+            )
+        return (
+            normalized_q,
+            selected,
+            str(owner_id),
+            tenant_key,
+            doc_key,
+            kb_key,
+            scope_cache_generation(),
+            vector_cache_generation(),
+            settings.qdrant_url,
+            settings.postgres_dsn,
+            settings.retrieval_top_k,
+            settings.retrieval_max_evidence,
+            settings.retrieval_enable_query_expansion,
+        )
+
     async def retrieve(
         self,
         question: str,
@@ -125,6 +200,33 @@ class MultiStrategyRetriever:
         *,
         tenant_context: Any | None = None,
     ) -> list[Citation]:
+        selected = (strategy or settings.retrieval_strategy or "hybrid").lower()
+        use_cache = self._can_use_retrieval_cache()
+        cache_key: tuple[Any, ...] | None = None
+        if use_cache:
+            cache_key = self._retrieval_cache_key(
+                question,
+                selected,
+                owner_id,
+                document_ids,
+                knowledge_base_ids,
+                tenant_context,
+            )
+            now = time.monotonic()
+            with _RETRIEVAL_CACHE_LOCK:
+                entry = _RETRIEVAL_CACHE.get(cache_key)
+                if entry is not None:
+                    expires_at, cached_citations, cached_report = entry
+                    if expires_at > now:
+                        _RETRIEVAL_CACHE.move_to_end(cache_key)
+                        self.last_report = replace(
+                            cached_report,
+                            rerank_duration_ms=0,
+                            cache_hit=True,
+                        )
+                        return [item.model_copy() for item in cached_citations]
+                    _RETRIEVAL_CACHE.pop(cache_key, None)
+
         try:
             if tenant_context is not None and _supports_kwarg(
                 self.catalog.ready_document_scopes, "tenant_context"
@@ -142,22 +244,27 @@ class MultiStrategyRetriever:
         except Exception as exc:
             raise CatalogUnavailableError("document catalog unavailable") from exc
 
-        selected = (strategy or settings.retrieval_strategy or "hybrid").lower()
         supports_keyword = hasattr(self.store, "keyword_search")
         expanded_queries: list[str] = []
 
-        vector_kwargs = (
-            {"tenant_context": tenant_context}
-            if tenant_context is not None and _supports_kwarg(self.store.search, "tenant_context")
-            else {}
-        )
-        keyword_kwargs = (
-            {"tenant_context": tenant_context}
-            if supports_keyword
+        vector_kwargs: dict[str, Any] = {}
+        if tenant_context is not None and _supports_kwarg(self.store.search, "tenant_context"):
+            vector_kwargs["tenant_context"] = tenant_context
+
+        keyword_kwargs: dict[str, Any] = {}
+        if (
+            supports_keyword
             and tenant_context is not None
             and _supports_kwarg(self.store.keyword_search, "tenant_context")
-            else {}
-        )
+        ):
+            keyword_kwargs["tenant_context"] = tenant_context
+
+        if selected not in ("vector", "keyword"):
+            recall_limit = max(settings.retrieval_top_k, 16)
+            if _supports_kwarg(self.store.search, "limit"):
+                vector_kwargs["limit"] = recall_limit
+            if supports_keyword and _supports_kwarg(self.store.keyword_search, "limit"):
+                keyword_kwargs["limit"] = recall_limit
 
         route_specs: list[tuple[str, float, Awaitable[list[Citation]]]] = []
         vector_weight = settings.retrieval_vector_weight
@@ -248,7 +355,35 @@ class MultiStrategyRetriever:
             fused,
             top_k=settings.retrieval_top_k,
         )
-        self.last_report = RetrievalReport(
+        citations = prune_reranked_citations(
+            rerank_outcome.citations,
+            top_k=settings.retrieval_top_k,
+            max_evidence=settings.retrieval_max_evidence,
+            min_evidence_score=settings.retrieval_min_evidence_score,
+            min_keep=2,
+        )
+        if len(citations) > 1:
+            top_score = citations[0].confidence
+            if top_score >= 0.78 and citations[1].confidence < top_score - 0.18:
+                citations = citations[:1]
+            elif top_score >= 0.68 and citations[1].confidence < settings.retrieval_min_evidence_score:
+                citations = [
+                    citations[0],
+                    *(c for c in citations[1:] if c.confidence >= settings.retrieval_min_evidence_score),
+                ]
+
+        if citations and EvidencePolicy.is_out_of_scope(
+            citations,
+            question,
+            context_citations=[item.citation for item in fused],
+        ):
+            capped_floor = min(0.45, max(0.0, settings.retrieval_min_evidence_score - 0.07))
+            citations = [
+                item.model_copy(update={"confidence": min(item.confidence, capped_floor)})
+                for item in citations
+            ]
+
+        report = RetrievalReport(
             strategy=selected,
             channels={name: len(items) for name, items in channel_results.items()},
             expanded_queries=expanded_queries,
@@ -257,8 +392,20 @@ class MultiStrategyRetriever:
             rerank_model=rerank_outcome.model,
             rerank_duration_ms=rerank_outcome.duration_ms,
             rerank_fallback=rerank_outcome.fallback_reason,
+            cache_hit=False,
         )
-        return rerank_outcome.citations
+        self.last_report = report
+
+        if use_cache and cache_key is not None:
+            expires_at = time.monotonic() + _RETRIEVAL_CACHE_TTL_SECONDS
+            cached_tuple = tuple(item.model_copy() for item in citations)
+            with _RETRIEVAL_CACHE_LOCK:
+                _RETRIEVAL_CACHE[cache_key] = (expires_at, cached_tuple, report)
+                _RETRIEVAL_CACHE.move_to_end(cache_key)
+                while len(_RETRIEVAL_CACHE) > _RETRIEVAL_CACHE_MAX_SIZE:
+                    _RETRIEVAL_CACHE.popitem(last=False)
+
+        return citations
 
 
 __all__ = [
@@ -268,5 +415,6 @@ __all__ = [
     "MultiStrategyRetriever",
     "RetrievalReport",
     "citation_key",
+    "clear_retrieval_cache",
     "format_retrieval_summary",
 ]

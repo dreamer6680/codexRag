@@ -1,6 +1,9 @@
 """Owner- and tenant-scoped Postgres document catalog for parsed artifact metadata."""
+from collections import OrderedDict
 from collections.abc import Iterable
 from pathlib import Path
+import threading
+import time
 from typing import Any
 from uuid import UUID
 
@@ -11,6 +14,32 @@ from .settings import settings
 
 _MIGRATED_DSNS: set[str] = set()
 VALID_DOCUMENT_VISIBILITIES: frozenset[str] = frozenset({"private", "department", "tenant"})
+
+_SCOPE_CACHE_TTL_SECONDS = 15.0
+_SCOPE_CACHE_MAX_SIZE = 256
+_SCOPE_CACHE_LOCK = threading.RLock()
+_SCOPE_CACHE: OrderedDict[tuple[Any, ...], tuple[float, tuple[tuple[str, int], ...]]] = OrderedDict()
+_SCOPE_CACHE_GENERATION = 0
+
+
+def clear_scope_cache() -> None:
+    """Invalidate cached `ready_document_scopes` results and bump generation."""
+    global _SCOPE_CACHE_GENERATION
+    with _SCOPE_CACHE_LOCK:
+        _SCOPE_CACHE.clear()
+        _SCOPE_CACHE_GENERATION += 1
+
+
+def scope_cache_generation() -> int:
+    with _SCOPE_CACHE_LOCK:
+        return _SCOPE_CACHE_GENERATION
+
+
+def _uses_default_connect(catalog_obj: Any, default_connect: Any) -> bool:
+    return (
+        getattr(type(catalog_obj), "_connect", None) is default_connect
+        and "_connect" not in getattr(catalog_obj, "__dict__", {})
+    )
 
 
 def _normalize_uuid_list(values: Iterable[UUID | str] | None) -> list[UUID]:
@@ -86,6 +115,7 @@ def is_document_visible_to(
 
 def reset_schema_cache() -> None:
     _MIGRATED_DSNS.clear()
+    clear_scope_cache()
 
 
 def apply_migrations(conn) -> None:
@@ -96,7 +126,7 @@ def apply_migrations(conn) -> None:
 
 def ensure_schema_once(catalog_obj, default_connect) -> None:
     """Run idempotent SQL migrations once per DSN unless `_connect` is stubbed."""
-    uses_default_connect = getattr(type(catalog_obj), "_connect", None) is default_connect and "_connect" not in getattr(catalog_obj, "__dict__", {})
+    uses_default_connect = _uses_default_connect(catalog_obj, default_connect)
     dsn = settings.postgres_dsn
     if uses_default_connect and dsn in _MIGRATED_DSNS:
         return
@@ -188,6 +218,7 @@ class DocumentCatalog:
                 """,
                 self._record_values(record, owner_id),
             )
+        clear_scope_cache()
 
     def reserve_index_version(
         self,
@@ -292,6 +323,7 @@ class DocumentCatalog:
                 """,
                 (record.document_id, owner_id, record.version),
             )
+        clear_scope_cache()
         return True
 
     def mark_index_failed(self, owner_id: UUID, document_id: str, version: int) -> None:
@@ -322,6 +354,47 @@ class DocumentCatalog:
         `document_ids`, so a selected document outside the granted bases can never
         be retrieved.
         """
+        can_cache = _uses_default_connect(self, DocumentCatalog._connect)
+        cache_key: tuple[Any, ...] | None = None
+        if can_cache:
+            if tenant_context is None:
+                cache_key = (
+                    settings.postgres_dsn,
+                    str(owner_id),
+                    "",
+                    "",
+                    "",
+                    (),
+                    tuple(sorted(str(item) for item in (document_ids or ()))),
+                    tuple(sorted(str(item) for item in (knowledge_base_ids or ()))),
+                )
+            else:
+                cache_key = (
+                    settings.postgres_dsn,
+                    str(owner_id),
+                    str(tenant_context.tenant_id),
+                    str(tenant_context.user_id),
+                    str(tenant_context.role or ""),
+                    tuple(
+                        sorted(
+                            str(item).strip()
+                            for item in (tenant_context.department_ids or ())
+                            if item is not None and str(item).strip()
+                        )
+                    ),
+                    tuple(sorted(str(item) for item in (document_ids or ()))),
+                    tuple(sorted(str(item) for item in (knowledge_base_ids or ()))),
+                )
+            now = time.monotonic()
+            with _SCOPE_CACHE_LOCK:
+                entry = _SCOPE_CACHE.get(cache_key)
+                if entry is not None:
+                    expires_at, scopes = entry
+                    if expires_at > now:
+                        _SCOPE_CACHE.move_to_end(cache_key)
+                        return list(scopes)
+                    _SCOPE_CACHE.pop(cache_key, None)
+
         self.ensure_schema()
         if tenant_context is None:
             params: list[object] = [owner_id]
@@ -345,49 +418,58 @@ class DocumentCatalog:
                     """,
                     tuple(params),
                 ).fetchall()
-            return [(row["document_id"], row["version"]) for row in rows]
+            result = [(row["document_id"], row["version"]) for row in rows]
+        else:
+            params = [tenant_context.tenant_id, tenant_context.user_id]
+            visibility_sql = ""
+            if tenant_context.role not in ("platform_admin", "tenant_admin"):
+                visibility_sql = (
+                    " AND (owner_id = %s OR COALESCE(visibility, 'private') = 'tenant'"
+                    " OR (COALESCE(visibility, 'private') = 'department'"
+                    " AND COALESCE(allowed_department_ids, '{}') && %s::uuid[]))"
+                )
+                params.extend([tenant_context.user_id, list(tenant_context.department_ids)])
+            selected = ""
+            if document_ids:
+                selected += " AND document_id = ANY(%s)"
+                params.append(document_ids)
+            if knowledge_base_ids:
+                selected += " AND knowledge_base_id = ANY(%s)"
+                params.append([UUID(str(item)) for item in knowledge_base_ids])
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT document_id, version, owner_id,
+                           tenant_id::text AS tenant_id,
+                           COALESCE(visibility, 'private') AS visibility,
+                           COALESCE(allowed_department_ids, '{{}}') AS allowed_department_ids
+                    FROM rag_documents
+                    WHERE (tenant_id = %s OR (tenant_id IS NULL AND owner_id = %s))
+                      AND status = 'ready'{visibility_sql}{selected}
+                    ORDER BY updated_at DESC
+                    """,
+                    tuple(params),
+                ).fetchall()
+            result = [
+                (row["document_id"], row["version"])
+                for row in rows
+                if is_document_visible_to(
+                    row,
+                    user_id=tenant_context.user_id,
+                    tenant_id=tenant_context.tenant_id,
+                    role=tenant_context.role,
+                    department_ids=tenant_context.department_ids,
+                )
+            ]
 
-        params = [tenant_context.tenant_id, tenant_context.user_id]
-        visibility_sql = ""
-        if tenant_context.role not in ("platform_admin", "tenant_admin"):
-            visibility_sql = (
-                " AND (owner_id = %s OR COALESCE(visibility, 'private') = 'tenant'"
-                " OR (COALESCE(visibility, 'private') = 'department'"
-                " AND COALESCE(allowed_department_ids, '{}') && %s::uuid[]))"
-            )
-            params.extend([tenant_context.user_id, list(tenant_context.department_ids)])
-        selected = ""
-        if document_ids:
-            selected += " AND document_id = ANY(%s)"
-            params.append(document_ids)
-        if knowledge_base_ids:
-            selected += " AND knowledge_base_id = ANY(%s)"
-            params.append([UUID(str(item)) for item in knowledge_base_ids])
-        with self._connect() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT document_id, version, owner_id,
-                       tenant_id::text AS tenant_id,
-                       COALESCE(visibility, 'private') AS visibility,
-                       COALESCE(allowed_department_ids, '{{}}') AS allowed_department_ids
-                FROM rag_documents
-                WHERE (tenant_id = %s OR (tenant_id IS NULL AND owner_id = %s))
-                  AND status = 'ready'{visibility_sql}{selected}
-                ORDER BY updated_at DESC
-                """,
-                tuple(params),
-            ).fetchall()
-        return [
-            (row["document_id"], row["version"])
-            for row in rows
-            if is_document_visible_to(
-                row,
-                user_id=tenant_context.user_id,
-                tenant_id=tenant_context.tenant_id,
-                role=tenant_context.role,
-                department_ids=tenant_context.department_ids,
-            )
-        ]
+        if can_cache and cache_key is not None:
+            expires_at = time.monotonic() + _SCOPE_CACHE_TTL_SECONDS
+            with _SCOPE_CACHE_LOCK:
+                _SCOPE_CACHE[cache_key] = (expires_at, tuple(result))
+                _SCOPE_CACHE.move_to_end(cache_key)
+                while len(_SCOPE_CACHE) > _SCOPE_CACHE_MAX_SIZE:
+                    _SCOPE_CACHE.popitem(last=False)
+        return result
 
     def list_documents(
         self,
@@ -576,6 +658,8 @@ class DocumentCatalog:
                     """,
                     (kb_uuid, document_id, owner_id),
                 ).fetchone()
+        if updated:
+            clear_scope_cache()
         return self.get(document_id, owner_id, tenant_context=tenant_context) if updated else None
 
     def update_document_access(
@@ -644,6 +728,8 @@ class DocumentCatalog:
                 """,
                 tuple(params),
             ).fetchone()
+        if updated:
+            clear_scope_cache()
         return self.get(document_id, owner_id, tenant_context=tenant_context) if updated else None
 
     def ensure_default_knowledge_base(self, owner_id: UUID) -> str:

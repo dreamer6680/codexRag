@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+import hashlib
+import threading
 import time
 from typing import Any, Literal
+from weakref import WeakKeyDictionary
 
 import httpx
 
@@ -14,6 +19,60 @@ from .keyword_search import exact_phrase_ratio, tokenize
 from .model_catalog import ModelCatalog
 from .model_ref import ModelRef
 from .models import Citation
+
+_RERANK_CACHE_MAX_SIZE = 256
+_RERANK_CACHE_TTL_SECONDS = 300.0
+_RERANK_CACHE_LOCK = threading.RLock()
+_RERANK_CACHE: OrderedDict[tuple[Any, ...], tuple[float, tuple[tuple[int, float], ...]]] = OrderedDict()
+
+_SHARED_HTTP_CLIENTS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[float, httpx.AsyncClient]] = (
+    WeakKeyDictionary()
+)
+
+
+def clear_rerank_cache() -> None:
+    """Clear the process-wide model rerank score cache."""
+    with _RERANK_CACHE_LOCK:
+        _RERANK_CACHE.clear()
+
+
+def _get_shared_rerank_client(timeout: float) -> httpx.AsyncClient:
+    loop = asyncio.get_running_loop()
+    by_timeout = _SHARED_HTTP_CLIENTS.get(loop)
+    if by_timeout is None:
+        by_timeout = {}
+        _SHARED_HTTP_CLIENTS[loop] = by_timeout
+    client = by_timeout.get(timeout)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(timeout=timeout)
+        by_timeout[timeout] = client
+    return client
+
+
+def prune_reranked_citations(
+    citations: list[Citation],
+    *,
+    top_k: int,
+    max_evidence: int | None = None,
+    min_evidence_score: float = 0.52,
+    dropoff_margin: float = 0.14,
+    floor: float = 0.50,
+    min_keep: int = 2,
+) -> list[Citation]:
+    """Prune low-signal noise tail beyond `min_keep` using relative dropoff from top score."""
+    if not citations or top_k <= 0:
+        return []
+    cap = min(top_k, max_evidence) if max_evidence is not None and max_evidence > 0 else top_k
+    capped = citations[:cap]
+    top_score = capped[0].confidence
+    if top_score < min_evidence_score:
+        return capped
+    cutoff = max(floor, top_score - dropoff_margin)
+    kept: list[Citation] = []
+    for idx, item in enumerate(capped):
+        if idx < min_keep or item.confidence >= cutoff:
+            kept.append(item)
+    return kept
 
 
 def citation_key(citation: Citation) -> tuple[str, int, int | None, str | None, str]:
@@ -182,17 +241,59 @@ class HybridReranker:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
+        documents = [candidate.citation.excerpt for candidate in candidates]
+        top_n = min(top_k, len(candidates))
+        use_shared = self._client_factory is httpx.AsyncClient
+        cache_key: tuple[Any, ...] | None = None
+        if use_shared:
+            excerpt_hashes = tuple(
+                hashlib.blake2b(doc.encode("utf-8"), digest_size=8).digest()
+                for doc in documents
+            )
+            cache_key = (
+                ref.provider,
+                endpoint,
+                ref.model_id,
+                " ".join(query.strip().split()),
+                excerpt_hashes,
+                top_n,
+            )
+            now = time.monotonic()
+            with _RERANK_CACHE_LOCK:
+                entry = _RERANK_CACHE.get(cache_key)
+                if entry is not None:
+                    expires_at, cached_pairs = entry
+                    if expires_at > now:
+                        _RERANK_CACHE.move_to_end(cache_key)
+                        return list(cached_pairs)
+                    _RERANK_CACHE.pop(cache_key, None)
+
         payload = {
             "model": ref.model_id,
             "query": query,
-            "documents": [candidate.citation.excerpt for candidate in candidates],
-            "top_n": min(top_k, len(candidates)),
+            "documents": documents,
+            "top_n": top_n,
         }
-        async with self._client_factory(timeout=self._timeout) as client:
+        if use_shared:
+            client = _get_shared_rerank_client(self._timeout)
             response = await client.post(endpoint, headers=headers, json=payload)
             response.raise_for_status()
             data = response.json()
-        return _parse_rerank_scores(data, len(candidates))
+        else:
+            async with self._client_factory(timeout=self._timeout) as client:
+                response = await client.post(endpoint, headers=headers, json=payload)
+                response.raise_for_status()
+                data = response.json()
+
+        parsed = _parse_rerank_scores(data, len(candidates))
+        if use_shared and cache_key is not None:
+            expires_at = time.monotonic() + _RERANK_CACHE_TTL_SECONDS
+            with _RERANK_CACHE_LOCK:
+                _RERANK_CACHE[cache_key] = (expires_at, tuple(parsed))
+                _RERANK_CACHE.move_to_end(cache_key)
+                while len(_RERANK_CACHE) > _RERANK_CACHE_MAX_SIZE:
+                    _RERANK_CACHE.popitem(last=False)
+        return parsed
 
     def _local_hybrid_rerank(
         self,
@@ -220,8 +321,13 @@ class HybridReranker:
                 else:
                     confidence = min(best + 0.03 * lexical, 0.519)
             else:
-                consensus_bonus = 0.06 if multi_source else 0.0
-                rank_bonus = (0.04 if multi_source else 0.02) * rrf_norm
+                # Only grant multi-source consensus boost when lexical evidence is non-trivial,
+                # avoiding inflating moderate false cosine matches past the refusal guard.
+                strong_multi_source = multi_source and lexical >= 0.22
+                consensus_bonus = 0.06 if strong_multi_source else 0.0
+                rank_bonus = (
+                    0.04 if strong_multi_source else (0.02 if lexical >= 0.22 else 0.005)
+                ) * rrf_norm
                 lexical_bonus = 0.08 * lexical
                 confidence = best + consensus_bonus + rank_bonus + lexical_bonus
 
@@ -230,8 +336,13 @@ class HybridReranker:
             scored.append((confidence, candidate.rrf_score, best, updated))
 
         scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        pruned = prune_reranked_citations(
+            [item[3] for item in scored[:top_k]],
+            top_k=top_k,
+            min_keep=2,
+        )
         return RerankOutcome(
-            citations=[item[3] for item in scored[:top_k]],
+            citations=pruned,
             strategy="hybrid_lexical",
             model=None,
             duration_ms=duration_ms,
@@ -276,8 +387,13 @@ class HybridReranker:
                     )
                 )
             blended_items.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            pruned = prune_reranked_citations(
+                [item[2] for item in blended_items[:top_k]],
+                top_k=top_k,
+                min_keep=2,
+            )
             return RerankOutcome(
-                citations=[item[2] for item in blended_items[:top_k]],
+                citations=pruned,
                 strategy="model_rerank",
                 model=ref.model_id,
                 duration_ms=elapsed_ms(),

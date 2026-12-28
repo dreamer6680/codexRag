@@ -1,3 +1,7 @@
+import asyncio
+from collections import OrderedDict
+import threading
+import time
 from typing import Any
 from uuid import uuid5, NAMESPACE_URL
 from uuid import UUID
@@ -6,12 +10,49 @@ from qdrant_client.http.models import Distance, FieldCondition, Filter, MatchAny
 from .document_catalog import is_document_visible_to
 from .models import Citation, DocumentChunkDetail, IndexRequest
 from .embeddings import BaseEmbedding, OllamaEmbedding
-from .keyword_search import KeywordDoc, bm25_search
+from .keyword_search import (
+    KeywordDoc,
+    PreparedBM25Index,
+    bm25_search_prepared,
+    prepare_bm25_index,
+)
 from .settings import settings
 
 COLLECTION = "document_chunks"
 MAX_KEYWORD_SCROLL_CHUNKS = 5000
 KEYWORD_SCROLL_PAGE_SIZE = 500
+
+_SHARED_QDRANT_LOCK = threading.RLock()
+_SHARED_QDRANT_CLIENTS: dict[str, QdrantClient] = {}
+
+_BM25_CACHE_TTL_SECONDS = 60.0
+_BM25_CACHE_MAX_SIZE = 64
+_BM25_CACHE_LOCK = threading.RLock()
+_BM25_CORPUS_CACHE: OrderedDict[tuple[Any, ...], tuple[float, PreparedBM25Index]] = OrderedDict()
+_VECTOR_CACHE_GENERATION = 0
+
+
+def _get_shared_qdrant_client(url: str) -> QdrantClient:
+    normalized = str(url).strip()
+    with _SHARED_QDRANT_LOCK:
+        client = _SHARED_QDRANT_CLIENTS.get(normalized)
+        if client is None:
+            client = QdrantClient(url=normalized)
+            _SHARED_QDRANT_CLIENTS[normalized] = client
+        return client
+
+
+def clear_vector_caches() -> None:
+    """Clear the pre-tokenized BM25 corpus cache and bump mutation generation."""
+    global _VECTOR_CACHE_GENERATION
+    with _BM25_CACHE_LOCK:
+        _BM25_CORPUS_CACHE.clear()
+        _VECTOR_CACHE_GENERATION += 1
+
+
+def vector_cache_generation() -> int:
+    with _BM25_CACHE_LOCK:
+        return _VECTOR_CACHE_GENERATION
 
 
 def ocr_risk_level(confidence: float | None) -> str:
@@ -80,8 +121,12 @@ def _scope_filter(
 
 
 class VectorStore:
-    def __init__(self, embedding: BaseEmbedding | None = None) -> None:
-        self.client = QdrantClient(url=settings.qdrant_url)
+    def __init__(
+        self,
+        embedding: BaseEmbedding | None = None,
+        client: Any | None = None,
+    ) -> None:
+        self.client = client if client is not None else _get_shared_qdrant_client(settings.qdrant_url)
         self._embedding: BaseEmbedding | None = embedding
 
     @property
@@ -161,6 +206,7 @@ class VectorStore:
                 )
             )
         self.client.upsert(COLLECTION, points=points, wait=True)
+        clear_vector_caches()
         return len(points)
 
     def update_document_visibility_payload(
@@ -194,6 +240,7 @@ class VectorStore:
                 points=Filter(must=must),
                 wait=True,
             )
+            clear_vector_caches()
             return True
         except Exception:
             return False
@@ -260,19 +307,23 @@ class VectorStore:
         owner_id: UUID,
         document_scope: list[tuple[str, int]] | None = None,
         *,
+        limit: int | None = None,
         tenant_context: Any | None = None,
     ) -> list[Citation]:
         if document_scope is not None and not document_scope:
             return []
         vector = (await self.embedding.embed([question]))[0]
         query_filter = _scope_filter(owner_id, document_scope, tenant_context=tenant_context)
-        hits = self.client.query_points(
+        effective_limit = limit or settings.retrieval_top_k
+        response = await asyncio.to_thread(
+            self.client.query_points,
             COLLECTION,
             query=vector,
             query_filter=query_filter,
-            limit=settings.retrieval_top_k,
+            limit=effective_limit,
             score_threshold=settings.retrieval_score_threshold,
-        ).points
+        )
+        hits = response.points
         results: list[Citation] = []
         for p in hits:
             payload = getattr(p, "payload", None) or {}
@@ -299,18 +350,11 @@ class VectorStore:
             )
         return results
 
-    async def keyword_search(
+    def _scroll_and_prepare_bm25(
         self,
-        question: str,
-        owner_id: UUID,
-        document_scope: list[tuple[str, int]] | None = None,
-        limit: int | None = None,
-        *,
-        tenant_context: Any | None = None,
-    ) -> list[Citation]:
-        if document_scope is not None and not document_scope:
-            return []
-        scroll_filter = _scope_filter(owner_id, document_scope, tenant_context=tenant_context)
+        scroll_filter: Filter,
+        tenant_context: Any | None,
+    ) -> PreparedBM25Index:
         docs: list[KeywordDoc] = []
         next_offset = None
         while len(docs) < MAX_KEYWORD_SCROLL_CHUNKS:
@@ -356,4 +400,78 @@ class VectorStore:
                 )
             if next_offset is None:
                 break
-        return bm25_search(question, docs, limit=limit or settings.retrieval_top_k)
+        return prepare_bm25_index(docs)
+
+    @staticmethod
+    def _bm25_scope_cache_key(
+        client: Any,
+        owner_id: UUID,
+        document_scope: list[tuple[str, int]] | None,
+        tenant_context: Any | None,
+    ) -> tuple[Any, ...]:
+        scope_key = (
+            tuple(sorted((str(doc_id), int(version)) for doc_id, version in document_scope))
+            if document_scope is not None
+            else None
+        )
+        if tenant_context is None:
+            return (id(client), str(owner_id), "", "", "", (), scope_key)
+        depts = tuple(
+            sorted(
+                str(item).strip()
+                for item in (tenant_context.department_ids or ())
+                if item is not None and str(item).strip()
+            )
+        )
+        return (
+            id(client),
+            str(owner_id),
+            str(tenant_context.tenant_id),
+            str(tenant_context.user_id),
+            str(tenant_context.role or ""),
+            depts,
+            scope_key,
+        )
+
+    async def keyword_search(
+        self,
+        question: str,
+        owner_id: UUID,
+        document_scope: list[tuple[str, int]] | None = None,
+        limit: int | None = None,
+        *,
+        tenant_context: Any | None = None,
+    ) -> list[Citation]:
+        if document_scope is not None and not document_scope:
+            return []
+        effective_limit = limit or settings.retrieval_top_k
+        use_cache = isinstance(self.client, QdrantClient)
+        cache_key: tuple[Any, ...] | None = None
+        if use_cache:
+            cache_key = self._bm25_scope_cache_key(
+                self.client, owner_id, document_scope, tenant_context
+            )
+            now = time.monotonic()
+            with _BM25_CACHE_LOCK:
+                entry = _BM25_CORPUS_CACHE.get(cache_key)
+                if entry is not None:
+                    expires_at, prepared = entry
+                    if expires_at > now:
+                        _BM25_CORPUS_CACHE.move_to_end(cache_key)
+                        return bm25_search_prepared(question, prepared, limit=effective_limit)
+                    _BM25_CORPUS_CACHE.pop(cache_key, None)
+
+        scroll_filter = _scope_filter(owner_id, document_scope, tenant_context=tenant_context)
+        prepared = await asyncio.to_thread(
+            self._scroll_and_prepare_bm25, scroll_filter, tenant_context
+        )
+
+        if use_cache and cache_key is not None:
+            expires_at = time.monotonic() + _BM25_CACHE_TTL_SECONDS
+            with _BM25_CACHE_LOCK:
+                _BM25_CORPUS_CACHE[cache_key] = (expires_at, prepared)
+                _BM25_CORPUS_CACHE.move_to_end(cache_key)
+                while len(_BM25_CORPUS_CACHE) > _BM25_CACHE_MAX_SIZE:
+                    _BM25_CORPUS_CACHE.popitem(last=False)
+
+        return bm25_search_prepared(question, prepared, limit=effective_limit)
