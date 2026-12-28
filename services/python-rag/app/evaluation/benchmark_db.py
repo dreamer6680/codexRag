@@ -754,6 +754,8 @@ def _normalize_case_record(
         "recall_hit": recall_hit,
         "scoring_coverage": accuracy_score,
         "accuracy_score": accuracy_score,
+        "total_ms": round(float(raw.get("total_ms", 0.0)), 3),
+        "latency_ms": round(float(raw.get("total_ms", 0.0)), 3),
         "refused": refused,
         "security_passed": not leaked,
         "leaked": leaked,

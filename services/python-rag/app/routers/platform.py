@@ -151,9 +151,15 @@ class PlatformRuntime:
     def subscribe_run(
         self, channel: Literal["eval", "benchmark"], run_id: str
     ) -> asyncio.Queue[dict[str, Any]]:
-        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=16)
         self._subscriber_map(channel).setdefault(run_id, set()).add(queue)
         return queue
+
+    def remember_eval_record(self, run_id: str, record: dict[str, Any]) -> None:
+        self.eval_run_records[run_id] = record
+        while len(self.eval_run_records) > 30:
+            oldest_key = next(iter(self.eval_run_records))
+            self.eval_run_records.pop(oldest_key, None)
 
     def unsubscribe_run(
         self,
@@ -2356,7 +2362,7 @@ async def run_evaluation(
         saved, scored_rows = _finalize_eval_result(result, elapsed_ms=elapsed_ms)
         record = _serialize_eval_run(saved, runtime=runtime)
         record["results"] = scored_rows
-        runtime.eval_run_records[record["id"]] = record
+        runtime.remember_eval_record(record["id"], record)
         return record
 
     first_item = selected_items[0] if selected_items else None
@@ -2499,7 +2505,7 @@ async def run_evaluation(
             final_record = _serialize_eval_run(saved, runtime=runtime)
             final_record["planned_items"] = planned_items
             final_record["results"] = scored_rows
-            runtime.eval_run_records[run_id] = final_record
+            runtime.remember_eval_record(run_id, final_record)
             runtime.active_eval_runs.pop(run_id, None)
             runtime.publish_run_event("eval", run_id, "done", final_record)
         except Exception as exc:
@@ -2514,7 +2520,16 @@ async def run_evaluation(
                 st["elapsed_ms"] = round((time.perf_counter() - started_perf) * 1000.0, 1)
                 failed_payload = _serialize_eval_run(st, runtime=runtime)
                 failed_payload["results"] = [dict(r) for r in (st.get("results") or [])]
+                runtime.remember_eval_record(run_id, failed_payload)
                 runtime.publish_run_event("eval", run_id, "done", failed_payload)
+                # 限制失败运行态在 active_eval_runs 中残留数量，防止长期内存增长
+                failed_keys = [
+                    k
+                    for k, v in runtime.active_eval_runs.items()
+                    if v.get("status") == "failed"
+                ]
+                for stale_key in failed_keys[:-10]:
+                    runtime.active_eval_runs.pop(stale_key, None)
 
     runtime.spawn_background_task(_run_eval_bg())
     initial = _serialize_eval_run(active_state, runtime=runtime)
@@ -2528,8 +2543,13 @@ def list_eval_runs(
     ctx: TenantContext = Depends(get_tenant_context),
     runtime: PlatformRuntime = Depends(get_platform_runtime),
 ) -> list[dict[str, Any]]:
+    tid = str(ctx.tenant_id)
     active_list = sorted(
-        runtime.active_eval_runs.values(),
+        [
+            r
+            for r in runtime.active_eval_runs.values()
+            if str(r.get("tenant_id") or "") == tid
+        ],
         key=lambda r: str(r.get("created_at") or ""),
         reverse=True,
     )
@@ -2539,7 +2559,7 @@ def list_eval_runs(
         rec = _serialize_eval_run(active, runtime=runtime)
         seen_ids.add(rec["id"])
         out.append(rec)
-    for persisted in runtime.eval_catalog.list_runs():
+    for persisted in runtime.eval_catalog.list_runs(tenant_id=tid):
         rec = _serialize_eval_run(persisted, runtime=runtime)
         if rec["id"] not in seen_ids:
             seen_ids.add(rec["id"])
@@ -2556,12 +2576,12 @@ def get_eval_run(
     tid = str(ctx.tenant_id)
     active = runtime.active_eval_runs.get(run_id)
     if active is not None:
-        if str(active.get("tenant_id") or tid) != tid:
+        if str(active.get("tenant_id") or "") != tid:
             raise HTTPException(status_code=404, detail="评测运行记录不存在")
         record = _serialize_eval_run(active, runtime=runtime)
         record["results"] = [dict(r) for r in (active.get("results") or [])]
         return record
-    run = runtime.eval_catalog.get_run(run_id)
+    run = runtime.eval_catalog.get_run(run_id, tenant_id=tid)
     if run is None:
         raise HTTPException(status_code=404, detail="评测运行记录不存在")
     record = _serialize_eval_run(run, runtime=runtime)
@@ -2581,11 +2601,11 @@ async def stream_eval_run(
 ) -> StreamingResponse:
     tid = str(ctx.tenant_id)
     active = runtime.active_eval_runs.get(run_id)
-    if active is not None and str(active.get("tenant_id") or tid) != tid:
+    if active is not None and str(active.get("tenant_id") or "") != tid:
         raise HTTPException(status_code=404, detail="评测运行记录不存在")
 
     if active is None:
-        persisted = runtime.eval_catalog.get_run(run_id)
+        persisted = runtime.eval_catalog.get_run(run_id, tenant_id=tid)
         if persisted is None:
             raise HTTPException(status_code=404, detail="评测运行记录不存在")
         done_record = _serialize_eval_run(persisted, runtime=runtime)
@@ -2607,13 +2627,14 @@ async def stream_eval_run(
             },
         )
 
-    # 先订阅再拍快照，防止订阅与首帧之间的并发事件遗漏
-    queue = runtime.subscribe_run("eval", run_id)
-
     async def _event_gen():
+        # 在生成器内部先订阅再拍快照，既防提前断开泄漏队列，也防并发漏事件
+        queue = runtime.subscribe_run("eval", run_id)
         try:
             cur = runtime.active_eval_runs.get(run_id)
             if cur is not None:
+                if str(cur.get("tenant_id") or "") != tid:
+                    return
                 snap = _serialize_eval_run(cur, runtime=runtime)
                 snap["results"] = [dict(r) for r in (cur.get("results") or [])]
                 if snap.get("status") in {"completed", "failed"}:
@@ -2621,16 +2642,13 @@ async def stream_eval_run(
                     return
                 yield _format_sse_event("snapshot", snap)
             else:
-                done_rec = runtime.eval_run_records.get(run_id)
-                if done_rec is None:
-                    persisted_now = runtime.eval_catalog.get_run(run_id)
-                    if persisted_now is not None:
-                        done_rec = _serialize_eval_run(persisted_now, runtime=runtime)
-                        done_rec["results"] = list(
-                            persisted_now.get("results")
-                            or runtime.eval_catalog.get_run_results(run_id)
-                        )
-                if done_rec is not None:
+                persisted_now = runtime.eval_catalog.get_run(run_id, tenant_id=tid)
+                if persisted_now is not None:
+                    done_rec = _serialize_eval_run(persisted_now, runtime=runtime)
+                    done_rec["results"] = list(
+                        persisted_now.get("results")
+                        or runtime.eval_catalog.get_run_results(run_id)
+                    )
                     yield _format_sse_event("done", done_rec)
                 return
 
@@ -2641,8 +2659,13 @@ async def stream_eval_run(
                     msg = await asyncio.wait_for(queue.get(), timeout=15.0)
                 except asyncio.TimeoutError:
                     if run_id not in runtime.active_eval_runs:
-                        done_rec = runtime.eval_run_records.get(run_id)
-                        if done_rec is not None:
+                        persisted_now = runtime.eval_catalog.get_run(run_id, tenant_id=tid)
+                        if persisted_now is not None:
+                            done_rec = _serialize_eval_run(persisted_now, runtime=runtime)
+                            done_rec["results"] = list(
+                                persisted_now.get("results")
+                                or runtime.eval_catalog.get_run_results(run_id)
+                            )
                             yield _format_sse_event("done", done_rec)
                         break
                     yield ": keepalive\n\n"
@@ -2864,12 +2887,13 @@ async def stream_benchmark_run(
             },
         )
 
-    queue = runtime.subscribe_run("benchmark", run_id)
-
     async def _event_gen():
+        queue = runtime.subscribe_run("benchmark", run_id)
         try:
             cur = runtime.active_benchmark_runs.get(run_id)
             if cur is not None:
+                if str(cur.get("tenant_id") or "") != tid:
+                    return
                 snap = _serialize_benchmark_run(cur, include_cases=True)
                 if snap.get("status") in {"completed", "failed"}:
                     yield _format_sse_event("done", snap)
@@ -3154,6 +3178,13 @@ async def execute_benchmark(
                 st["elapsed_ms"] = round((time.perf_counter() - started_perf) * 1000.0, 1)
                 failed_payload = _serialize_benchmark_run(st, include_cases=True)
                 runtime.publish_run_event("benchmark", run_id, "done", failed_payload)
+                failed_keys = [
+                    k
+                    for k, v in runtime.active_benchmark_runs.items()
+                    if v.get("status") == "failed"
+                ]
+                for stale_key in failed_keys[:-10]:
+                    runtime.active_benchmark_runs.pop(stale_key, None)
 
     runtime.spawn_background_task(_run_benchmark_bg())
     initial = _serialize_benchmark_run(state, include_cases=True)

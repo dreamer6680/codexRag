@@ -1034,6 +1034,8 @@ class EvaluationCatalog:
                 "error_category",
                 "failure_reasons",
                 "diagnosis_summary",
+                "timeline_steps",
+                "stage_timings",
             ):
                 if key not in base or base[key] is None:
                     base[key] = fallback_diag[key]
@@ -1101,25 +1103,43 @@ class EvaluationCatalog:
             )
         return out
 
-    def get_run(self, run_id: str) -> dict[str, Any] | None:
+    def get_run(
+        self, run_id: str, *, tenant_id: str | None = None
+    ) -> dict[str, Any] | None:
         if not self._ensure_schema():
             run = self._runs.get(run_id)
             if run is None:
+                return None
+            if tenant_id is not None and str(run.get("tenant_id") or "") != str(tenant_id):
                 return None
             enriched = dict(run)
             enriched["results"] = self.get_run_results(run_id)
             return enriched
         with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT r.*, d.slug AS dataset_slug, d.name AS dataset_name
-                FROM eval_runs r
-                JOIN eval_datasets d ON d.id = r.dataset_id
-                WHERE r.id::text = %s OR r.config->>'run_id' = %s
-                LIMIT 1
-                """,
-                (run_id, run_id),
-            ).fetchone()
+            if tenant_id is not None:
+                tenant_uuid = self._resolve_tenant_uuid(conn, tenant_id)
+                row = conn.execute(
+                    """
+                    SELECT r.*, d.slug AS dataset_slug, d.name AS dataset_name
+                    FROM eval_runs r
+                    JOIN eval_datasets d ON d.id = r.dataset_id
+                    WHERE (r.id::text = %s OR r.config->>'run_id' = %s)
+                      AND r.tenant_id = %s
+                    LIMIT 1
+                    """,
+                    (run_id, run_id, tenant_uuid),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT r.*, d.slug AS dataset_slug, d.name AS dataset_name
+                    FROM eval_runs r
+                    JOIN eval_datasets d ON d.id = r.dataset_id
+                    WHERE r.id::text = %s OR r.config->>'run_id' = %s
+                    LIMIT 1
+                    """,
+                    (run_id, run_id),
+                ).fetchone()
             if row is None:
                 return None
             record = self._run_from_pg_row(row)
