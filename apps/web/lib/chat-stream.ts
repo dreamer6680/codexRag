@@ -115,6 +115,49 @@ function dispatchEvent(event: ChatStreamEvent, handlers: ChatStreamHandlers) {
   }
 }
 
+export interface ChatStreamRequestOptions {
+  question?: string;
+  thinking?: boolean;
+  agent_id?: string | null;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+}
+
+export function buildChatRequestHeaders(
+  headers?: Record<string, string>,
+): Record<string, string> {
+  const merged: Record<string, string> = {
+    "content-type": "application/json",
+    accept: "text/event-stream",
+  };
+  if (headers) {
+    for (const [key, value] of Object.entries(headers)) {
+      if (value) {
+        merged[key] = value;
+      }
+    }
+  }
+  return merged;
+}
+
+export function buildChatRequestBody(options: {
+  question?: string;
+  thinking?: boolean;
+  agent_id?: string | null;
+}): Record<string, unknown> {
+  const body: Record<string, unknown> = {};
+  if (options.question !== undefined) {
+    body.question = options.question;
+  }
+  if (options.thinking !== undefined) {
+    body.thinking = options.thinking;
+  }
+  if (options.agent_id) {
+    body.agent_id = options.agent_id;
+  }
+  return body;
+}
+
 export class ChatStreamError extends Error {
   status: number;
 
@@ -128,7 +171,33 @@ export class ChatStreamError extends Error {
 export async function readChatStream(
   response: Response,
   handlers: ChatStreamHandlers,
+): Promise<void>;
+export async function readChatStream(
+  url: string,
+  options: ChatStreamRequestOptions,
+  handlers: ChatStreamHandlers,
+): Promise<void>;
+export async function readChatStream(
+  responseOrUrl: Response | string,
+  handlersOrOptions: ChatStreamHandlers | ChatStreamRequestOptions,
+  maybeHandlers?: ChatStreamHandlers,
 ): Promise<void> {
+  let response: Response;
+  let handlers: ChatStreamHandlers;
+
+  if (typeof responseOrUrl === "string") {
+    const options = (handlersOrOptions ?? {}) as ChatStreamRequestOptions;
+    handlers = maybeHandlers ?? {};
+    response = await fetch(responseOrUrl, {
+      method: "POST",
+      headers: buildChatRequestHeaders(options.headers),
+      body: JSON.stringify(buildChatRequestBody(options)),
+      signal: options.signal,
+    });
+  } else {
+    response = responseOrUrl;
+    handlers = handlersOrOptions as ChatStreamHandlers;
+  }
   if (!response.ok) {
     const message = await readErrorMessage(response);
     throw new ChatStreamError(

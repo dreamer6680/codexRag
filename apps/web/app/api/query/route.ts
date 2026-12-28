@@ -10,9 +10,14 @@ export async function POST(request: NextRequest) {
   } catch {
     return NextResponse.json({ detail: "请求体不是有效的 JSON" }, { status: 400 });
   }
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  const tenantId = request.headers.get("x-tenant-id");
+  if (tenantId) {
+    headers["x-tenant-id"] = tenantId;
+  }
   return ragFetch("/rag/query", {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers,
     body: JSON.stringify(body),
   });
 }

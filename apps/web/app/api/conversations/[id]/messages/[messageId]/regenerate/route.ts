@@ -13,6 +13,10 @@ export async function POST(
   const headers: Record<string, string> = {
     accept: "text/event-stream",
   };
+  const tenantId = request.headers.get("x-tenant-id");
+  if (tenantId) {
+    headers["x-tenant-id"] = tenantId;
+  }
   let body: string | undefined;
   if (rawBody.trim()) {
     try {

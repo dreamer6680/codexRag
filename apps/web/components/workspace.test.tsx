@@ -960,4 +960,144 @@ describe("Workspace lazy new-chat draft workflow", () => {
 
     act(() => root.unmount());
   });
+
+  it("loads tenant agents, sends X-Tenant-Id and agent_id on chat stream, and refreshes pending approvals after done", async () => {
+    let approvalListCalls = 0;
+    const tenantId = "aa757020-7dfa-4dbb-8da9-92b87f7df952";
+    const defaultAgentId = "agent-all-1";
+
+    const fetchMock = mockWorkspaceApi((url, init) => {
+      const method = init?.method ?? "GET";
+      if (url === "/api/platform/tenants" && method === "GET") {
+        return new Response(
+          JSON.stringify([
+            {
+              id: tenantId,
+              slug: "tenant_xinghai",
+              name: "星海电商",
+              role: "tenant_admin",
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (url === "/api/platform/tenants/usage" && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            tenant_id: tenantId,
+            used_tokens: 500,
+            monthly_token_quota: 100000,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "/api/platform/agents" && method === "GET") {
+        return new Response(
+          JSON.stringify([
+            {
+              id: defaultAgentId,
+              tenant_id: tenantId,
+              name: "全能业务助手",
+              mode: "agentic",
+              tools: ["rag", "biz_query", "workflow"],
+              max_tool_calls: 8,
+              is_default: true,
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (url === "/api/platform/approvals?status=pending" && method === "GET") {
+        approvalListCalls += 1;
+        const approvals =
+          approvalListCalls === 1
+            ? []
+            : [
+                {
+                  id: "approval-ticket-1",
+                  tenant_id: tenantId,
+                  tool_name: "create_service_ticket",
+                  summary: "为订单 ORD-1001 创建加急售后工单",
+                  arguments: { order_no: "ORD-1001" },
+                  idempotency_key: "idem-1",
+                  status: "pending",
+                },
+              ];
+        return new Response(JSON.stringify(approvals), { status: 200 });
+      }
+      if (url === `/api/conversations/${existingConversation.id}/messages/stream` && method === "POST") {
+        const body = JSON.parse(String(init?.body));
+        const userMessage = {
+          id: "msg-u-agent",
+          conversation_id: existingConversation.id,
+          role: "user",
+          content: body.question,
+          status: "completed",
+          citations: [],
+          confidence: "none",
+          created_at: "2026-08-18T00:00:02Z",
+        };
+        const completedAssistant = {
+          id: "msg-a-agent",
+          conversation_id: existingConversation.id,
+          role: "assistant",
+          content: "已提交售后工单审批请求。",
+          status: "completed",
+          citations: [],
+          confidence: "high",
+          created_at: "2026-08-18T00:00:03Z",
+        };
+        return sseResponse([
+          {
+            type: "turn_started",
+            conversation: existingConversation,
+            user_message: userMessage,
+            assistant_message: { ...completedAssistant, content: "", status: "pending" },
+          },
+          {
+            type: "done",
+            conversation: existingConversation,
+            user_message: userMessage,
+            assistant_message: completedAssistant,
+          },
+        ]);
+      }
+      return null;
+    });
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<Workspace />);
+    });
+
+    const agentTrigger = container.querySelector<HTMLButtonElement>('button[aria-label="选择智能体"]');
+    expect(agentTrigger).not.toBeNull();
+    expect(agentTrigger?.textContent).toContain("全能业务助手");
+
+    const textarea = findComposerInput(container);
+    await act(async () => {
+      setNativeInputValue(textarea, "帮我查一下订单 ORD-1001 并建个售后工单");
+    });
+    await act(async () => {
+      findButton(container, "发送").click();
+    });
+
+    const streamCall = fetchMock.mock.calls.find(
+      ([url, init]) =>
+        url === `/api/conversations/${existingConversation.id}/messages/stream` &&
+        init?.method === "POST",
+    );
+    expect(streamCall).toBeDefined();
+    const requestHeaders = streamCall?.[1]?.headers as Record<string, string>;
+    expect(requestHeaders["X-Tenant-Id"]).toBe(tenantId);
+    expect(JSON.parse(String(streamCall?.[1]?.body))).toEqual({
+      question: "帮我查一下订单 ORD-1001 并建个售后工单",
+      agent_id: defaultAgentId,
+    });
+
+    expect(approvalListCalls).toBe(2);
+    expect(container.textContent).toContain("为订单 ORD-1001 创建加急售后工单");
+
+    act(() => root.unmount());
+  });
 });

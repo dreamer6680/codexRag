@@ -30,6 +30,7 @@ import {
   Activity,
   AlertCircle,
   ArrowDown,
+  Bot,
   Brain,
   Check,
   CheckCircle2,
@@ -47,11 +48,20 @@ import {
 } from "lucide-react";
 import { BrandMark } from "@/components/brand-mark";
 import { Button } from "@/components/ui/button";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Skeleton } from "@/components/ui/skeleton";
 import { DocumentFilter, type FilterDocument } from "@/components/document-filter";
 import { KnowledgeBaseFilter, type FilterKnowledgeBase } from "@/components/knowledge-base-filter";
 import { DocumentMarkdown } from "@/components/document-markdown";
 import { TraceDrawer } from "@/components/trace-drawer";
 import type { ChatMessage, LiveToolCall } from "@/lib/chat-state";
+import type { AgentProfile } from "@/lib/platform-api";
 import { evidenceBanner } from "@/lib/query-presentation";
 import {
   formatDuration,
@@ -124,6 +134,80 @@ function extractAppendText(message: AppendMessage): string {
     .trim();
 }
 
+const AGENT_TOOL_SHORT_LABELS: Record<string, string> = {
+  rag: "知识库",
+  biz_query: "业务台账",
+  workflow: "工单审批",
+  connector: "外部连接器",
+  memory: "记忆召回",
+};
+
+const AGENT_TOOL_SENTENCE_LABELS: Record<string, string> = {
+  rag: "知识库检索",
+  biz_query: "业务台账查询",
+  workflow: "工单审批",
+  connector: "外部连接器",
+  memory: "长期记忆",
+};
+
+function normalizeAgentToolKey(tool: string): string {
+  switch (tool.trim().toLowerCase()) {
+    case "rag":
+    case "knowledge_search":
+      return "rag";
+    case "biz_query":
+    case "business_query":
+      return "biz_query";
+    case "workflow":
+    case "workflow_action":
+      return "workflow";
+    case "connector":
+    case "external_connector":
+      return "connector";
+    case "memory":
+    case "memory_recall":
+      return "memory";
+    default:
+      return tool.trim().toLowerCase();
+  }
+}
+
+function getNormalizedAgentTools(tools: string[] | undefined): string[] {
+  if (!Array.isArray(tools)) return [];
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const tool of tools) {
+    const key = normalizeAgentToolKey(tool);
+    if (key && !seen.has(key)) {
+      seen.add(key);
+      normalized.push(key);
+    }
+  }
+  return normalized;
+}
+
+function formatAgentOptionDescription(agent: AgentProfile): string {
+  const toolLabels = getNormalizedAgentTools(agent.tools)
+    .map(key => AGENT_TOOL_SHORT_LABELS[key])
+    .filter((label): label is string => Boolean(label));
+  if (toolLabels.length > 0) {
+    return `${agent.mode} · ${toolLabels.join(" + ")}`;
+  }
+  if (agent.description?.trim()) {
+    return `${agent.mode} · ${agent.description.trim()}`;
+  }
+  return agent.mode;
+}
+
+function formatAgentCapabilitySentence(tools: string[] | undefined): string {
+  const labels = getNormalizedAgentTools(tools)
+    .map(key => AGENT_TOOL_SENTENCE_LABELS[key])
+    .filter((label): label is string => Boolean(label));
+  if (labels.length === 0) return "多工具协同";
+  if (labels.length === 1) return labels[0];
+  return `${labels.slice(0, -1).join("、")}与${labels[labels.length - 1]}`;
+}
+
 export function ChatPanel({
   messages,
   input = "",
@@ -147,6 +231,10 @@ export function ChatPanel({
   selectedKnowledgeBaseIds = [],
   knowledgeBaseSaving = false,
   onKnowledgeBaseFilter,
+  agents = [],
+  activeAgentId = "",
+  loadingAgents = false,
+  onSelectAgent,
   thinkingEnabled = false,
   onToggleThinking,
 }: {
@@ -172,6 +260,10 @@ export function ChatPanel({
   selectedKnowledgeBaseIds?: string[];
   knowledgeBaseSaving?: boolean;
   onKnowledgeBaseFilter?: (ids: string[]) => void;
+  agents?: AgentProfile[];
+  activeAgentId?: string;
+  loadingAgents?: boolean;
+  onSelectAgent?: (agentId: string) => void;
   thinkingEnabled?: boolean;
   onToggleThinking?: () => void;
 }) {
@@ -313,6 +405,15 @@ export function ChatPanel({
     [documents, selectedKnowledgeBaseIds, selectedDocumentIds],
   );
 
+  const resolvedActiveAgent = useMemo(
+    () =>
+      agents.find(agent => agent.id === activeAgentId) ??
+      agents.find(agent => agent.is_default) ??
+      agents[0] ??
+      null,
+    [agents, activeAgentId],
+  );
+
   const canForkConversation = Boolean(
     onFork &&
       activeConversationId &&
@@ -329,6 +430,9 @@ export function ChatPanel({
             <h1 className="text-[22px] font-semibold tracking-tight text-[#162422]">知识问答</h1>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {(loadingAgents || agents.length > 0) && (
+              <div className="h-8 w-36 rounded-lg border border-[#d7e5e0] bg-[#f6faf8]" />
+            )}
             {onKnowledgeBaseFilter && (
               <div className="h-8 w-28 rounded-lg border border-[#d7e5e0] bg-[#f6faf8]" />
             )}
@@ -374,6 +478,45 @@ export function ChatPanel({
               )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              {loadingAgents && !agents.length ? (
+                <Skeleton className="h-8 w-36 rounded-lg" aria-label="正在加载智能体" />
+              ) : agents.length > 0 ? (
+                <Select
+                  value={resolvedActiveAgent?.id ?? ""}
+                  onValueChange={nextId => {
+                    if (nextId) onSelectAgent?.(nextId);
+                  }}
+                >
+                  <SelectTrigger
+                    size="sm"
+                    aria-label="选择智能体"
+                    className="w-auto min-w-[148px] max-w-[260px] bg-[#f6faf8] hover:bg-white"
+                  >
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <Bot className="h-3.5 w-3.5 shrink-0 text-[#187a6e]" strokeWidth={1.75} />
+                      <span className="max-w-[160px] truncate font-medium text-[#162422]">
+                        <SelectValue placeholder="选择智能体" />
+                      </span>
+                      {resolvedActiveAgent ? (
+                        <span className="shrink-0 rounded bg-[#e6f4f1] px-1.5 py-0.5 text-[10px] font-medium text-[#14554d]">
+                          {resolvedActiveAgent.mode}
+                        </span>
+                      ) : null}
+                    </div>
+                  </SelectTrigger>
+                  <SelectContent align="end" className="min-w-[280px] max-w-[340px]">
+                    {agents.map(agent => (
+                      <SelectItem
+                        key={agent.id}
+                        value={agent.id}
+                        description={formatAgentOptionDescription(agent)}
+                      >
+                        {agent.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              ) : null}
               {onKnowledgeBaseFilter && (
                 <KnowledgeBaseFilter
                   bases={knowledgeBases}
@@ -411,6 +554,16 @@ export function ChatPanel({
                           <p className="mt-2 max-w-md text-sm leading-6 text-[#5b6e6a]">
                             默认检索你有权限访问的全部知识库。可在右上角限定检索范围，后续追问会自动结合对话上下文并保留原文引用。
                           </p>
+                          {resolvedActiveAgent &&
+                            getNormalizedAgentTools(resolvedActiveAgent.tools).includes("biz_query") && (
+                            <div className="mt-4 inline-flex items-center gap-1.5 rounded-full border border-[#c6e3dc] bg-[#edf7f4] px-3 py-1 text-xs font-medium text-[#14554d]">
+                              <Bot className="h-3.5 w-3.5 shrink-0 text-[#187a6e]" strokeWidth={1.75} />
+                              <span>
+                                当前智能体：{resolvedActiveAgent.name} · 支持
+                                {formatAgentCapabilitySentence(resolvedActiveAgent.tools)}
+                              </span>
+                            </div>
+                          )}
                         </div>
                       </ThreadPrimitive.Empty>
 
@@ -791,6 +944,10 @@ function EvidenceNotice({ message }: { message: ChatMessage }) {
 
 const TOOL_LABELS: Record<string, string> = {
   search_knowledge: "知识库检索",
+  read_context: "阅读文档上下文",
+  query_business_data: "查询业务台账",
+  create_service_ticket: "创建服务工单",
+  recall_memory: "召回记忆",
   list_documents: "查看文档清单",
   write_report: "生成报告",
   call_api: "调用接口",

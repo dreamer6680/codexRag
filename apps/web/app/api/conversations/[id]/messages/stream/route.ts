@@ -12,12 +12,17 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
   } catch {
     return NextResponse.json({ detail: "请求体不是有效的 JSON" }, { status: 400 });
   }
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    accept: "text/event-stream",
+  };
+  const tenantId = request.headers.get("x-tenant-id");
+  if (tenantId) {
+    headers["x-tenant-id"] = tenantId;
+  }
   const upstream = await ragFetch(`/rag/conversations/${encodeURIComponent(id)}/messages/stream`, {
     method: "POST",
-    headers: {
-      "content-type": "application/json",
-      accept: "text/event-stream",
-    },
+    headers,
     body: JSON.stringify(body),
     signal: request.signal,
     timeoutMs: 0,

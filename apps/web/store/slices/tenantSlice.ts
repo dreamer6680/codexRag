@@ -1,11 +1,14 @@
 import { createSlice, type PayloadAction } from "@reduxjs/toolkit";
-import type { TenantInfo, TenantUsage } from "@/lib/platform-api";
+import type { AgentProfile, TenantInfo, TenantUsage } from "@/lib/platform-api";
 
 export type TenantStatus = "idle" | "loading" | "switching" | "ready" | "error";
 
 export interface TenantState {
   tenants: TenantInfo[];
   activeTenantId: string;
+  agents: AgentProfile[];
+  activeAgentId: string;
+  loadingAgents: boolean;
   usage: TenantUsage | null;
   status: TenantStatus;
   error: string | null;
@@ -14,6 +17,9 @@ export interface TenantState {
 const initialState: TenantState = {
   tenants: [],
   activeTenantId: "",
+  agents: [],
+  activeAgentId: "",
+  loadingAgents: false,
   usage: null,
   status: "idle",
   error: null,
@@ -49,10 +55,14 @@ const tenantSlice = createSlice({
     setTenantsError(state, action: PayloadAction<string>) {
       state.status = "error";
       state.error = action.payload;
+      state.loadingAgents = false;
     },
     startTenantSwitch(state, _action: PayloadAction<string | undefined>) {
       state.status = "switching";
       state.error = null;
+      state.agents = [];
+      state.activeAgentId = "";
+      state.loadingAgents = true;
     },
     finishTenantSwitch(
       state,
@@ -80,6 +90,28 @@ const tenantSlice = createSlice({
     setTenantUsage(state, action: PayloadAction<TenantUsage | null>) {
       state.usage = action.payload;
     },
+    setTenantAgentsLoading(state, action: PayloadAction<boolean>) {
+      state.loadingAgents = action.payload;
+    },
+    setTenantAgents(
+      state,
+      action: PayloadAction<{ agents: AgentProfile[]; preferredAgentId?: string }>
+    ) {
+      const { agents, preferredAgentId } = action.payload;
+      state.agents = agents;
+      const nextAgentId =
+        (preferredAgentId && agents.some((agent) => agent.id === preferredAgentId)
+          ? preferredAgentId
+          : undefined) ??
+        agents.find((agent) => agent.is_default)?.id ??
+        agents[0]?.id ??
+        "";
+      state.activeAgentId = nextAgentId;
+      state.loadingAgents = false;
+    },
+    setActiveAgentId(state, action: PayloadAction<string>) {
+      state.activeAgentId = action.payload;
+    },
   },
 });
 
@@ -90,6 +122,9 @@ export const {
   startTenantSwitch,
   finishTenantSwitch,
   setTenantUsage,
+  setTenantAgentsLoading,
+  setTenantAgents,
+  setActiveAgentId,
 } = tenantSlice.actions;
 
 export default tenantSlice.reducer;

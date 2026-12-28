@@ -24,6 +24,9 @@ import { AppProviders } from "@/store/provider";
 import { useAppDispatch, useAppSelector } from "@/store/hooks";
 import {
   finishTenantSwitch,
+  setActiveAgentId,
+  setTenantAgents,
+  setTenantAgentsLoading,
   setTenantsError,
   setTenantsLoaded,
   setTenantsLoading,
@@ -43,6 +46,7 @@ import { ApprovalCard } from "@/components/platform/approval-card";
 import {
   decideApproval,
   getTenantUsage,
+  listAgents,
   listApprovals,
   listTenants,
   type ApprovalRecord,
@@ -68,7 +72,11 @@ import {
   type ConversationDetail,
   type ConversationListItem,
 } from "@/lib/chat-state";
-import { readChatStream } from "@/lib/chat-stream";
+import {
+  buildChatRequestBody,
+  buildChatRequestHeaders,
+  readChatStream,
+} from "@/lib/chat-stream";
 import {
   candidatesFromDataTransfer,
   candidatesFromFileList,
@@ -117,8 +125,15 @@ function WorkspaceInner() {
   const dispatch = useAppDispatch();
   const tenants = useAppSelector(state => state.tenant.tenants);
   const activeTenantId = useAppSelector(state => state.tenant.activeTenantId);
+  const tenantAgents = useAppSelector(state => state.tenant.agents);
+  const activeAgentId = useAppSelector(state => state.tenant.activeAgentId);
+  const loadingAgents = useAppSelector(state => state.tenant.loadingAgents);
   const tenantUsage = useAppSelector(state => state.tenant.usage);
   const tenantStatus = useAppSelector(state => state.tenant.status);
+  const activeTenantIdRef = useRef(activeTenantId);
+  activeTenantIdRef.current = activeTenantId;
+  const activeAgentIdRef = useRef(activeAgentId);
+  activeAgentIdRef.current = activeAgentId;
   const currentUser = useAppSelector(state => state.user);
   const loadingDocuments = useAppSelector(state => state.workspace.loadingDocuments);
   const loadingDetail = useAppSelector(state => state.workspace.loadingDetail);
@@ -412,12 +427,20 @@ function WorkspaceInner() {
           ? preferredTenantId
           : list[0].id;
       dispatch(setTenantsLoaded({ tenants: list, activeTenantId: nextTenantId }));
-      const [usage, approvals] = await Promise.all([
+      dispatch(setTenantAgentsLoading(true));
+      const [usage, approvals, agents] = await Promise.all([
         getTenantUsage({ tenantId: nextTenantId }).catch(() => null),
         listApprovals("pending", { tenantId: nextTenantId }).catch(() => []),
+        listAgents({ tenantId: nextTenantId }).catch(() => []),
       ]);
       if (!mountedRef.current) return;
       dispatch(setTenantUsageAction(usage));
+      dispatch(
+        setTenantAgents({
+          agents: Array.isArray(agents) ? agents : [],
+          preferredAgentId: isSwitch ? undefined : activeAgentIdRef.current || undefined,
+        }),
+      );
       if (isSwitch) {
         dispatch(finishTenantSwitch({ activeTenantId: nextTenantId, usage }));
       }
@@ -429,6 +452,22 @@ function WorkspaceInner() {
         dispatch(setTenantsError("platform-unavailable"));
       }
     }
+  }
+
+  function refreshPendingApprovals(tenantId?: string) {
+    const targetTenantId = tenantId || activeTenantIdRef.current;
+    if (!targetTenantId) return;
+    void listApprovals("pending", { tenantId: targetTenantId })
+      .then(approvals => {
+        if (
+          mountedRef.current &&
+          activeTenantIdRef.current === targetTenantId &&
+          Array.isArray(approvals)
+        ) {
+          setPendingApprovals(approvals);
+        }
+      })
+      .catch(() => undefined);
   }
 
   async function handleSwitchTenant(nextTenantId: string) {
@@ -634,16 +673,23 @@ function WorkspaceInner() {
     const controller = new AbortController();
     streamAbortRef.current = controller;
     activeAssistantIdRef.current = currentAssistantId;
+    const requestTenantId = activeTenantIdRef.current;
+    const requestAgentId = activeAgentIdRef.current;
     let settled = false;
 
     try {
       const response = await fetch(`/api/conversations/${conversationId}/messages/stream`, {
         method: "POST",
-        headers: {
-          "content-type": "application/json",
-          accept: "text/event-stream",
-        },
-        body: JSON.stringify(thinkingEnabled ? { question } : { question, thinking: false }),
+        headers: buildChatRequestHeaders(
+          requestTenantId ? { "X-Tenant-Id": requestTenantId } : undefined,
+        ),
+        body: JSON.stringify(
+          buildChatRequestBody({
+            question,
+            thinking: thinkingEnabled ? undefined : false,
+            agent_id: requestAgentId || undefined,
+          }),
+        ),
         signal: controller.signal,
       });
 
@@ -740,6 +786,7 @@ function WorkspaceInner() {
               ),
             );
           }
+          refreshPendingApprovals(requestTenantId);
         },
         onError: event => {
           flushStreamBatch();
@@ -865,6 +912,8 @@ function WorkspaceInner() {
     const controller = new AbortController();
     streamAbortRef.current = controller;
     activeAssistantIdRef.current = assistantMessageId;
+    const requestTenantId = activeTenantIdRef.current;
+    const requestAgentId = activeAgentIdRef.current;
     let settled = false;
 
     try {
@@ -872,11 +921,15 @@ function WorkspaceInner() {
         `/api/conversations/${conversationId}/messages/${encodeURIComponent(assistantMessageId)}/regenerate`,
         {
           method: "POST",
-          headers: {
-            "content-type": "application/json",
-            accept: "text/event-stream",
-          },
-          body: JSON.stringify({ thinking: thinkingEnabled }),
+          headers: buildChatRequestHeaders(
+            requestTenantId ? { "X-Tenant-Id": requestTenantId } : undefined,
+          ),
+          body: JSON.stringify(
+            buildChatRequestBody({
+              thinking: thinkingEnabled,
+              agent_id: requestAgentId || undefined,
+            }),
+          ),
           signal: controller.signal,
         },
       );
@@ -960,6 +1013,7 @@ function WorkspaceInner() {
               replaceAssistantMessage(current, assistantMessageId, event.assistant_message),
             );
           }
+          refreshPendingApprovals(requestTenantId);
         },
         onError: event => {
           flushStreamBatch();
@@ -1466,6 +1520,10 @@ function WorkspaceInner() {
                   selectedKnowledgeBaseIds={selectedKnowledgeBaseIds}
                   knowledgeBaseSaving={knowledgeBaseSaving}
                   onKnowledgeBaseFilter={ids => void saveKnowledgeBaseFilter(ids)}
+                  agents={tenantAgents}
+                  activeAgentId={activeAgentId}
+                  loadingAgents={loadingAgents}
+                  onSelectAgent={id => dispatch(setActiveAgentId(id))}
                   thinkingEnabled={thinkingEnabled}
                   onToggleThinking={() => setThinkingEnabled(current => !current)}
                 />

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { UI_CONFIG } from "@/lib/ui-config";
-import type { TenantInfo, TenantUsage } from "@/lib/platform-api";
+import type { AgentProfile, TenantInfo, TenantUsage } from "@/lib/platform-api";
 import { makeStore } from "./index";
 import {
   hydrateUiConfig,
@@ -14,6 +14,9 @@ import {
 } from "./slices/uiConfigSlice";
 import {
   finishTenantSwitch,
+  setActiveAgentId,
+  setTenantAgents,
+  setTenantAgentsLoading,
   setTenantsError,
   setTenantsLoaded,
   setTenantsLoading,
@@ -100,6 +103,68 @@ describe("Redux store slices", () => {
     store.dispatch(setTenantsError("network error"));
     expect(store.getState().tenant.status).toBe("error");
     expect(store.getState().tenant.error).toBe("network error");
+  });
+
+  it("handles tenant agent profiles, default selection, manual selection, and tenant switch reset", () => {
+    const store = makeStore();
+    const agents: AgentProfile[] = [
+      {
+        id: "agent-after-sales",
+        tenant_id: "t1",
+        name: "售后运营专员",
+        mode: "agentic",
+        tools: ["rag", "biz_query", "workflow"],
+        max_tool_calls: 6,
+        is_default: false,
+      },
+      {
+        id: "agent-all",
+        tenant_id: "t1",
+        name: "全能业务助手",
+        mode: "agentic",
+        tools: ["knowledge_search", "business_query", "workflow_action"],
+        max_tool_calls: 8,
+        is_default: true,
+      },
+    ];
+
+    store.dispatch(setTenantAgentsLoading(true));
+    expect(store.getState().tenant.loadingAgents).toBe(true);
+
+    // Auto-selects default agent when preferredAgentId is omitted or invalid
+    store.dispatch(setTenantAgents({ agents, preferredAgentId: "non-existent" }));
+    expect(store.getState().tenant.loadingAgents).toBe(false);
+    expect(store.getState().tenant.agents).toEqual(agents);
+    expect(store.getState().tenant.activeAgentId).toBe("agent-all");
+
+    // Respects valid preferredAgentId
+    store.dispatch(setTenantAgents({ agents, preferredAgentId: "agent-after-sales" }));
+    expect(store.getState().tenant.activeAgentId).toBe("agent-after-sales");
+
+    // Manual selection via setActiveAgentId
+    store.dispatch(setActiveAgentId("agent-all"));
+    expect(store.getState().tenant.activeAgentId).toBe("agent-all");
+
+    // Clears stale agents and marks loadingAgents on tenant switch
+    store.dispatch(startTenantSwitch("t2"));
+    expect(store.getState().tenant.agents).toEqual([]);
+    expect(store.getState().tenant.activeAgentId).toBe("");
+    expect(store.getState().tenant.loadingAgents).toBe(true);
+
+    // Falls back to first agent if none marked is_default
+    const t2Agents: AgentProfile[] = [
+      {
+        id: "agent-t2-first",
+        tenant_id: "t2",
+        name: "合规知识顾问",
+        mode: "pipeline",
+        tools: ["rag"],
+        max_tool_calls: 4,
+      },
+    ];
+    store.dispatch(setTenantAgents({ agents: t2Agents }));
+    expect(store.getState().tenant.activeAgentId).toBe("agent-t2-first");
+    expect(store.getState().tenant.loadingAgents).toBe(false);
   });
 
   it("handles user identity set and clear", () => {

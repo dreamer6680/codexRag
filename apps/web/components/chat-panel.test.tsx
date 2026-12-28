@@ -5,6 +5,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChatPanel } from "./chat-panel";
 import type { ChatMessage } from "@/lib/chat-state";
+import type { AgentProfile } from "@/lib/platform-api";
 
 const message: ChatMessage = {
   id: "assistant-1",
@@ -37,6 +38,12 @@ describe("ChatPanel evidence confidence", () => {
     }
     if (typeof Element !== "undefined" && !Element.prototype.scrollIntoView) {
       Element.prototype.scrollIntoView = () => {};
+    }
+    if (typeof HTMLElement !== "undefined" && !HTMLElement.prototype.hasPointerCapture) {
+      HTMLElement.prototype.hasPointerCapture = () => false;
+    }
+    if (typeof HTMLElement !== "undefined" && !HTMLElement.prototype.releasePointerCapture) {
+      HTMLElement.prototype.releasePointerCapture = () => undefined;
     }
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -827,6 +834,82 @@ describe("ChatPanel evidence confidence", () => {
 
     expect(document.body.textContent).toContain("隐藏但已选.md");
     expect(document.body.textContent).toContain("人事手册.pdf");
+    act(() => root.unmount());
+  });
+
+  it("renders agent selector with capability descriptions, welcome hint pill, and fires onSelectAgent", () => {
+    const onSelectAgent = vi.fn();
+    const agents: AgentProfile[] = [
+      {
+        id: "agent-all",
+        tenant_id: "tenant-1",
+        name: "全能业务助手",
+        mode: "agentic",
+        tools: ["knowledge_search", "business_query", "workflow_action"],
+        max_tool_calls: 8,
+        is_default: true,
+      },
+      {
+        id: "agent-ops",
+        tenant_id: "tenant-1",
+        name: "售后运营专员",
+        mode: "hybrid",
+        tools: ["rag", "biz_query", "workflow"],
+        max_tool_calls: 6,
+      },
+      {
+        id: "agent-compliance",
+        tenant_id: "tenant-1",
+        name: "合规知识顾问",
+        mode: "pipeline",
+        tools: ["rag"],
+        max_tool_calls: 4,
+      },
+    ];
+
+    const root = createRoot(container);
+    act(() => root.render(
+      <ChatPanel
+        messages={[]}
+        sending={false}
+        documents={[]}
+        selectedDocumentIds={[]}
+        filterSaving={false}
+        onFilter={() => undefined}
+        agents={agents}
+        activeAgentId="agent-all"
+        onSelectAgent={onSelectAgent}
+      />,
+    ));
+
+    const trigger = container.querySelector<HTMLButtonElement>('button[aria-label="选择智能体"]');
+    expect(trigger).not.toBeNull();
+    expect(trigger?.textContent).toContain("全能业务助手");
+    expect(trigger?.textContent).toContain("agentic");
+
+    // Welcome screen shows capability hint pill for agents with business tools
+    expect(container.textContent).toContain(
+      "当前智能体：全能业务助手 · 支持知识库检索、业务台账查询与工单审批",
+    );
+
+    // Open Radix Select menu and verify option descriptions and selection callback
+    act(() => {
+      trigger?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+
+    const options = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]'));
+    expect(options.length).toBe(3);
+    expect(document.body.textContent).toContain("agentic · 知识库 + 业务台账 + 工单审批");
+    expect(document.body.textContent).toContain("hybrid · 知识库 + 业务台账 + 工单审批");
+    expect(document.body.textContent).toContain("pipeline · 知识库");
+
+    const opsOption = options.find(el => el.textContent?.includes("售后运营专员"));
+    expect(opsOption).toBeTruthy();
+    act(() => {
+      opsOption?.click();
+    });
+
+    expect(onSelectAgent).toHaveBeenCalledWith("agent-ops");
     act(() => root.unmount());
   });
 });
