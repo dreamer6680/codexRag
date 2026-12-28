@@ -1,13 +1,30 @@
 import asyncio
+import json
+import re
 import sys
 from uuid import uuid4
 from uuid import UUID
 from pathlib import Path
 
+_DOCUMENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SUFFIX_CONTENT_TYPES = {
+    ".pdf": "application/pdf",
+    ".txt": "text/plain; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+}
+
+
+def _sanitize_filename(raw: str | None) -> str:
+    name = (raw or "").replace("\\", "/").split("/")[-1]
+    name = "".join(ch for ch in name if ord(ch) >= 32 and ord(ch) != 127).strip()
+    if name in {"", ".", ".."}:
+        return ""
+    return name
+
 import httpx
 import uvicorn
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 
 # Support both `python main.py` from this folder and `uvicorn app.main:app`
 # from the python-rag service root.
@@ -21,16 +38,17 @@ if __package__ in (None, ""):
     from app.vector_store import VectorStore
     from app.ollama import OllamaClient
     from app.settings import settings
-    from app.auth import AuthenticatedUser, require_user
+    from app.auth import AuthenticatedUser, require_admin, require_user
     from app.chat_catalog import ChatCatalog
     from app.chat_context import ChatContextBuilder
-    from app.models import ConversationDetail, ConversationListResponse, ConversationSummary, CreateConversationRequest, SendMessageRequest, SendMessageResponse, UpdateConversationRequest
+    from app.models import ConversationDetail, ConversationListResponse, ConversationSummary, CreateConversationRequest, ForkConversationRequest, RegenerateMessageRequest, SendMessageRequest, SendMessageResponse, UpdateConversationRequest
     from app.models import StartWorkflowRequest, WorkflowStartResponse, ResumeWorkflowRequest, WorkflowResultResponse
     from app.models import CreateKnowledgeBaseRequest, KnowledgeBase, KnowledgeBaseListResponse, MoveDocumentRequest, UpdateKnowledgeBaseRequest
     from app.models import CatalogModel, CatalogModelListResponse, ChannelDiscoveryResponse, CreateCatalogModelRequest, CreateModelChannelRequest, ModelChannel, ModelChannelListResponse, ModelSettings, TestModelChannelRequest, UpdateCatalogModelRequest, UpdateModelChannelRequest, UpdateModelSettingsRequest
     from app.workflow import ReportWorkflow
     from app.knowledge_base_catalog import KnowledgeBaseCatalog, KnowledgeBaseInUse, KnowledgeBaseNotFound
     from app.model_catalog import ModelCatalog
+    from app.routers.platform import router as platform_router
 else:
     from .graph import run_query
     from .document_processor import DocumentProcessor
@@ -40,18 +58,20 @@ else:
     from .vector_store import VectorStore
     from .ollama import OllamaClient
     from .settings import settings
-    from .auth import AuthenticatedUser, require_user
+    from .auth import AuthenticatedUser, require_admin, require_user
     from .chat_catalog import ChatCatalog
     from .chat_context import ChatContextBuilder
-    from .models import ConversationDetail, ConversationListResponse, ConversationSummary, CreateConversationRequest, SendMessageRequest, SendMessageResponse, UpdateConversationRequest
+    from .models import ConversationDetail, ConversationListResponse, ConversationSummary, CreateConversationRequest, ForkConversationRequest, RegenerateMessageRequest, SendMessageRequest, SendMessageResponse, UpdateConversationRequest
     from .models import StartWorkflowRequest, WorkflowStartResponse, ResumeWorkflowRequest, WorkflowResultResponse
     from .models import CreateKnowledgeBaseRequest, KnowledgeBase, KnowledgeBaseListResponse, MoveDocumentRequest, UpdateKnowledgeBaseRequest
     from .models import CatalogModel, CatalogModelListResponse, ChannelDiscoveryResponse, CreateCatalogModelRequest, CreateModelChannelRequest, ModelChannel, ModelChannelListResponse, ModelSettings, TestModelChannelRequest, UpdateCatalogModelRequest, UpdateModelChannelRequest, UpdateModelSettingsRequest
     from .workflow import ReportWorkflow
     from .knowledge_base_catalog import KnowledgeBaseCatalog, KnowledgeBaseInUse, KnowledgeBaseNotFound
     from .model_catalog import ModelCatalog
+    from .routers.platform import router as platform_router
 
 app = FastAPI(title="Local RAG AI service", version="0.1.0")
+app.include_router(platform_router)
 object_storage = ObjectStorage()
 document_catalog = DocumentCatalog()
 chat_catalog = ChatCatalog()
@@ -99,10 +119,11 @@ async def health():
     async def check(name: str, url: str) -> ServiceHealth:
         try:
             async with httpx.AsyncClient(timeout=3) as client:
-                await client.get(url)
+                response = await client.get(url)
+                response.raise_for_status()
             return ServiceHealth(name=name, healthy=True)
-        except httpx.HTTPError as exc:
-            return ServiceHealth(name=name, healthy=False, detail=str(exc))
+        except httpx.HTTPError:
+            return ServiceHealth(name=name, healthy=False, detail="服务不可达")
     ollama = OllamaClient()
     model, detail = await ollama.choose_chat_model()
     checks = await asyncio.gather(check("qdrant", f"{settings.qdrant_url}/healthz"), check("mineru", f"{settings.mineru_url}/health"))
@@ -112,12 +133,16 @@ async def health():
 
 @app.post("/rag/query", response_model=QueryResponse)
 async def query(payload: QueryRequest, user: AuthenticatedUser = Depends(require_user)):
+    question = payload.question.strip()
+    if not question:
+        raise HTTPException(400, "问题不能为空")
     try:
         document_catalog.upsert_user(user)
-        document_catalog.ready_document_scopes(user.id, payload.document_ids)
+        ready_scopes = document_catalog.ready_document_scopes(user.id, payload.document_ids)
+        ready_ids = {doc_id for doc_id, _ in ready_scopes}
         missing_document = any(
-            not document_catalog.get(document_id, user.id)
-            for document_id in payload.document_ids
+            doc_id not in ready_ids and not document_catalog.get(doc_id, user.id)
+            for doc_id in payload.document_ids
         )
         knowledge_base_ids = _granted_knowledge_bases(user.id, payload.knowledge_base_ids)
     except KnowledgeBaseNotFound as exc:
@@ -131,18 +156,23 @@ async def query(payload: QueryRequest, user: AuthenticatedUser = Depends(require
         )
     if missing_document:
         raise HTTPException(404, "Document not found")
+    query_kwargs = {"thinking": payload.thinking} if payload.thinking is not None else {}
     return await run_query(
-        payload.question,
+        question,
         user.id,
         payload.document_ids,
         payload.strategy,
         mode=payload.mode,
         knowledge_base_ids=knowledge_base_ids,
+        **query_kwargs,
     )
 
 
 @app.post("/rag/index")
 async def index(payload: IndexRequest, user: AuthenticatedUser = Depends(require_user)):
+    if not _DOCUMENT_ID_RE.match(payload.document_id) or ".." in payload.document_id:
+        raise HTTPException(400, "无效的 document_id")
+    safe_name = _sanitize_filename(payload.document_name) or "document.md"
     document_catalog.upsert_user(user)
     knowledge_base_id = _resolve_knowledge_base(user.id, payload.knowledge_base_id)
     payload = payload.model_copy(
@@ -156,10 +186,12 @@ async def index(payload: IndexRequest, user: AuthenticatedUser = Depends(require
     try:
         count = await VectorStore().index(payload)
         content = "\n\n".join(chunk.text for chunk in payload.chunks)
-        original_key = f"users/{user.id}/documents/{payload.document_id}/v{payload.version}/original/{payload.document_name}"
+        original_key = f"users/{user.id}/documents/{payload.document_id}/v{payload.version}/original/{safe_name}"
         markdown_key = f"users/{user.id}/documents/{payload.document_id}/v{payload.version}/parsed.md"
-        object_storage.put_bytes(original_key, content.encode("utf-8"), "text/markdown; charset=utf-8")
-        object_storage.put_bytes(markdown_key, content.encode("utf-8"), "text/markdown; charset=utf-8")
+        encoded = content.encode("utf-8")
+        object_storage.put_bytes(original_key, encoded, "text/markdown; charset=utf-8")
+        if markdown_key != original_key:
+            object_storage.put_bytes(markdown_key, encoded, "text/markdown; charset=utf-8")
         pages = {chunk.page for chunk in payload.chunks if chunk.page is not None}
         record = DocumentRecord(
             owner_id=user.id,
@@ -194,16 +226,18 @@ async def upload(
     user: AuthenticatedUser = Depends(require_user),
 ):
     """Parse, chunk, embed and index one user-uploaded document."""
-    filename = Path(file.filename or "").name
+    filename = _sanitize_filename(file.filename)
     suffix = Path(filename).suffix.lower()
-    if not filename or suffix not in {".pdf", ".txt", ".md"}:
+    content_type = _SUFFIX_CONTENT_TYPES.get(suffix)
+    if not filename or content_type is None:
         raise HTTPException(415, "当前仅支持 PDF、TXT 和 Markdown 文件")
     document_name = _display_name(relative_path, filename)
 
-    raw = await file.read()
+    max_bytes = settings.max_upload_mb * 1024 * 1024
+    raw = await file.read(max_bytes + 1)
     if not raw:
         raise HTTPException(400, "上传文件为空")
-    if len(raw) > settings.max_upload_mb * 1024 * 1024:
+    if len(raw) > max_bytes:
         raise HTTPException(413, f"文件不能超过 {settings.max_upload_mb} MB")
 
     parser_used = "plain-text"
@@ -215,7 +249,7 @@ async def upload(
             async with httpx.AsyncClient(timeout=900) as client:
                 response = await client.post(
                     f"{settings.mineru_url.rstrip('/')}/parse",
-                    files={"file": (filename, raw, file.content_type or "application/pdf")},
+                    files={"file": (filename, raw, content_type)},
                 )
                 response.raise_for_status()
                 content = response.json()["markdown"]
@@ -243,7 +277,7 @@ async def upload(
         update={"owner_id": user.id, "knowledge_base_id": knowledge_base_id}
     )
     try:
-        object_storage.put_bytes(original_key, raw, file.content_type or "application/octet-stream")
+        object_storage.put_bytes(original_key, raw, content_type)
         object_storage.put_bytes(markdown_key, content.encode("utf-8"), "text/markdown; charset=utf-8")
         count = await VectorStore().index(request)
     except Exception as exc:
@@ -359,14 +393,14 @@ async def delete_knowledge_base(
 
 
 @app.get("/rag/model-channels", response_model=ModelChannelListResponse)
-async def model_channels(user: AuthenticatedUser = Depends(require_user)):
+async def model_channels(user: AuthenticatedUser = Depends(require_admin)):
     return ModelChannelListResponse(channels=model_catalog.list_channels())
 
 
 @app.post("/rag/model-channels", response_model=ModelChannel, status_code=201)
 async def create_model_channel(
     payload: CreateModelChannelRequest,
-    user: AuthenticatedUser = Depends(require_user),
+    user: AuthenticatedUser = Depends(require_admin),
 ):
     return model_catalog.create_channel(payload)
 
@@ -375,7 +409,7 @@ async def create_model_channel(
 async def update_model_channel(
     channel_id: UUID,
     payload: UpdateModelChannelRequest,
-    user: AuthenticatedUser = Depends(require_user),
+    user: AuthenticatedUser = Depends(require_admin),
 ):
     channel = model_catalog.update_channel(channel_id, payload)
     if not channel:
@@ -386,7 +420,7 @@ async def update_model_channel(
 @app.delete("/rag/model-channels/{channel_id}", status_code=204)
 async def delete_model_channel(
     channel_id: UUID,
-    user: AuthenticatedUser = Depends(require_user),
+    user: AuthenticatedUser = Depends(require_admin),
 ):
     if not model_catalog.delete_channel(channel_id):
         raise HTTPException(404, "渠道不存在")
@@ -396,19 +430,21 @@ async def delete_model_channel(
 @app.post("/rag/model-channels/test", response_model=ChannelDiscoveryResponse)
 async def test_model_channel(
     payload: TestModelChannelRequest,
-    user: AuthenticatedUser = Depends(require_user),
+    user: AuthenticatedUser = Depends(require_admin),
 ):
     try:
         result = await model_catalog.probe_target(payload)
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     return ChannelDiscoveryResponse(**result.model_dump())
 
 
 @app.post("/rag/model-channels/{channel_id}/discover", response_model=ChannelDiscoveryResponse)
 async def discover_models(
     channel_id: UUID,
-    user: AuthenticatedUser = Depends(require_user),
+    user: AuthenticatedUser = Depends(require_admin),
 ):
     try:
         result = await model_catalog.probe_channel_by_id(channel_id)
@@ -420,7 +456,7 @@ async def discover_models(
 @app.post("/rag/model-channels/{channel_id}/sync", response_model=CatalogModelListResponse)
 async def sync_models(
     channel_id: UUID,
-    user: AuthenticatedUser = Depends(require_user),
+    user: AuthenticatedUser = Depends(require_admin),
 ):
     try:
         models = await model_catalog.sync_models(channel_id)
@@ -442,7 +478,7 @@ async def catalog_models(
 @app.post("/rag/models", response_model=CatalogModel, status_code=201)
 async def create_catalog_model(
     payload: CreateCatalogModelRequest,
-    user: AuthenticatedUser = Depends(require_user),
+    user: AuthenticatedUser = Depends(require_admin),
 ):
     if not model_catalog.get_channel(payload.channel_id):
         raise HTTPException(404, "渠道不存在")
@@ -456,7 +492,7 @@ async def create_catalog_model(
 async def update_catalog_model(
     model_id: UUID,
     payload: UpdateCatalogModelRequest,
-    user: AuthenticatedUser = Depends(require_user),
+    user: AuthenticatedUser = Depends(require_admin),
 ):
     model = model_catalog.update_model(model_id, payload)
     if not model:
@@ -467,7 +503,7 @@ async def update_catalog_model(
 @app.delete("/rag/models/{model_id}", status_code=204)
 async def delete_catalog_model(
     model_id: UUID,
-    user: AuthenticatedUser = Depends(require_user),
+    user: AuthenticatedUser = Depends(require_admin),
 ):
     if not model_catalog.delete_model(model_id):
         raise HTTPException(404, "模型不存在")
@@ -482,7 +518,7 @@ async def get_model_settings(user: AuthenticatedUser = Depends(require_user)):
 @app.patch("/rag/model-settings", response_model=ModelSettings)
 async def update_model_settings(
     payload: UpdateModelSettingsRequest,
-    user: AuthenticatedUser = Depends(require_user),
+    user: AuthenticatedUser = Depends(require_admin),
 ):
     try:
         return ModelSettings(**model_catalog.save_settings(payload))
@@ -493,7 +529,7 @@ async def update_model_settings(
 
 
 @app.post("/rag/model-settings/bootstrap", response_model=ModelSettings)
-async def bootstrap_model_settings(user: AuthenticatedUser = Depends(require_user)):
+async def bootstrap_model_settings(user: AuthenticatedUser = Depends(require_admin)):
     """Import the current .env model values into editable database rows once."""
     return ModelSettings(**model_catalog.bootstrap_from_env())
 
@@ -519,7 +555,14 @@ async def document_original(document_id: str, user: AuthenticatedUser = Depends(
     if not record:
         raise HTTPException(404, "Document not found")
     data, content_type = object_storage.stream(record.original_object_key)
-    return Response(content=data, media_type=content_type)
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "sandbox",
+    }
+    media_type = (content_type or "application/octet-stream").split(";", 1)[0].strip().lower()
+    if media_type != "application/pdf":
+        headers["Content-Disposition"] = "attachment"
+    return Response(content=data, media_type=content_type, headers=headers)
 
 
 @app.get("/rag/conversations", response_model=ConversationListResponse)
@@ -563,6 +606,38 @@ async def update_conversation(
     return conversation
 
 
+@app.delete("/rag/conversations/{conversation_id}", status_code=204)
+async def delete_conversation(
+    conversation_id: UUID,
+    user: AuthenticatedUser = Depends(require_user),
+):
+    if not chat_catalog.delete_conversation(conversation_id, user.id):
+        raise HTTPException(404, "Conversation not found")
+    return Response(status_code=204)
+
+
+@app.post("/rag/conversations/{conversation_id}/fork", response_model=ConversationDetail, status_code=201)
+async def fork_conversation(
+    conversation_id: UUID,
+    payload: ForkConversationRequest,
+    user: AuthenticatedUser = Depends(require_user),
+):
+    try:
+        forked = chat_catalog.fork_conversation(
+            conversation_id,
+            user.id,
+            up_to_message_id=payload.up_to_message_id,
+            title=payload.title,
+        )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not forked:
+        raise HTTPException(404, "Conversation not found")
+    return forked
+
+
 @app.post("/rag/conversations/{conversation_id}/messages", response_model=SendMessageResponse)
 async def send_message(
     conversation_id: UUID,
@@ -572,16 +647,21 @@ async def send_message(
     before = chat_catalog.get_conversation(conversation_id, user.id)
     if not before:
         raise HTTPException(404, "Conversation not found")
+    question = payload.question.strip()
+    if not question:
+        raise HTTPException(400, "问题不能为空")
+    should_generate_title = before.title == "新聊天"
     context = ChatContextBuilder(max_chars=max(1000, settings.context_max_chars // 5)).build(
         before.summary,
         before.messages,
-        payload.question,
+        question,
         before.summarized_through_message_id,
     )
-    started = chat_catalog.start_turn(conversation_id, user.id, payload.question.strip())
+    started = chat_catalog.start_turn(conversation_id, user.id, question)
     if not started:
         raise HTTPException(404, "Conversation not found")
     conversation, user_message, pending_assistant = started
+    query_kwargs = {"thinking": payload.thinking} if payload.thinking is not None else {}
     try:
         result = await run_query(
             payload.question.strip(),
@@ -590,6 +670,7 @@ async def send_message(
             retrieval_query=context.retrieval_query,
             prompt_history=context.prompt_history,
             knowledge_base_ids=before.knowledge_base_ids,
+            **query_kwargs,
         )
         if result.status == "unavailable":
             assistant_message = chat_catalog.fail_turn(
@@ -606,6 +687,17 @@ async def send_message(
                 result.confidence,
                 [step.model_dump() for step in result.trace],
             )
+            if assistant_message is None:
+                raise HTTPException(404, "会话已删除")
+            if should_generate_title and hasattr(chat_catalog, "update_title"):
+                try:
+                    ai_title = await OllamaClient().summarize_title(payload.question.strip(), result.answer)
+                    if ai_title:
+                        updated_conv = chat_catalog.update_title(conversation_id, user.id, ai_title)
+                        if updated_conv:
+                            conversation = updated_conv
+                except Exception:
+                    pass
         if context.messages_to_summarize:
             transcript = "\n".join(
                 f"{'用户' if item.role == 'user' else '助手'}：{item.content}"
@@ -632,6 +724,270 @@ async def send_message(
         conversation=conversation,
         user_message=user_message,
         assistant_message=assistant_message,
+    )
+
+
+_background_tasks: set[asyncio.Task] = set()
+
+
+def _schedule_background_task(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return task
+
+
+async def _post_turn_background(
+    *,
+    conversation_id: UUID,
+    owner_id: UUID,
+    question: str,
+    answer: str,
+    should_generate_title: bool,
+    existing_summary: str,
+    messages_to_summarize: list,
+) -> None:
+    if should_generate_title and hasattr(chat_catalog, "update_title"):
+        try:
+            ai_title = await OllamaClient().summarize_title(question, answer)
+            if ai_title:
+                chat_catalog.update_title(conversation_id, owner_id, ai_title)
+        except Exception:
+            pass
+    if messages_to_summarize:
+        transcript = "\n".join(
+            f"{'用户' if item.role == 'user' else '助手'}：{item.content}"
+            for item in messages_to_summarize
+        )
+        try:
+            summary = await OllamaClient().summarize_conversation(existing_summary, transcript)
+            if summary:
+                chat_catalog.update_summary(
+                    conversation_id,
+                    owner_id,
+                    summary,
+                    messages_to_summarize[-1].id,
+                )
+        except Exception:
+            pass
+
+
+def _sse_event(payload: dict) -> str:
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _stream_conversation_turn(
+    *,
+    conversation_id: UUID,
+    user: AuthenticatedUser,
+    question: str,
+    before: ConversationDetail,
+    conversation: ConversationSummary,
+    user_message,
+    pending_assistant,
+    should_generate_title: bool,
+    thinking: bool | None = None,
+) -> StreamingResponse:
+    context = ChatContextBuilder(max_chars=max(1000, settings.context_max_chars // 5)).build(
+        before.summary,
+        before.messages,
+        question,
+        before.summarized_through_message_id,
+    )
+
+    async def event_stream():
+        queue: asyncio.Queue[dict | None] = asyncio.Queue()
+        streamed_chunks: list[str] = []
+
+        async def on_event(event: dict) -> None:
+            event_type = event.get("type")
+            if event_type == "delta" and isinstance(event.get("delta"), str):
+                streamed_chunks.append(event["delta"])
+            elif event_type == "clear_delta":
+                streamed_chunks.clear()
+            await queue.put(event)
+
+        async def run_turn() -> None:
+            nonlocal conversation
+            try:
+                query_kwargs = {"thinking": thinking} if thinking is not None else {}
+                result = await run_query(
+                    question,
+                    user.id,
+                    before.selected_document_ids,
+                    retrieval_query=context.retrieval_query,
+                    prompt_history=context.prompt_history,
+                    knowledge_base_ids=before.knowledge_base_ids,
+                    on_event=on_event,
+                    **query_kwargs,
+                )
+                if result.status == "unavailable":
+                    assistant_message = chat_catalog.fail_turn(
+                        pending_assistant.id,
+                        user.id,
+                        result.answer,
+                    )
+                    if assistant_message is None:
+                        await queue.put({"type": "error", "error": "会话已删除"})
+                        return
+                    await queue.put({
+                        "type": "error",
+                        "error": result.answer,
+                        "conversation": conversation.model_dump(mode="json"),
+                        "user_message": user_message.model_dump(mode="json"),
+                        "assistant_message": assistant_message.model_dump(mode="json"),
+                    })
+                else:
+                    assistant_message = chat_catalog.finish_turn(
+                        pending_assistant.id,
+                        user.id,
+                        result.answer,
+                        result.citations,
+                        result.confidence,
+                        [step.model_dump() for step in result.trace],
+                    )
+                    if assistant_message is None:
+                        await queue.put({"type": "error", "error": "会话已删除"})
+                        return
+                    await queue.put({
+                        "type": "done",
+                        "conversation": conversation.model_dump(mode="json"),
+                        "user_message": user_message.model_dump(mode="json"),
+                        "assistant_message": assistant_message.model_dump(mode="json"),
+                    })
+                    if (should_generate_title and hasattr(chat_catalog, "update_title")) or context.messages_to_summarize:
+                        _schedule_background_task(
+                            _post_turn_background(
+                                conversation_id=conversation_id,
+                                owner_id=user.id,
+                                question=question,
+                                answer=result.answer,
+                                should_generate_title=should_generate_title,
+                                existing_summary=before.summary,
+                                messages_to_summarize=list(context.messages_to_summarize),
+                            )
+                        )
+            except asyncio.CancelledError:
+                try:
+                    chat_catalog.fail_turn(pending_assistant.id, user.id, "已停止生成")
+                except Exception:
+                    pass
+                raise
+            except Exception:
+                assistant_message = chat_catalog.fail_turn(
+                    pending_assistant.id,
+                    user.id,
+                    "回答生成失败，请稍后重试",
+                )
+                await queue.put({
+                    "type": "error",
+                    "error": "回答生成失败，请稍后重试",
+                    "conversation": conversation.model_dump(mode="json"),
+                    "user_message": user_message.model_dump(mode="json"),
+                    "assistant_message": assistant_message.model_dump(mode="json"),
+                })
+            finally:
+                await queue.put(None)
+
+        yield _sse_event({
+            "type": "turn_started",
+            "conversation": conversation.model_dump(mode="json"),
+            "user_message": user_message.model_dump(mode="json"),
+            "assistant_message": pending_assistant.model_dump(mode="json"),
+        })
+
+        task = asyncio.create_task(run_turn())
+        try:
+            while True:
+                event = await queue.get()
+                if event is None:
+                    break
+                yield _sse_event(event)
+        except asyncio.CancelledError:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            raise
+        finally:
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.post("/rag/conversations/{conversation_id}/messages/stream")
+async def stream_message(
+    conversation_id: UUID,
+    payload: SendMessageRequest,
+    user: AuthenticatedUser = Depends(require_user),
+):
+    before = chat_catalog.get_conversation(conversation_id, user.id)
+    if not before:
+        raise HTTPException(404, "Conversation not found")
+    question = payload.question.strip()
+    if not question:
+        raise HTTPException(400, "问题不能为空")
+    should_generate_title = before.title == "新聊天"
+    started = chat_catalog.start_turn(conversation_id, user.id, question)
+    if not started:
+        raise HTTPException(404, "Conversation not found")
+    conversation, user_message, pending_assistant = started
+    return _stream_conversation_turn(
+        conversation_id=conversation_id,
+        user=user,
+        question=question,
+        before=before,
+        conversation=conversation,
+        user_message=user_message,
+        pending_assistant=pending_assistant,
+        should_generate_title=should_generate_title,
+        thinking=payload.thinking,
+    )
+
+
+@app.post("/rag/conversations/{conversation_id}/messages/{message_id}/regenerate")
+async def regenerate_message(
+    conversation_id: UUID,
+    message_id: UUID,
+    payload: RegenerateMessageRequest | None = None,
+    user: AuthenticatedUser = Depends(require_user),
+):
+    try:
+        prepared = chat_catalog.prepare_regenerate(conversation_id, message_id, user.id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not prepared:
+        raise HTTPException(404, "Message not found")
+    before, conversation, user_message, pending_assistant = prepared
+    question = user_message.content.strip()
+    should_generate_title = (
+        len(before.messages) == 0
+        and (conversation.title == "新聊天" or conversation.title == question[:36])
+    )
+    return _stream_conversation_turn(
+        conversation_id=conversation_id,
+        user=user,
+        question=question,
+        before=before,
+        conversation=conversation,
+        user_message=user_message,
+        pending_assistant=pending_assistant,
+        should_generate_title=should_generate_title,
+        thinking=payload.thinking if payload is not None else None,
     )
 
 
