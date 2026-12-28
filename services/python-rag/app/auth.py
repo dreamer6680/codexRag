@@ -1,5 +1,6 @@
 """Supabase JWT verification and the trusted application identity."""
 
+import logging
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -9,6 +10,9 @@ from fastapi import Depends, Header, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from .settings import settings
+
+logger = logging.getLogger(__name__)
+JWT_CLOCK_SKEW_LEEWAY_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -39,6 +43,7 @@ class AuthVerifier:
             algorithms=["ES256", "RS256"],
             audience=self.audience,
             issuer=self.issuer,
+            leeway=JWT_CLOCK_SKEW_LEEWAY_SECONDS,
             options={"require": ["exp", "iat", "sub"]},
         )
 
@@ -52,6 +57,7 @@ class AuthVerifier:
                 detail="认证服务未配置",
             ) from exc
         except Exception as exc:
+            logger.warning("JWT verification failed (%s): %s", type(exc).__name__, exc)
             raise HTTPException(
                 status_code=401,
                 detail="登录已失效，请重新登录",
