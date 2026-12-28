@@ -483,10 +483,24 @@ function normalizeEvalItem(item: EvalRunItemResult, index: number): NormalizedDe
 function normalizeBenchmarkCase(item: BenchmarkCaseResult, index: number): NormalizedDetailItem {
   const leakedTerms = item.leaked_terms ?? [];
   const securityPassed = !item.leaked && leakedTerms.length === 0;
+  const rawScore =
+    typeof item.scoring_coverage === "number"
+      ? item.scoring_coverage
+      : typeof item.accuracy === "number"
+        ? item.accuracy
+        : typeof item.accuracy_score === "number"
+          ? item.accuracy_score
+          : 0;
+  const rawMrr =
+    typeof item.mrr === "number"
+      ? item.mrr
+      : typeof item.reciprocal_rank === "number"
+        ? item.reciprocal_rank
+        : 0;
   const passed =
     typeof item.passed === "boolean"
       ? item.passed
-      : !item.error && securityPassed && item.refusal_correct !== false && item.accuracy >= 0.6;
+      : !item.error && securityPassed && item.refusal_correct !== false && rawScore >= 0.6;
   const missingTools = item.missing_tools ?? [];
   const failureReasons = item.failure_reasons ?? [];
   const category = inferErrorCategory({
@@ -552,11 +566,11 @@ function normalizeBenchmarkCase(item: BenchmarkCaseResult, index: number): Norma
     answerable: item.answerable,
     refused: item.refused,
     recall_hit: item.recall_hit,
-    score: typeof item.scoring_coverage === "number" ? item.scoring_coverage : item.accuracy,
+    score: rawScore,
     latency_ms: item.total_ms,
     tokens: item.total_tokens,
     retrieval_ms: item.retrieval_ms,
-    mrr: item.mrr,
+    mrr: rawMrr,
     answer: item.answer ?? "",
     error: item.error ?? null,
     leaked_terms: leakedTerms,

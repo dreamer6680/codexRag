@@ -389,8 +389,10 @@ export interface BenchmarkCaseResult {
   completion_tokens?: number;
   total_tokens: number;
   recall_hit: boolean;
-  mrr: number;
-  accuracy: number;
+  mrr?: number;
+  reciprocal_rank?: number;
+  accuracy?: number;
+  accuracy_score?: number;
   citation_precision?: number;
   refusal_correct?: boolean;
   cache_hit?: boolean;
