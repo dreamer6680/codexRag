@@ -1,0 +1,567 @@
+export type TenantRole =
+  | "platform_admin"
+  | "tenant_admin"
+  | "dept_editor"
+  | "member"
+  | "auditor";
+
+export type VisibilityLevel = "private" | "department" | "tenant";
+
+export type BusinessEntityKey =
+  | "products"
+  | "customers"
+  | "orders"
+  | "inventory"
+  | "shipments"
+  | "after_sales"
+  | "promotions"
+  | "reviews"
+  | "service_tickets";
+
+export interface TenantDepartment {
+  id: string;
+  tenant_id: string;
+  name: string;
+  code?: string;
+}
+
+export interface TenantInfo {
+  id: string;
+  slug: string;
+  name: string;
+  role: TenantRole;
+  departments?: TenantDepartment[];
+  status?: string;
+  created_at?: string;
+}
+
+export interface TenantUsage {
+  tenant_id: string;
+  month?: string;
+  used_tokens: number;
+  monthly_token_quota: number;
+  request_count?: number;
+}
+
+export interface AgentProfile {
+  id: string;
+  tenant_id: string;
+  name: string;
+  description?: string;
+  mode: "pipeline" | "agentic" | "hybrid";
+  tools: string[];
+  max_tool_calls: number;
+  is_default?: boolean;
+  system_prompt?: string;
+  created_at?: string;
+}
+
+export interface AgentProfilePayload {
+  name: string;
+  description?: string;
+  mode: "pipeline" | "agentic" | "hybrid";
+  tools: string[];
+  max_tool_calls: number;
+  is_default?: boolean;
+  system_prompt?: string;
+}
+
+export interface TenantConnector {
+  id: string;
+  tenant_id: string;
+  name: string;
+  type: "http" | "mcp";
+  endpoint_url: string;
+  description?: string;
+  require_approval: boolean;
+  enabled?: boolean;
+  last_probe_status?: "ok" | "error" | "unknown";
+  last_probe_latency_ms?: number | null;
+}
+
+export interface ConnectorPayload {
+  name: string;
+  type: "http" | "mcp";
+  endpoint_url: string;
+  description?: string;
+  require_approval: boolean;
+}
+
+export interface ConnectorProbeResult {
+  ok: boolean;
+  status_code?: number;
+  latency_ms?: number;
+  message?: string;
+}
+
+export interface MemoryItem {
+  id: string;
+  tenant_id: string;
+  scope: "user" | "tenant";
+  key: string;
+  content: string;
+  updated_at?: string;
+}
+
+export interface MemoryUpsertPayload {
+  scope: "user" | "tenant";
+  key: string;
+  content: string;
+}
+
+export interface BusinessFieldSchema {
+  name: string;
+  label: string;
+  type: "string" | "number" | "boolean" | "date" | "enum" | "json";
+  required?: boolean;
+  sensitive?: boolean;
+  options?: string[];
+}
+
+export interface BusinessEntitySchema {
+  entity: BusinessEntityKey;
+  label: string;
+  description?: string;
+  fields: BusinessFieldSchema[];
+}
+
+export interface BusinessRow {
+  id: string;
+  [key: string]: unknown;
+}
+
+export interface SamplePreviewRow {
+  row: Record<string, unknown>;
+  errors?: string[];
+}
+
+export interface SamplePreviewResult {
+  entity: BusinessEntityKey;
+  rows: SamplePreviewRow[];
+  valid_count: number;
+  invalid_count: number;
+}
+
+export type ApprovalStatus = "pending" | "approved" | "executed" | "rejected" | "failed";
+
+export interface ApprovalRecord {
+  id: string;
+  tenant_id?: string;
+  tool_name: string;
+  summary: string;
+  arguments: Record<string, unknown>;
+  idempotency_key: string;
+  status: ApprovalStatus;
+  decision_note?: string | null;
+  created_at?: string;
+  decided_at?: string | null;
+}
+
+export interface EvalDatasetSummary {
+  id: string;
+  name: string;
+  track: "track_a" | "track_b" | string;
+  category?: string;
+  item_count: number;
+  reviewed_count?: number;
+}
+
+export interface EvalItem {
+  id: string;
+  dataset_id: string;
+  track?: string;
+  category?: string;
+  question: string;
+  expected_behavior?: string;
+  gold_answer?: string;
+  review_status?: "pending" | "approved" | "rejected";
+}
+
+export interface EvalDatasetDetail extends EvalDatasetSummary {
+  items: EvalItem[];
+}
+
+export interface EvalRunRecord {
+  id: string;
+  dataset_id: string;
+  dataset_name?: string;
+  mode: "pipeline" | "agentic";
+  accuracy_score: number;
+  citation_precision?: number;
+  avg_latency_ms?: number;
+  security_leak_count: number;
+  security_gate_passed: boolean;
+  created_at?: string;
+}
+
+export type InspectionRootCause =
+  | "missing_knowledge"
+  | "permission_denied"
+  | "tool_failure"
+  | "ambiguous_query"
+  | "data_staleness"
+  | "policy_refusal";
+
+export interface InspectionGap {
+  id: string;
+  query: string;
+  root_cause: InspectionRootCause;
+  occurrence_count: number;
+  sample_answer?: string;
+  converted_eval_item_id?: string | null;
+  created_at?: string;
+}
+
+export interface PlatformRequestOptions {
+  tenantId?: string | null;
+  signal?: AbortSignal;
+}
+
+export class PlatformApiError extends Error {
+  status: number;
+  detail: string;
+
+  constructor(status: number, detail: string) {
+    super(detail);
+    this.name = "PlatformApiError";
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+async function platformFetch<T>(
+  path: string,
+  init: RequestInit = {},
+  options: PlatformRequestOptions = {},
+): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (options.tenantId) {
+    headers.set("X-Tenant-Id", options.tenantId);
+  }
+  if (init.body && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  const response = await fetch(`/api/platform/${path.replace(/^\/+/, "")}`, {
+    ...init,
+    headers,
+    signal: options.signal ?? init.signal,
+  });
+
+  if (!response.ok) {
+    let detail = `请求失败 (${response.status})`;
+    try {
+      const data = (await response.json()) as { detail?: string; message?: string };
+      if (data?.detail) detail = data.detail;
+      else if (data?.message) detail = data.message;
+    } catch {
+      // ignore non-JSON error body
+    }
+    throw new PlatformApiError(response.status, detail);
+  }
+
+  if (response.status === 204) {
+    return undefined as T;
+  }
+  return (await response.json()) as T;
+}
+
+// --- Tenants & Departments ---
+
+export function listTenants(options?: PlatformRequestOptions): Promise<TenantInfo[]> {
+  return platformFetch<TenantInfo[]>("tenants", { method: "GET" }, options);
+}
+
+export function createTenant(
+  payload: { name: string; slug: string },
+  options?: PlatformRequestOptions,
+): Promise<TenantInfo> {
+  return platformFetch<TenantInfo>(
+    "tenants",
+    { method: "POST", body: JSON.stringify(payload) },
+    options,
+  );
+}
+
+export function listDepartments(options?: PlatformRequestOptions): Promise<TenantDepartment[]> {
+  return platformFetch<TenantDepartment[]>("departments", { method: "GET" }, options);
+}
+
+export function getTenantUsage(options?: PlatformRequestOptions): Promise<TenantUsage> {
+  return platformFetch<TenantUsage>("tenants/usage", { method: "GET" }, options);
+}
+
+// --- Agents, Connectors & Memories ---
+
+export function listAgents(options?: PlatformRequestOptions): Promise<AgentProfile[]> {
+  return platformFetch<AgentProfile[]>("agents", { method: "GET" }, options);
+}
+
+export function createAgent(
+  payload: AgentProfilePayload,
+  options?: PlatformRequestOptions,
+): Promise<AgentProfile> {
+  return platformFetch<AgentProfile>(
+    "agents",
+    { method: "POST", body: JSON.stringify(payload) },
+    options,
+  );
+}
+
+export function updateAgent(
+  agentId: string,
+  payload: Partial<AgentProfilePayload>,
+  options?: PlatformRequestOptions,
+): Promise<AgentProfile> {
+  return platformFetch<AgentProfile>(
+    `agents/${encodeURIComponent(agentId)}`,
+    { method: "PATCH", body: JSON.stringify(payload) },
+    options,
+  );
+}
+
+export function deleteAgent(
+  agentId: string,
+  options?: PlatformRequestOptions,
+): Promise<{ deleted?: boolean } | void> {
+  return platformFetch<{ deleted?: boolean } | void>(
+    `agents/${encodeURIComponent(agentId)}`,
+    { method: "DELETE" },
+    options,
+  );
+}
+
+export function listConnectors(options?: PlatformRequestOptions): Promise<TenantConnector[]> {
+  return platformFetch<TenantConnector[]>("connectors", { method: "GET" }, options);
+}
+
+export function createConnector(
+  payload: ConnectorPayload,
+  options?: PlatformRequestOptions,
+): Promise<TenantConnector> {
+  return platformFetch<TenantConnector>(
+    "connectors",
+    { method: "POST", body: JSON.stringify(payload) },
+    options,
+  );
+}
+
+export function probeConnector(
+  connectorId: string,
+  options?: PlatformRequestOptions,
+): Promise<ConnectorProbeResult> {
+  return platformFetch<ConnectorProbeResult>(
+    `connectors/${encodeURIComponent(connectorId)}/probe`,
+    { method: "POST" },
+    options,
+  );
+}
+
+export function listMemories(
+  scope?: "user" | "tenant",
+  options?: PlatformRequestOptions,
+): Promise<MemoryItem[]> {
+  const query = scope ? `?scope=${encodeURIComponent(scope)}` : "";
+  return platformFetch<MemoryItem[]>(`memories${query}`, { method: "GET" }, options);
+}
+
+export function upsertMemory(
+  payload: MemoryUpsertPayload,
+  options?: PlatformRequestOptions,
+): Promise<MemoryItem> {
+  return platformFetch<MemoryItem>(
+    "memories",
+    { method: "POST", body: JSON.stringify(payload) },
+    options,
+  );
+}
+
+export function deleteMemory(
+  memoryId: string,
+  options?: PlatformRequestOptions,
+): Promise<{ deleted?: boolean } | void> {
+  return platformFetch<{ deleted?: boolean } | void>(
+    `memories/${encodeURIComponent(memoryId)}`,
+    { method: "DELETE" },
+    options,
+  );
+}
+
+// --- Business Data ---
+
+export function listBusinessSchemas(
+  options?: PlatformRequestOptions,
+): Promise<BusinessEntitySchema[]> {
+  return platformFetch<BusinessEntitySchema[]>("business-data/schemas", { method: "GET" }, options);
+}
+
+export function listBusinessRows(
+  entity: BusinessEntityKey,
+  params?: { q?: string; limit?: number; offset?: number },
+  options?: PlatformRequestOptions,
+): Promise<{ rows: BusinessRow[]; total?: number }> {
+  const search = new URLSearchParams();
+  if (params?.q) search.set("q", params.q);
+  if (typeof params?.limit === "number") search.set("limit", String(params.limit));
+  if (typeof params?.offset === "number") search.set("offset", String(params.offset));
+  const qs = search.toString();
+  return platformFetch<{ rows: BusinessRow[]; total?: number }>(
+    `business-data/${encodeURIComponent(entity)}${qs ? `?${qs}` : ""}`,
+    { method: "GET" },
+    options,
+  );
+}
+
+export function createBusinessRow(
+  entity: BusinessEntityKey,
+  payload: Record<string, unknown>,
+  options?: PlatformRequestOptions,
+): Promise<BusinessRow> {
+  return platformFetch<BusinessRow>(
+    `business-data/${encodeURIComponent(entity)}`,
+    { method: "POST", body: JSON.stringify(payload) },
+    options,
+  );
+}
+
+export function deleteBusinessRow(
+  entity: BusinessEntityKey,
+  rowId: string,
+  options?: PlatformRequestOptions,
+): Promise<{ deleted?: boolean } | void> {
+  return platformFetch<{ deleted?: boolean } | void>(
+    `business-data/${encodeURIComponent(entity)}/${encodeURIComponent(rowId)}`,
+    { method: "DELETE" },
+    options,
+  );
+}
+
+export function generateSamplePreview(
+  entity: BusinessEntityKey,
+  payload: { count: number; prompt?: string },
+  options?: PlatformRequestOptions,
+): Promise<SamplePreviewResult> {
+  return platformFetch<SamplePreviewResult>(
+    `business-data/${encodeURIComponent(entity)}/sample-preview`,
+    { method: "POST", body: JSON.stringify(payload) },
+    options,
+  );
+}
+
+export function commitSamplePreview(
+  entity: BusinessEntityKey,
+  payload: { rows: Record<string, unknown>[] },
+  options?: PlatformRequestOptions,
+): Promise<{ inserted: number }> {
+  return platformFetch<{ inserted: number }>(
+    `business-data/${encodeURIComponent(entity)}/sample-commit`,
+    { method: "POST", body: JSON.stringify(payload) },
+    options,
+  );
+}
+
+// --- Approvals ---
+
+export function listApprovals(
+  status?: ApprovalStatus,
+  options?: PlatformRequestOptions,
+): Promise<ApprovalRecord[]> {
+  const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+  return platformFetch<ApprovalRecord[]>(`approvals${qs}`, { method: "GET" }, options);
+}
+
+export function decideApproval(
+  approvalId: string,
+  payload: { decision: "approve" | "reject"; note?: string },
+  options?: PlatformRequestOptions,
+): Promise<ApprovalRecord> {
+  return platformFetch<ApprovalRecord>(
+    `approvals/${encodeURIComponent(approvalId)}/decide`,
+    { method: "POST", body: JSON.stringify(payload) },
+    options,
+  );
+}
+
+// --- Evaluation Lab & Inspection ---
+
+export function seedSandbox(
+  options?: PlatformRequestOptions,
+): Promise<{ status: string; tenants?: string[]; message?: string }> {
+  return platformFetch<{ status: string; tenants?: string[]; message?: string }>(
+    "sandbox/seed",
+    { method: "POST" },
+    options,
+  );
+}
+
+export function listEvalDatasets(
+  options?: PlatformRequestOptions,
+): Promise<EvalDatasetSummary[]> {
+  return platformFetch<EvalDatasetSummary[]>("eval/datasets", { method: "GET" }, options);
+}
+
+export function getEvalDataset(
+  datasetId: string,
+  options?: PlatformRequestOptions,
+): Promise<EvalDatasetDetail> {
+  return platformFetch<EvalDatasetDetail>(
+    `eval/datasets/${encodeURIComponent(datasetId)}`,
+    { method: "GET" },
+    options,
+  );
+}
+
+export function reviewEvalItem(
+  itemId: string,
+  payload: { review_status: "approved" | "rejected"; note?: string },
+  options?: PlatformRequestOptions,
+): Promise<EvalItem> {
+  return platformFetch<EvalItem>(
+    `eval/items/${encodeURIComponent(itemId)}/review`,
+    { method: "PATCH", body: JSON.stringify(payload) },
+    options,
+  );
+}
+
+export function runEvaluation(
+  payload: { dataset_id: string; mode: "pipeline" | "agentic" },
+  options?: PlatformRequestOptions,
+): Promise<EvalRunRecord> {
+  return platformFetch<EvalRunRecord>(
+    "eval/runs",
+    { method: "POST", body: JSON.stringify(payload) },
+    options,
+  );
+}
+
+export function listEvalRuns(options?: PlatformRequestOptions): Promise<EvalRunRecord[]> {
+  return platformFetch<EvalRunRecord[]>("eval/runs", { method: "GET" }, options);
+}
+
+export function runInspectionScan(
+  options?: PlatformRequestOptions,
+): Promise<{ scanned: number; gaps_found: number }> {
+  return platformFetch<{ scanned: number; gaps_found: number }>(
+    "inspection/scan",
+    { method: "POST" },
+    options,
+  );
+}
+
+export function listInspectionGaps(
+  options?: PlatformRequestOptions,
+): Promise<InspectionGap[]> {
+  return platformFetch<InspectionGap[]>("inspection/gaps", { method: "GET" }, options);
+}
+
+export function convertGapToEval(
+  gapId: string,
+  payload?: { dataset_id?: string },
+  options?: PlatformRequestOptions,
+): Promise<{ eval_item_id: string }> {
+  return platformFetch<{ eval_item_id: string }>(
+    `inspection/gaps/${encodeURIComponent(gapId)}/convert`,
+    { method: "POST", body: JSON.stringify(payload ?? {}) },
+    options,
+  );
+}

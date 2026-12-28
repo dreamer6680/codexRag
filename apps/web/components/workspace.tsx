@@ -1,6 +1,7 @@
 "use client";
 
-import { FormEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { ChevronLeft, ChevronRight, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -11,17 +12,43 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { ChatPanel } from "@/components/chat-panel";
-import { ChatSidebar } from "@/components/chat-sidebar";
+import { ChatSidebar, type SidebarView } from "@/components/chat-sidebar";
 import { DocumentDetailView, type DocumentDetail } from "@/components/document-detail-view";
 import { ModelsView } from "@/components/models-view";
+import { TenantSwitcher } from "@/components/platform/tenant-switcher";
+import { AgentsHubView } from "@/components/platform/agents-hub-view";
+import { BusinessDataView } from "@/components/platform/business-data-view";
+import { EvalLabView } from "@/components/platform/eval-lab-view";
+import { ApprovalCard } from "@/components/platform/approval-card";
+import {
+  decideApproval,
+  getTenantUsage,
+  listApprovals,
+  listTenants,
+  type ApprovalRecord,
+  type TenantInfo,
+  type TenantUsage,
+} from "@/lib/platform-api";
 import {
   appendPendingTurn,
+  appendStreamDelta,
+  appendStreamStep,
+  appendStreamThinking,
+  applyStreamStarted,
+  applyStreamStatus,
+  applyStreamToolEnd,
+  applyStreamToolStart,
+  cancelPendingTurn,
+  clearStreamDelta,
   completePendingTurn,
   failPendingTurn,
+  prepareRegenerateTurn,
+  replaceAssistantMessage,
   type ChatMessage,
   type ConversationDetail,
   type ConversationListItem,
 } from "@/lib/chat-state";
+import { readChatStream } from "@/lib/chat-stream";
 import {
   candidatesFromDataTransfer,
   candidatesFromFileList,
@@ -47,37 +74,252 @@ type DocumentRecord = {
   updated_at?: string | null;
 };
 type KnowledgeBaseRecord = { id: string; name: string; description?: string; document_count: number };
-type View = "chat" | "documents" | "detail" | "models";
+type View = SidebarView | "detail";
+type NoticeState = { message: string; tone: "info" | "error" };
+
+const subscribeNoop = () => () => {};
+const getClientHydrated = () => true;
+const getServerHydrated = () => false;
 
 export function Workspace() {
+  const isHydrated = useSyncExternalStore(
+    subscribeNoop,
+    getClientHydrated,
+    getServerHydrated,
+  );
   const [view, setView] = useState<View>("chat");
+
+  function syncUrl(next: View, docId?: string | null) {
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    if (next === "chat") {
+      url.searchParams.delete("view");
+      url.searchParams.delete("doc");
+    } else if (next === "detail" && docId) {
+      url.searchParams.set("view", "detail");
+      url.searchParams.set("doc", docId);
+    } else {
+      url.searchParams.set("view", next === "detail" ? "documents" : next);
+      url.searchParams.delete("doc");
+    }
+    window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+  }
+
+  function switchView(next: View, docId?: string | null) {
+    userNavigatedRef.current = true;
+    if (next !== "detail") {
+      openDocSeqRef.current += 1;
+      openDocAbortRef.current?.abort();
+      openDocAbortRef.current = null;
+    }
+    setView(next);
+    syncUrl(next, docId);
+  }
+
   const [documents, setDocuments] = useState<DocumentRecord[]>([]);
   const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBaseRecord[]>([]);
   const [conversations, setConversations] = useState<ConversationListItem[]>([]);
+  const conversationsRef = useRef<ConversationListItem[]>([]);
+  conversationsRef.current = conversations;
+  const [loadingConversations, setLoadingConversations] = useState(true);
+  const [loadingConversation, setLoadingConversation] = useState(false);
+  const [deletingConversationId, setDeletingConversationId] = useState<string | null>(null);
+  const [forkingMessageId, setForkingMessageId] = useState<string | null>(null);
+  const [movingDocumentIds, setMovingDocumentIds] = useState<string[]>([]);
+  const movingDocumentIdsRef = useRef<Set<string>>(new Set());
+  const [draftResetKey, setDraftResetKey] = useState(0);
   const [activeId, setActiveId] = useState<string | null>(null);
   const activeIdRef = useRef<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const messagesRef = useRef<ChatMessage[]>([]);
+  messagesRef.current = messages;
   const [selectedDocumentIds, setSelectedDocumentIds] = useState<string[]>([]);
   const [selectedKnowledgeBaseIds, setSelectedKnowledgeBaseIds] = useState<string[]>([]);
-  const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
+  const [thinkingEnabled, setThinkingEnabled] = useState(true);
+  const sendingRef = useRef(false);
+  const streamAbortRef = useRef<AbortController | null>(null);
+  const openAbortRef = useRef<AbortController | null>(null);
+  const openDocAbortRef = useRef<AbortController | null>(null);
+  const openDocSeqRef = useRef(0);
+  const docFilterSeqRef = useRef(0);
+  const kbFilterSeqRef = useRef(0);
+  const activeAssistantIdRef = useRef<string | null>(null);
+  const userNavigatedRef = useRef(false);
+  const draftGenerationRef = useRef(0);
+  const mountedRef = useRef(true);
+  const pendingRegenerateRef = useRef<{
+    conversationId: string;
+    assistantMessageId: string;
+    snapshot: ChatMessage[];
+    confirmed: boolean;
+  } | null>(null);
+  const streamBatchRef = useRef<{
+    rafId: number | null;
+    conversationId: string | null;
+    assistantId: string | null;
+    delta: string;
+    thinkingByRound: Map<number, string>;
+  }>({
+    rafId: null,
+    conversationId: null,
+    assistantId: null,
+    delta: "",
+    thinkingByRound: new Map(),
+  });
   const [filterSaving, setFilterSaving] = useState(false);
   const [knowledgeBaseSaving, setKnowledgeBaseSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNoticeState] = useState<NoticeState | null>(null);
   const [detail, setDetail] = useState<DocumentDetail | null>(null);
+  const [tenants, setTenants] = useState<TenantInfo[]>([]);
+  const [activeTenantId, setActiveTenantId] = useState<string>("");
+  const [tenantUsage, setTenantUsage] = useState<TenantUsage | null>(null);
+  const [pendingApprovals, setPendingApprovals] = useState<ApprovalRecord[]>([]);
+
+  function setNotice(message: string | null, tone?: "info" | "error") {
+    if (!message) {
+      setNoticeState(null);
+      return;
+    }
+    setNoticeState({
+      message,
+      tone: tone ?? (/(失败|无法|错误|不可用|异常|未找到|超时)/.test(message) ? "error" : "info"),
+    });
+  }
+
+  function cancelStreamBatch() {
+    const batch = streamBatchRef.current;
+    if (batch.rafId !== null && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(batch.rafId);
+    }
+    batch.rafId = null;
+    batch.conversationId = null;
+    batch.assistantId = null;
+    batch.delta = "";
+    batch.thinkingByRound.clear();
+  }
+
+  function clearPendingStreamDelta() {
+    streamBatchRef.current.delta = "";
+    flushStreamBatch();
+  }
+
+  function flushStreamBatch() {
+    const batch = streamBatchRef.current;
+    if (batch.rafId !== null && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(batch.rafId);
+      batch.rafId = null;
+    }
+    const targetConversationId = batch.conversationId;
+    const targetAssistantId = batch.assistantId;
+    const delta = batch.delta;
+    const thinkingEntries = Array.from(batch.thinkingByRound.entries());
+    batch.delta = "";
+    batch.thinkingByRound.clear();
+    if (!targetConversationId || !targetAssistantId) return;
+    if (!delta && !thinkingEntries.length) return;
+    if (activeIdRef.current !== targetConversationId) return;
+    setMessages(current => {
+      let next = current;
+      for (const [round, text] of thinkingEntries) {
+        if (text) {
+          next = appendStreamThinking(next, targetAssistantId, text, round);
+        }
+      }
+      if (delta) {
+        next = appendStreamDelta(next, targetAssistantId, delta);
+      }
+      return next;
+    });
+  }
+
+  function enqueueStreamBatch(
+    conversationId: string,
+    assistantId: string,
+    patch: { delta?: string; thinking?: { round: number; delta: string } },
+  ) {
+    const batch = streamBatchRef.current;
+    if (batch.conversationId !== conversationId || batch.assistantId !== assistantId) {
+      flushStreamBatch();
+      batch.conversationId = conversationId;
+      batch.assistantId = assistantId;
+    }
+    if (patch.delta) {
+      batch.delta += patch.delta;
+    }
+    if (patch.thinking?.delta) {
+      const prev = batch.thinkingByRound.get(patch.thinking.round) ?? "";
+      batch.thinkingByRound.set(patch.thinking.round, `${prev}${patch.thinking.delta}`);
+    }
+    if (typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
+      flushStreamBatch();
+      return;
+    }
+    if (batch.rafId === null) {
+      batch.rafId = window.requestAnimationFrame(() => {
+        batch.rafId = null;
+        flushStreamBatch();
+      });
+    }
+  }
 
   useEffect(() => {
+    mountedRef.current = true;
+    const params = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+    const initialParam = params?.get("view") ?? null;
+    const initialDocId = params?.get("doc") ?? null;
+    const restoredView: View =
+      initialParam === "detail" && initialDocId
+        ? "detail"
+        : initialParam === "documents" ||
+            initialParam === "models" ||
+            initialParam === "agents" ||
+            initialParam === "business" ||
+            initialParam === "eval"
+          ? initialParam
+          : "chat";
+    if (
+      restoredView === "documents" ||
+      restoredView === "models" ||
+      restoredView === "agents" ||
+      restoredView === "business" ||
+      restoredView === "eval"
+    ) {
+      setView(restoredView);
+    } else if (restoredView === "detail" && initialDocId) {
+      void openDocument(initialDocId, { isInitial: true });
+    }
+    void loadPlatformContext();
+    setLoadingConversations(true);
     void Promise.all([
       loadDocuments(),
       loadKnowledgeBases(),
       jsonRequest<{ conversations: ConversationListItem[] }>("/api/conversations"),
     ])
       .then(([, , payload]) => {
+        if (!mountedRef.current) return;
         setConversations(payload.conversations);
-        if (payload.conversations[0]) void openConversation(payload.conversations[0].id);
+        if (payload.conversations[0] && restoredView === "chat" && !userNavigatedRef.current) {
+          void openConversation(payload.conversations[0].id, { isInitial: true });
+        }
       })
-      .catch(error => setNotice(error instanceof Error ? error.message : "无法加载工作区"));
+      .catch(error => {
+        if (mountedRef.current) {
+          setNotice(error instanceof Error ? error.message : "无法加载工作区", "error");
+        }
+      })
+      .finally(() => {
+        if (mountedRef.current) setLoadingConversations(false);
+      });
+
+    return () => {
+      mountedRef.current = false;
+      openAbortRef.current?.abort();
+      openDocAbortRef.current?.abort();
+      streamAbortRef.current?.abort();
+      cancelStreamBatch();
+    };
   }, []);
 
   async function loadDocuments() {
@@ -90,170 +332,820 @@ export function Workspace() {
     setKnowledgeBases(payload.knowledge_bases || []);
   }
 
+  async function loadPlatformContext(preferredTenantId?: string) {
+    try {
+      const list = await listTenants();
+      if (!mountedRef.current || !Array.isArray(list) || !list.length) return;
+      setTenants(list);
+      const nextTenantId =
+        preferredTenantId && list.some(t => t.id === preferredTenantId)
+          ? preferredTenantId
+          : list[0].id;
+      setActiveTenantId(nextTenantId);
+      const [usage, approvals] = await Promise.all([
+        getTenantUsage({ tenantId: nextTenantId }).catch(() => null),
+        listApprovals("pending", { tenantId: nextTenantId }).catch(() => []),
+      ]);
+      if (!mountedRef.current) return;
+      if (usage) setTenantUsage(usage);
+      if (Array.isArray(approvals)) setPendingApprovals(approvals);
+    } catch {
+      // Optional during legacy single-tenant tests when /api/platform is unmocked.
+    }
+  }
+
+  async function handleSwitchTenant(nextTenantId: string) {
+    setActiveTenantId(nextTenantId);
+    setPendingApprovals([]);
+    setTenantUsage(null);
+    await loadPlatformContext(nextTenantId);
+  }
+
+  async function handleApprovalDecision(
+    approvalId: string,
+    decision: "approve" | "reject",
+    note?: string,
+  ) {
+    try {
+      const updated = await decideApproval(
+        approvalId,
+        { decision, note },
+        { tenantId: activeTenantId || undefined },
+      );
+      setPendingApprovals(prev =>
+        prev.map(item => (item.id === approvalId ? updated : item)).filter(item => item.status === "pending"),
+      );
+      setNotice(decision === "approve" ? "已批准并执行操作" : "已拒绝该操作", "info");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "审批操作失败", "error");
+    }
+  }
+
   function activate(id: string | null) {
+    docFilterSeqRef.current += 1;
+    kbFilterSeqRef.current += 1;
     activeIdRef.current = id;
     setActiveId(id);
   }
 
-  async function openConversation(id: string) {
-    activate(id);
-    setView("chat");
-    setMessages([]);
-    const payload = await jsonRequest<ConversationDetail>(`/api/conversations/${id}`);
-    if (activeIdRef.current !== id) return;
-    setMessages(payload.messages);
-    setSelectedDocumentIds(payload.selected_document_ids);
-    setSelectedKnowledgeBaseIds(payload.knowledge_base_ids ?? []);
+  function abortActiveStream() {
+    cancelStreamBatch();
+    pendingRegenerateRef.current = null;
+    if (streamAbortRef.current) {
+      streamAbortRef.current.abort();
+      streamAbortRef.current = null;
+    }
+    activeAssistantIdRef.current = null;
+    sendingRef.current = false;
+    setSending(false);
   }
 
-  async function createConversation(): Promise<ConversationListItem> {
+  async function openConversation(id: string, options?: { isInitial?: boolean }) {
+    if (!options?.isInitial) {
+      userNavigatedRef.current = true;
+    }
+    draftGenerationRef.current += 1;
+    openAbortRef.current?.abort();
+    const controller = new AbortController();
+    openAbortRef.current = controller;
+    abortActiveStream();
+    activate(id);
+    setFilterSaving(false);
+    setKnowledgeBaseSaving(false);
+    if (!options?.isInitial) {
+      switchView("chat");
+    } else {
+      setView("chat");
+    }
+    setMessages([]);
+    setLoadingConversation(true);
+    try {
+      const payload = await jsonRequest<ConversationDetail>(`/api/conversations/${id}`, {
+        signal: controller.signal,
+      });
+      if (activeIdRef.current !== id || controller.signal.aborted) return;
+      setMessages(payload.messages);
+      setSelectedDocumentIds(payload.selected_document_ids);
+      setSelectedKnowledgeBaseIds(payload.knowledge_base_ids ?? []);
+    } catch (error) {
+      if (
+        ((error instanceof DOMException || error instanceof Error) && error.name === "AbortError") ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
+      if (activeIdRef.current === id) {
+        setNotice(error instanceof Error ? error.message : "无法加载对话记录", "error");
+      }
+    } finally {
+      if (openAbortRef.current === controller) {
+        openAbortRef.current = null;
+      }
+      if (activeIdRef.current === id) {
+        setLoadingConversation(false);
+      }
+    }
+  }
+
+  function startNewChat() {
+    userNavigatedRef.current = true;
+    draftGenerationRef.current += 1;
+    openAbortRef.current?.abort();
+    openAbortRef.current = null;
+    abortActiveStream();
+    activate(null);
+    setFilterSaving(false);
+    setKnowledgeBaseSaving(false);
+    setLoadingConversation(false);
+    setMessages([]);
+    setSelectedDocumentIds([]);
+    setSelectedKnowledgeBaseIds([]);
+    setDraftResetKey(current => current + 1);
+    switchView("chat");
+  }
+
+  async function createConversation(
+    draftDocumentIds: string[] = [],
+    draftKnowledgeBaseIds: string[] = [],
+    isStale?: () => boolean,
+  ): Promise<ConversationListItem> {
     const item = await jsonRequest<ConversationListItem>("/api/conversations", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: "{}",
     });
+    if (draftDocumentIds.length > 0 || draftKnowledgeBaseIds.length > 0) {
+      const updated = await jsonRequest<ConversationDetail>(`/api/conversations/${item.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ...(draftDocumentIds.length ? { document_ids: draftDocumentIds } : {}),
+          ...(draftKnowledgeBaseIds.length ? { knowledge_base_ids: draftKnowledgeBaseIds } : {}),
+        }),
+      });
+      if (!isStale?.()) {
+        if (Array.isArray(updated.selected_document_ids)) {
+          setSelectedDocumentIds(updated.selected_document_ids);
+        }
+        if (Array.isArray(updated.knowledge_base_ids)) {
+          setSelectedKnowledgeBaseIds(updated.knowledge_base_ids);
+        }
+      }
+    }
     setConversations(current => [item, ...current.filter(value => value.id !== item.id)]);
-    activate(item.id);
-    setMessages([]);
-    setSelectedDocumentIds([]);
-    setSelectedKnowledgeBaseIds([]);
-    setInput("");
-    setView("chat");
+    if (!isStale?.()) {
+      activate(item.id);
+      setView("chat");
+    }
     return item;
   }
 
-  async function send(event: FormEvent) {
-    event.preventDefault();
-    const question = input.trim();
-    if (!question || sending) return;
-    const conversationId = activeId || (await createConversation()).id;
-    const userTempId = `user-${crypto.randomUUID()}`;
-    const assistantTempId = `assistant-${crypto.randomUUID()}`;
-    const optimistic = appendPendingTurn(messages, {
-      conversationId,
+  function promoteConversation(conversation: ConversationListItem) {
+    setConversations(current => [
+      conversation,
+      ...current.filter(item => item.id !== conversation.id),
+    ]);
+  }
+
+  async function sendQuestion(rawQuestion: string, baseMessages?: ChatMessage[]): Promise<boolean> {
+    const question = rawQuestion.trim();
+    if (!question || sending || sendingRef.current) return false;
+    sendingRef.current = true;
+    setSending(true);
+    const priorMessages = baseMessages ?? messagesRef.current;
+    let conversationId = activeIdRef.current;
+    let currentUserId = `user-${crypto.randomUUID()}`;
+    let currentAssistantId = `assistant-${crypto.randomUUID()}`;
+    const optimistic = appendPendingTurn(priorMessages, {
+      conversationId: conversationId ?? "draft",
       question,
-      userMessageId: userTempId,
-      assistantMessageId: assistantTempId,
+      userMessageId: currentUserId,
+      assistantMessageId: currentAssistantId,
       createdAt: new Date().toISOString(),
     });
+    // Render the user message and pending thinking state immediately without waiting
+    // on lazy conversation creation.
     setMessages(optimistic.messages);
-    setInput(optimistic.input);
-    setSending(true);
-    try {
-      const payload = await jsonRequest<{
-        conversation: ConversationListItem;
-        user_message: ChatMessage;
-        assistant_message: ChatMessage;
-      }>(`/api/conversations/${conversationId}/messages`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ question }),
-      });
-      setConversations(current => [
-        payload.conversation,
-        ...current.filter(item => item.id !== conversationId),
-      ]);
-      if (activeIdRef.current === conversationId) {
+    if (!conversationId) {
+      const generation = draftGenerationRef.current;
+      const isStale = () => draftGenerationRef.current !== generation || !mountedRef.current;
+      try {
+        conversationId = (
+          await createConversation(selectedDocumentIds, selectedKnowledgeBaseIds, isStale)
+        ).id;
+        if (isStale()) {
+          return true;
+        }
+        const resolvedId = conversationId;
         setMessages(current =>
-          completePendingTurn(
-            current,
-            userTempId,
-            assistantTempId,
-            payload.user_message,
-            payload.assistant_message,
+          current.map(item =>
+            item.id === currentUserId || item.id === currentAssistantId
+              ? { ...item, conversation_id: resolvedId }
+              : item,
           ),
+        );
+      } catch (error) {
+        if (!isStale()) {
+          setMessages(priorMessages);
+          setNotice(error instanceof Error ? error.message : "无法创建聊天", "error");
+          sendingRef.current = false;
+          setSending(false);
+        }
+        return false;
+      }
+    }
+
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+    activeAssistantIdRef.current = currentAssistantId;
+    let settled = false;
+
+    try {
+      const response = await fetch(`/api/conversations/${conversationId}/messages/stream`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "text/event-stream",
+        },
+        body: JSON.stringify(thinkingEnabled ? { question } : { question, thinking: false }),
+        signal: controller.signal,
+      });
+
+      if (response.status === 401) {
+        window.location.assign("/login");
+        throw new Error("请先登录");
+      }
+
+      await readChatStream(response, {
+        onTurnStarted: event => {
+          flushStreamBatch();
+          promoteConversation(event.conversation);
+          const prevUserId = currentUserId;
+          const prevAssistantId = currentAssistantId;
+          currentUserId = event.user_message.id;
+          currentAssistantId = event.assistant_message.id;
+          if (activeIdRef.current === conversationId) {
+            activeAssistantIdRef.current = currentAssistantId;
+            setMessages(current =>
+              applyStreamStarted(
+                current,
+                prevUserId,
+                prevAssistantId,
+                event.user_message,
+                event.assistant_message,
+              ),
+            );
+          }
+        },
+        onStatus: event => {
+          if (activeIdRef.current === conversationId && event.message) {
+            flushStreamBatch();
+            setMessages(current =>
+              applyStreamStatus(current, currentAssistantId, event.message),
+            );
+          }
+        },
+        onThinkingDelta: event => {
+          if (activeIdRef.current === conversationId && event.delta) {
+            enqueueStreamBatch(conversationId, currentAssistantId, {
+              thinking: { round: event.round ?? 1, delta: event.delta },
+            });
+          }
+        },
+        onToolStart: event => {
+          if (activeIdRef.current === conversationId) {
+            flushStreamBatch();
+            setMessages(current =>
+              applyStreamToolStart(current, currentAssistantId, event),
+            );
+          }
+        },
+        onToolEnd: event => {
+          if (activeIdRef.current === conversationId) {
+            flushStreamBatch();
+            setMessages(current =>
+              applyStreamToolEnd(current, currentAssistantId, event.invocation, event.round),
+            );
+          }
+        },
+        onStep: event => {
+          if (activeIdRef.current === conversationId) {
+            flushStreamBatch();
+            setMessages(current =>
+              appendStreamStep(current, currentAssistantId, event.step),
+            );
+          }
+        },
+        onDelta: delta => {
+          if (activeIdRef.current === conversationId) {
+            enqueueStreamBatch(conversationId, currentAssistantId, { delta });
+          }
+        },
+        onClearDelta: () => {
+          if (activeIdRef.current === conversationId) {
+            clearPendingStreamDelta();
+            setMessages(current =>
+              clearStreamDelta(current, currentAssistantId),
+            );
+          }
+        },
+        onDone: event => {
+          flushStreamBatch();
+          settled = true;
+          promoteConversation(event.conversation);
+          if (activeIdRef.current === conversationId) {
+            setMessages(current =>
+              completePendingTurn(
+                current,
+                currentUserId,
+                currentAssistantId,
+                event.user_message,
+                event.assistant_message,
+              ),
+            );
+          }
+        },
+        onError: event => {
+          flushStreamBatch();
+          settled = true;
+          if (event.conversation) promoteConversation(event.conversation);
+          if (activeIdRef.current === conversationId) {
+            if (event.assistant_message) {
+              setMessages(current =>
+                replaceAssistantMessage(current, currentAssistantId, event.assistant_message!),
+              );
+            } else {
+              setMessages(current =>
+                failPendingTurn(
+                  current,
+                  currentAssistantId,
+                  event.error || "回答生成失败，请稍后重试",
+                ),
+              );
+            }
+          }
+        },
+      });
+
+      if (!settled && activeIdRef.current === conversationId && !controller.signal.aborted) {
+        flushStreamBatch();
+        setMessages(current =>
+          failPendingTurn(current, currentAssistantId, "流式响应意外中断，请重试"),
         );
       }
     } catch (error) {
+      if (controller.signal.aborted) {
+        return true;
+      }
+      flushStreamBatch();
       if (activeIdRef.current === conversationId) {
         setMessages(current =>
           failPendingTurn(
             current,
-            assistantTempId,
+            currentAssistantId,
             error instanceof Error ? error.message : "发送失败",
           ),
         );
       }
     } finally {
-      if (activeIdRef.current === conversationId) setSending(false);
+      if (streamAbortRef.current === controller) {
+        streamAbortRef.current = null;
+      }
+      if (activeAssistantIdRef.current === currentAssistantId) {
+        activeAssistantIdRef.current = null;
+      }
+      if (streamAbortRef.current === null) {
+        sendingRef.current = false;
+        if (activeIdRef.current === conversationId) setSending(false);
+      }
+    }
+    return true;
+  }
+
+  function cancelStream() {
+    flushStreamBatch();
+    const targetAssistantId = activeAssistantIdRef.current;
+    const pendingRegenerate = pendingRegenerateRef.current;
+    pendingRegenerateRef.current = null;
+    if (streamAbortRef.current) {
+      streamAbortRef.current.abort();
+      streamAbortRef.current = null;
+    }
+    activeAssistantIdRef.current = null;
+    sendingRef.current = false;
+    setSending(false);
+    if (
+      pendingRegenerate &&
+      !pendingRegenerate.confirmed &&
+      activeIdRef.current === pendingRegenerate.conversationId
+    ) {
+      setMessages(pendingRegenerate.snapshot);
+      return;
+    }
+    if (targetAssistantId) {
+      setMessages(current => cancelPendingTurn(current, targetAssistantId));
+    }
+  }
+
+  async function regenerateMessage(assistantMessageId: string) {
+    const conversationId = activeIdRef.current;
+    if (!conversationId || sending || sendingRef.current) return;
+
+    const currentMessages = messagesRef.current;
+    const targetIndex = currentMessages.findIndex(item => item.id === assistantMessageId);
+    if (targetIndex === -1) return;
+    const target = currentMessages[targetIndex];
+
+    // If this turn never persisted to the backend (e.g., network failure before turn_started),
+    // drop the failed optimistic turn and re-send the preceding user question cleanly.
+    if (target.optimistic) {
+      const userIndex = [...currentMessages.slice(0, targetIndex)]
+        .map((item, idx) => ({ item, idx }))
+        .reverse()
+        .find(entry => entry.item.role === "user")?.idx;
+      if (userIndex === undefined) return;
+      const question = currentMessages[userIndex].content;
+      const trimmed = currentMessages.slice(0, userIndex);
+      await sendQuestion(question, trimmed);
+      return;
+    }
+
+    const snapshot = currentMessages;
+    const regenState = {
+      conversationId,
+      assistantMessageId,
+      snapshot,
+      confirmed: false,
+    };
+    const markConfirmed = () => {
+      regenState.confirmed = true;
+    };
+
+    sendingRef.current = true;
+    setSending(true);
+    pendingRegenerateRef.current = regenState;
+    setMessages(current => prepareRegenerateTurn(current, assistantMessageId));
+
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+    activeAssistantIdRef.current = assistantMessageId;
+    let settled = false;
+
+    try {
+      const response = await fetch(
+        `/api/conversations/${conversationId}/messages/${encodeURIComponent(assistantMessageId)}/regenerate`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "text/event-stream",
+          },
+          body: JSON.stringify({ thinking: thinkingEnabled }),
+          signal: controller.signal,
+        },
+      );
+
+      if (response.status === 401) {
+        window.location.assign("/login");
+        throw new Error("请先登录");
+      }
+
+      await readChatStream(response, {
+        onTurnStarted: event => {
+          markConfirmed();
+          flushStreamBatch();
+          promoteConversation(event.conversation);
+        },
+        onStatus: event => {
+          markConfirmed();
+          if (activeIdRef.current === conversationId && event.message) {
+            flushStreamBatch();
+            setMessages(current =>
+              applyStreamStatus(current, assistantMessageId, event.message),
+            );
+          }
+        },
+        onThinkingDelta: event => {
+          markConfirmed();
+          if (activeIdRef.current === conversationId && event.delta) {
+            enqueueStreamBatch(conversationId, assistantMessageId, {
+              thinking: { round: event.round ?? 1, delta: event.delta },
+            });
+          }
+        },
+        onToolStart: event => {
+          markConfirmed();
+          if (activeIdRef.current === conversationId) {
+            flushStreamBatch();
+            setMessages(current =>
+              applyStreamToolStart(current, assistantMessageId, event),
+            );
+          }
+        },
+        onToolEnd: event => {
+          markConfirmed();
+          if (activeIdRef.current === conversationId) {
+            flushStreamBatch();
+            setMessages(current =>
+              applyStreamToolEnd(current, assistantMessageId, event.invocation, event.round),
+            );
+          }
+        },
+        onStep: event => {
+          markConfirmed();
+          if (activeIdRef.current === conversationId) {
+            flushStreamBatch();
+            setMessages(current =>
+              appendStreamStep(current, assistantMessageId, event.step),
+            );
+          }
+        },
+        onDelta: delta => {
+          markConfirmed();
+          if (activeIdRef.current === conversationId) {
+            enqueueStreamBatch(conversationId, assistantMessageId, { delta });
+          }
+        },
+        onClearDelta: () => {
+          if (activeIdRef.current === conversationId) {
+            clearPendingStreamDelta();
+            setMessages(current =>
+              clearStreamDelta(current, assistantMessageId),
+            );
+          }
+        },
+        onDone: event => {
+          markConfirmed();
+          flushStreamBatch();
+          settled = true;
+          promoteConversation(event.conversation);
+          if (activeIdRef.current === conversationId) {
+            setMessages(current =>
+              replaceAssistantMessage(current, assistantMessageId, event.assistant_message),
+            );
+          }
+        },
+        onError: event => {
+          flushStreamBatch();
+          settled = true;
+          if (event.conversation) promoteConversation(event.conversation);
+          if (activeIdRef.current === conversationId) {
+            if (event.assistant_message) {
+              markConfirmed();
+              setMessages(current =>
+                replaceAssistantMessage(current, assistantMessageId, event.assistant_message!),
+              );
+            } else if (!regenState.confirmed) {
+              setMessages(snapshot);
+              setNotice(event.error || "重新生成失败，请稍后重试", "error");
+            } else {
+              setMessages(current =>
+                failPendingTurn(
+                  current,
+                  assistantMessageId,
+                  event.error || "重新生成失败，请稍后重试",
+                ),
+              );
+            }
+          }
+        },
+      });
+
+      if (!settled && activeIdRef.current === conversationId && !controller.signal.aborted) {
+        flushStreamBatch();
+        if (!regenState.confirmed) {
+          setMessages(snapshot);
+          setNotice("流式响应意外中断，请重试", "error");
+        } else {
+          setMessages(current =>
+            failPendingTurn(current, assistantMessageId, "流式响应意外中断，请重试"),
+          );
+        }
+      }
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      flushStreamBatch();
+      if (activeIdRef.current === conversationId) {
+        const message = error instanceof Error ? error.message : "重新生成失败";
+        if (!regenState.confirmed) {
+          setMessages(snapshot);
+          setNotice(message, "error");
+        } else {
+          setMessages(current => failPendingTurn(current, assistantMessageId, message));
+        }
+      }
+    } finally {
+      if (pendingRegenerateRef.current === regenState) {
+        pendingRegenerateRef.current = null;
+      }
+      if (streamAbortRef.current === controller) {
+        streamAbortRef.current = null;
+      }
+      if (activeAssistantIdRef.current === assistantMessageId) {
+        activeAssistantIdRef.current = null;
+      }
+      if (streamAbortRef.current === null) {
+        sendingRef.current = false;
+        if (activeIdRef.current === conversationId) setSending(false);
+      }
+    }
+  }
+
+  async function deleteConversation(id: string) {
+    if (deletingConversationId) return;
+    setDeletingConversationId(id);
+    try {
+      await jsonRequest(`/api/conversations/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      });
+
+      const remaining = conversationsRef.current.filter(item => item.id !== id);
+      setConversations(prev => prev.filter(item => item.id !== id));
+
+      if (activeIdRef.current === id) {
+        draftGenerationRef.current += 1;
+        abortActiveStream();
+        if (remaining[0]) {
+          await openConversation(remaining[0].id);
+        } else {
+          startNewChat();
+        }
+      }
+      setNotice("已删除会话", "info");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "无法删除会话", "error");
+    } finally {
+      setDeletingConversationId(null);
+    }
+  }
+
+  async function forkConversation(upToMessageId?: string) {
+    const conversationId = activeIdRef.current;
+    if (!conversationId || sending || sendingRef.current || forkingMessageId) return;
+    setForkingMessageId(upToMessageId ?? "__conversation__");
+    try {
+      const forked = await jsonRequest<ConversationDetail>(
+        `/api/conversations/${encodeURIComponent(conversationId)}/fork`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(
+            upToMessageId ? { up_to_message_id: upToMessageId } : {},
+          ),
+        },
+      );
+      const summary: ConversationListItem = {
+        id: forked.id,
+        title: forked.title,
+        created_at: forked.created_at,
+        updated_at: forked.updated_at,
+      };
+      setConversations(current => [summary, ...current.filter(item => item.id !== summary.id)]);
+      activate(forked.id);
+      setMessages(forked.messages);
+      setSelectedDocumentIds(forked.selected_document_ids);
+      setSelectedKnowledgeBaseIds(forked.knowledge_base_ids ?? []);
+      switchView("chat");
+      setNotice(`已从当前记录切出新会话「${forked.title}」`);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "无法切出新会话");
+    } finally {
+      setForkingMessageId(null);
     }
   }
 
   async function saveFilter(ids: string[]) {
-    const conversationId = activeId || (await createConversation()).id;
+    const conversationId = activeIdRef.current;
+    if (!conversationId) {
+      setSelectedDocumentIds(ids);
+      return;
+    }
+    const seq = ++docFilterSeqRef.current;
     const previous = selectedDocumentIds;
     setSelectedDocumentIds(ids);
     setFilterSaving(true);
     try {
-      const result = await jsonRequest<ConversationDetail>(`/api/conversations/${conversationId}`, {
-        method: "PATCH",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ document_ids: ids }),
-      });
-      if (activeIdRef.current === conversationId) setSelectedDocumentIds(result.selected_document_ids);
+      const result = await jsonRequest<ConversationDetail>(
+        `/api/conversations/${encodeURIComponent(conversationId)}`,
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ document_ids: ids }),
+        },
+      );
+      if (activeIdRef.current === conversationId && docFilterSeqRef.current === seq) {
+        setSelectedDocumentIds(result.selected_document_ids);
+      }
     } catch (error) {
-      setSelectedDocumentIds(previous);
-      setNotice(error instanceof Error ? error.message : "无法保存文档范围");
+      if (activeIdRef.current === conversationId && docFilterSeqRef.current === seq) {
+        setSelectedDocumentIds(previous);
+        setNotice(error instanceof Error ? error.message : "无法保存文档范围", "error");
+      }
     } finally {
-      setFilterSaving(false);
+      if (activeIdRef.current === conversationId && docFilterSeqRef.current === seq) {
+        setFilterSaving(false);
+      }
     }
   }
 
   async function saveKnowledgeBaseFilter(ids: string[]) {
-    const conversationId = activeId || (await createConversation()).id;
+    const conversationId = activeIdRef.current;
+    if (!conversationId) {
+      setSelectedKnowledgeBaseIds(ids);
+      return;
+    }
+    const seq = ++kbFilterSeqRef.current;
     const previous = selectedKnowledgeBaseIds;
     setSelectedKnowledgeBaseIds(ids);
     setKnowledgeBaseSaving(true);
     try {
-      const result = await jsonRequest<ConversationDetail>(`/api/conversations/${conversationId}`, {
-        method: "PATCH",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ knowledge_base_ids: ids }),
-      });
-      if (activeIdRef.current === conversationId) {
+      const result = await jsonRequest<ConversationDetail>(
+        `/api/conversations/${encodeURIComponent(conversationId)}`,
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ knowledge_base_ids: ids }),
+        },
+      );
+      if (activeIdRef.current === conversationId && kbFilterSeqRef.current === seq) {
         setSelectedKnowledgeBaseIds(result.knowledge_base_ids ?? []);
       }
     } catch (error) {
-      setSelectedKnowledgeBaseIds(previous);
-      setNotice(error instanceof Error ? error.message : "无法保存知识库权限");
+      if (activeIdRef.current === conversationId && kbFilterSeqRef.current === seq) {
+        setSelectedKnowledgeBaseIds(previous);
+        setNotice(error instanceof Error ? error.message : "无法保存知识库权限", "error");
+      }
     } finally {
-      setKnowledgeBaseSaving(false);
+      if (activeIdRef.current === conversationId && kbFilterSeqRef.current === seq) {
+        setKnowledgeBaseSaving(false);
+      }
     }
   }
 
-  async function upload(uploads: UploadCandidate[], knowledgeBaseId?: string) {
+  async function upload(
+    uploads: UploadCandidate[],
+    knowledgeBaseId?: string,
+    warnings: string[] = [],
+  ) {
     if (!uploads.length) return;
     setUploading(true);
+    const warningsSuffix = warnings.length ? `；${warnings.join("；")}` : "";
+    let indexed = 0;
+    let succeeded = 0;
+    const failures: string[] = [];
+
     try {
-      let indexed = 0;
       for (const [index, item] of uploads.entries()) {
         const label = item.relativePath || item.file.name;
-        setNotice(
-          uploads.length > 1
-            ? `正在解析 ${label}（${index + 1}/${uploads.length}）…`
-            : `正在解析 ${label}…`,
-        );
-        const form = new FormData();
-        form.append("file", item.file, item.file.name);
-        form.append("relative_path", item.relativePath || item.file.name);
-        if (knowledgeBaseId) form.append("knowledge_base_id", knowledgeBaseId);
-        const result = await jsonRequest<{ indexed_chunks: number }>("/api/documents/upload", {
-          method: "POST",
-          body: form,
-        });
-        indexed += result.indexed_chunks;
+        if (mountedRef.current) {
+          setNotice(
+            (uploads.length > 1
+              ? `正在解析 ${label}（${index + 1}/${uploads.length}）…`
+              : `正在解析 ${label}…`) + warningsSuffix,
+            "info",
+          );
+        }
+        try {
+          const form = new FormData();
+          form.append("file", item.file, item.file.name);
+          form.append("relative_path", item.relativePath || item.file.name);
+          if (knowledgeBaseId) form.append("knowledge_base_id", knowledgeBaseId);
+          const result = await jsonRequest<{ indexed_chunks: number }>("/api/documents/upload", {
+            method: "POST",
+            body: form,
+          });
+          indexed += result.indexed_chunks;
+          succeeded += 1;
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : "上传失败";
+          failures.push(`${label}（${reason}）`);
+          if (reason === "请先登录") {
+            break;
+          }
+        }
       }
-      setNotice(
-        uploads.length > 1
-          ? `已完成 ${uploads.length} 个文件，共索引 ${indexed} 个内容分块`
-          : `已完成解析并索引 ${indexed} 个内容分块`,
-      );
-    } catch (error) {
-      setNotice(error instanceof Error ? `上传失败：${error.message}` : "上传失败");
+
+      if (mountedRef.current) {
+        if (failures.length) {
+          const preview = failures.slice(0, 3).join("、");
+          const more = failures.length > 3 ? ` 等 ${failures.length} 个` : "";
+          setNotice(
+            `上传完成：成功 ${succeeded} 个（索引 ${indexed} 个分块），失败 ${failures.length} 个：${preview}${more}${warningsSuffix}`,
+            "error",
+          );
+        } else {
+          setNotice(
+            (uploads.length > 1
+              ? `已完成 ${succeeded} 个文件，共索引 ${indexed} 个内容分块`
+              : `已完成解析并索引 ${indexed} 个内容分块`) + warningsSuffix,
+            "info",
+          );
+        }
+      }
     } finally {
       // Reload even after a partial failure so successful files still appear.
-      await Promise.all([loadDocuments(), loadKnowledgeBases()]);
-      setUploading(false);
+      await Promise.all([loadDocuments(), loadKnowledgeBases()]).catch(() => undefined);
+      if (mountedRef.current) setUploading(false);
     }
   }
 
@@ -265,130 +1157,317 @@ export function Workspace() {
         body: JSON.stringify({ name }),
       });
       await loadKnowledgeBases();
-      setNotice(`已创建知识库「${created.name}」`);
+      setNotice(`已创建知识库「${created.name}」`, "info");
       return created;
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "无法创建知识库");
+      setNotice(error instanceof Error ? error.message : "无法创建知识库", "error");
       return null;
     }
   }
 
   async function moveDocument(documentId: string, knowledgeBaseId: string) {
+    const existing = documents.find(item => item.document_id === documentId);
+    if (!existing || existing.knowledge_base_id === knowledgeBaseId) return;
+    if (movingDocumentIdsRef.current.has(documentId)) return;
+    movingDocumentIdsRef.current.add(documentId);
+    setMovingDocumentIds(Array.from(movingDocumentIdsRef.current));
     try {
-      await jsonRequest<DocumentRecord>(`/api/documents/${documentId}`, {
+      await jsonRequest<DocumentRecord>(`/api/documents/${encodeURIComponent(documentId)}`, {
         method: "PATCH",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ knowledge_base_id: knowledgeBaseId }),
       });
       await Promise.all([loadDocuments(), loadKnowledgeBases()]);
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "无法移动资料");
+      setNotice(error instanceof Error ? error.message : "无法移动资料", "error");
+    } finally {
+      movingDocumentIdsRef.current.delete(documentId);
+      if (mountedRef.current) {
+        setMovingDocumentIds(Array.from(movingDocumentIdsRef.current));
+      }
     }
   }
 
-  async function openDocument(id: string) {
+  async function openDocument(id: string, options?: { isInitial?: boolean }) {
+    if (options?.isInitial && userNavigatedRef.current) return;
+    if (!options?.isInitial) {
+      userNavigatedRef.current = true;
+    }
+    const seq = ++openDocSeqRef.current;
+    openDocAbortRef.current?.abort();
+    const controller = new AbortController();
+    openDocAbortRef.current = controller;
     try {
-      setDetail(await jsonRequest<DocumentDetail>(`/api/documents/${id}`));
+      const loaded = await jsonRequest<DocumentDetail>(
+        `/api/documents/${encodeURIComponent(id)}`,
+        { signal: controller.signal },
+      );
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        openDocSeqRef.current !== seq ||
+        (options?.isInitial && userNavigatedRef.current)
+      ) {
+        return;
+      }
+      setDetail(loaded);
       setView("detail");
+      syncUrl("detail", id);
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "无法读取文档");
+      if (
+        ((error instanceof DOMException || error instanceof Error) && error.name === "AbortError") ||
+        controller.signal.aborted ||
+        openDocSeqRef.current !== seq ||
+        (options?.isInitial && userNavigatedRef.current)
+      ) {
+        return;
+      }
+      if (!mountedRef.current) return;
+      setNotice(error instanceof Error ? error.message : "无法读取文档", "error");
+      if (options?.isInitial) {
+        setView("documents");
+        syncUrl("documents");
+      }
+    } finally {
+      if (openDocAbortRef.current === controller) {
+        openDocAbortRef.current = null;
+      }
     }
   }
+
+  const isSingleScreenView = view === "chat" || view === "documents";
 
   return (
-    <div className="min-h-screen bg-[#f2f7f5] text-[#162422]">
+    <div className="flex h-dvh flex-col overflow-hidden bg-[#f2f7f5] text-[#162422] lg:block">
       <ChatSidebar
         conversations={conversations}
         activeId={activeId}
         view={view}
-        onNew={() => void createConversation()}
+        loadingConversations={loadingConversations}
+        deletingId={deletingConversationId}
+        tenantHeader={
+          tenants.length > 0 ? (
+            <TenantSwitcher
+              tenants={tenants}
+              activeTenantId={activeTenantId}
+              usage={tenantUsage}
+              onSwitchTenant={id => void handleSwitchTenant(id)}
+              className="p-2.5"
+            />
+          ) : undefined
+        }
+        onNew={startNewChat}
         onSelect={id => void openConversation(id)}
-        onView={next => setView(next)}
+        onDelete={id => void deleteConversation(id)}
+        onView={next => switchView(next)}
       />
-      <main className="lg:p-2 lg:pl-[236px]">
-        <div className="min-h-screen bg-white lg:min-h-[calc(100vh-16px)] lg:rounded-2xl lg:border lg:border-[#dfeae6]">
-          <header className="flex h-12 items-center justify-between border-b border-[#ebf2ef] px-4 lg:hidden">
+      <main className="flex min-h-0 flex-1 flex-col lg:h-full lg:p-2 lg:pl-[236px]">
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-white lg:rounded-2xl lg:border lg:border-[#dfeae6]">
+          <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[#ebf2ef] px-4 lg:hidden">
             <span className="text-xs font-medium text-[#5b6e6a]">最近对话</span>
-            <Select
-              value={activeId || undefined}
-              disabled={!conversations.length}
-              onValueChange={next => next && void openConversation(next)}
-            >
-              <SelectTrigger
-                aria-label="选择历史聊天"
-                className="h-8 w-44 bg-[#f6faf8] px-2.5 text-xs"
-              >
-                <SelectValue placeholder="选择历史聊天" />
-              </SelectTrigger>
-              <SelectContent>
-                {conversations.map(item => (
-                  <SelectItem key={item.id} value={item.id}>
-                    {item.title}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </header>
-
-          <div className="mx-auto max-w-6xl px-5 py-6 sm:px-8 sm:py-8">
-            {notice && (
-              <div className="mb-5 flex items-center justify-between gap-3 rounded-xl border border-[#c6e3dc] bg-[#edf7f4] px-4 py-2.5 text-sm text-[#14554d]">
-                <span>{notice}</span>
+            <div className="flex items-center gap-1.5">
+              {isHydrated ? (
+                <Select
+                  value={activeId ?? ""}
+                  disabled={!conversations.length}
+                  onValueChange={next => next && void openConversation(next)}
+                >
+                  <SelectTrigger
+                    aria-label="选择历史聊天"
+                    className="h-8 w-44 bg-[#f6faf8] px-2.5 text-xs"
+                  >
+                    <SelectValue placeholder="选择历史聊天" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {conversations.map(item => (
+                      <SelectItem key={item.id} value={item.id}>
+                        {item.title}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              ) : (
+                <div className="h-8 w-44 rounded-lg border border-[#d7e5e0] bg-[#f6faf8]" />
+              )}
+              {activeId && (
                 <button
                   type="button"
-                  onClick={() => setNotice(null)}
-                  aria-label="关闭"
-                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[#14554d]/70 hover:bg-[#dceee9] hover:text-[#14554d]"
+                  disabled={deletingConversationId !== null}
+                  onClick={() => {
+                    if (window.confirm("确定删除当前对话吗？此操作无法撤销。")) {
+                      void deleteConversation(activeId);
+                    }
+                  }}
+                  aria-label="删除当前对话"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#d7e5e0] bg-[#f6faf8] text-[#5b6e6a] transition-colors hover:border-[#f0cfd1] hover:bg-[#fdf2f2] hover:text-[#c4363c] disabled:opacity-40"
                 >
-                  ×
+                  <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
                 </button>
-              </div>
-            )}
+              )}
+            </div>
+          </header>
 
-            {view === "chat" && (
-              <ChatPanel
-                messages={messages}
-                input={input}
-                sending={sending}
-                documents={documents}
-                selectedDocumentIds={selectedDocumentIds}
-                filterSaving={filterSaving}
-                onInput={setInput}
-                onSend={send}
-                onFilter={ids => void saveFilter(ids)}
-                knowledgeBases={knowledgeBases}
-                selectedKnowledgeBaseIds={selectedKnowledgeBaseIds}
-                knowledgeBaseSaving={knowledgeBaseSaving}
-                onKnowledgeBaseFilter={ids => void saveKnowledgeBaseFilter(ids)}
-              />
-            )}
-            {view === "documents" && (
-              <DocumentsView
-                documents={documents}
-                knowledgeBases={knowledgeBases}
-                uploading={uploading}
-                onUpload={upload}
-                onOpen={openDocument}
-                onCreateKnowledgeBase={createKnowledgeBase}
-                onMoveDocument={moveDocument}
-                onNotice={setNotice}
-              />
-            )}
-            {view === "detail" && (
-              <DocumentDetailView detail={detail} onBack={() => setView("documents")} />
-            )}
-            {view === "models" && <ModelsView onNotice={setNotice} />}
-          </div>
+          {isSingleScreenView ? (
+            <div className="mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col overflow-hidden px-5 py-5 sm:px-8 sm:py-6">
+              {notice && (
+                <div
+                  role={notice.tone === "error" ? "alert" : "status"}
+                  className={`mb-4 flex shrink-0 items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-sm ${
+                    notice.tone === "error"
+                      ? "border-[#f0cfd1] bg-[#fdf2f2] text-[#c4363c]"
+                      : "border-[#c6e3dc] bg-[#edf7f4] text-[#14554d]"
+                  }`}
+                >
+                  <span>{notice.message}</span>
+                  <button
+                    type="button"
+                    onClick={() => setNotice(null)}
+                    aria-label="关闭"
+                    className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md ${
+                      notice.tone === "error"
+                        ? "text-[#c4363c]/70 hover:bg-[#fae2e3] hover:text-[#c4363c]"
+                        : "text-[#14554d]/70 hover:bg-[#dceee9] hover:text-[#14554d]"
+                    }`}
+                  >
+                    ×
+                  </button>
+                </div>
+              )}
+
+              {view === "chat" && pendingApprovals.length > 0 && (
+                <div className="mb-3 shrink-0 space-y-2">
+                  {pendingApprovals.map(approval => (
+                    <ApprovalCard
+                      key={approval.id}
+                      approval={approval}
+                      onApprove={(id, note) => handleApprovalDecision(id, "approve", note)}
+                      onReject={(id, note) => handleApprovalDecision(id, "reject", note)}
+                    />
+                  ))}
+                </div>
+              )}
+              {view === "chat" && (
+                <ChatPanel
+                  messages={messages}
+                  sending={sending}
+                  loadingConversation={loadingConversation}
+                  forkingMessageId={forkingMessageId}
+                  activeConversationId={activeId}
+                  draftResetKey={draftResetKey}
+                  documents={documents}
+                  selectedDocumentIds={selectedDocumentIds}
+                  filterSaving={filterSaving}
+                  onSendText={question => sendQuestion(question)}
+                  onCancel={cancelStream}
+                  onRegenerate={messageId => void regenerateMessage(messageId)}
+                  onRetry={messageId => void regenerateMessage(messageId)}
+                  onFork={upToMessageId => void forkConversation(upToMessageId)}
+                  onFilter={ids => void saveFilter(ids)}
+                  knowledgeBases={knowledgeBases}
+                  selectedKnowledgeBaseIds={selectedKnowledgeBaseIds}
+                  knowledgeBaseSaving={knowledgeBaseSaving}
+                  onKnowledgeBaseFilter={ids => void saveKnowledgeBaseFilter(ids)}
+                  thinkingEnabled={thinkingEnabled}
+                  onToggleThinking={() => setThinkingEnabled(current => !current)}
+                />
+              )}
+              {view === "documents" && (
+                <DocumentsView
+                  documents={documents}
+                  knowledgeBases={knowledgeBases}
+                  uploading={uploading}
+                  movingDocumentIds={movingDocumentIds}
+                  onUpload={upload}
+                  onOpen={id => void openDocument(id)}
+                  onCreateKnowledgeBase={createKnowledgeBase}
+                  onMoveDocument={moveDocument}
+                  onNotice={setNotice}
+                />
+              )}
+            </div>
+          ) : (
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              <div className="mx-auto w-full max-w-6xl px-5 py-6 sm:px-8 sm:py-8">
+                {notice && (
+                  <div
+                    role={notice.tone === "error" ? "alert" : "status"}
+                    className={`mb-5 flex items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-sm ${
+                      notice.tone === "error"
+                        ? "border-[#f0cfd1] bg-[#fdf2f2] text-[#c4363c]"
+                        : "border-[#c6e3dc] bg-[#edf7f4] text-[#14554d]"
+                    }`}
+                  >
+                    <span>{notice.message}</span>
+                    <button
+                      type="button"
+                      onClick={() => setNotice(null)}
+                      aria-label="关闭"
+                      className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md ${
+                        notice.tone === "error"
+                          ? "text-[#c4363c]/70 hover:bg-[#fae2e3] hover:text-[#c4363c]"
+                          : "text-[#14554d]/70 hover:bg-[#dceee9] hover:text-[#14554d]"
+                      }`}
+                    >
+                      ×
+                    </button>
+                  </div>
+                )}
+
+                {view === "detail" && (
+                  <DocumentDetailView detail={detail} onBack={() => switchView("documents")} />
+                )}
+                {view === "agents" && (
+                  <AgentsHubView tenantId={activeTenantId || "default"} />
+                )}
+                {view === "business" && (
+                  <BusinessDataView tenantId={activeTenantId || "default"} />
+                )}
+                {view === "eval" && (
+                  <EvalLabView tenantId={activeTenantId || "default"} />
+                )}
+                {view === "models" && <ModelsView onNotice={setNotice} />}
+              </div>
+            </div>
+          )}
         </div>
       </main>
     </div>
   );
 }
 
+const DEFAULT_DOCUMENT_PAGE_SIZE = 8;
+const DOCUMENT_TABLE_HEADER_HEIGHT = 38;
+const DOCUMENT_TABLE_ROW_HEIGHT = 53;
+
+function computeDocumentPageSize(containerHeight: number): number {
+  if (containerHeight <= DOCUMENT_TABLE_HEADER_HEIGHT) return DEFAULT_DOCUMENT_PAGE_SIZE;
+  return Math.max(
+    1,
+    Math.floor((containerHeight - DOCUMENT_TABLE_HEADER_HEIGHT) / DOCUMENT_TABLE_ROW_HEIGHT),
+  );
+}
+
+function buildPaginationItems(currentPage: number, totalPages: number): Array<number | "ellipsis"> {
+  if (totalPages <= 7) {
+    return Array.from({ length: totalPages }, (_, index) => index + 1);
+  }
+  const items: Array<number | "ellipsis"> = [1];
+  const start = Math.max(2, currentPage - 1);
+  const end = Math.min(totalPages - 1, currentPage + 1);
+  if (start > 2) items.push("ellipsis");
+  for (let page = start; page <= end; page += 1) {
+    items.push(page);
+  }
+  if (end < totalPages - 1) items.push("ellipsis");
+  items.push(totalPages);
+  return items;
+}
+
 function DocumentsView({
   documents,
   knowledgeBases,
   uploading,
+  movingDocumentIds,
   onUpload,
   onOpen,
   onCreateKnowledgeBase,
@@ -398,25 +1477,57 @@ function DocumentsView({
   documents: DocumentRecord[];
   knowledgeBases: KnowledgeBaseRecord[];
   uploading: boolean;
-  onUpload: (uploads: UploadCandidate[], knowledgeBaseId?: string) => void;
+  movingDocumentIds: string[];
+  onUpload: (uploads: UploadCandidate[], knowledgeBaseId?: string, warnings?: string[]) => void;
   onOpen: (id: string) => void;
   onCreateKnowledgeBase: (name: string) => Promise<KnowledgeBaseRecord | null>;
   onMoveDocument: (documentId: string, knowledgeBaseId: string) => void;
-  onNotice: (message: string | null) => void;
+  onNotice: (message: string | null, tone?: "info" | "error") => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
   const folderInput = useRef<HTMLInputElement>(null);
+  const tableContainerRef = useRef<HTMLDivElement>(null);
   const dragDepth = useRef(0);
   const [dragging, setDragging] = useState(false);
   const [filter, setFilter] = useState<string>("all");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<number>(DEFAULT_DOCUMENT_PAGE_SIZE);
   const [target, setTarget] = useState<string>("");
   const [creating, setCreating] = useState(false);
+  const [creatingSubmitting, setCreatingSubmitting] = useState(false);
   const [name, setName] = useState("");
   const effectiveTarget = target || knowledgeBases[0]?.id || "";
   const visible =
     filter === "all"
       ? documents
       : documents.filter(document => document.knowledge_base_id === filter);
+  const hasVisibleDocuments = visible.length > 0;
+  const totalPages = Math.max(1, Math.ceil(visible.length / pageSize));
+  const currentPage = Math.min(page, totalPages);
+  const startIndex = (currentPage - 1) * pageSize;
+  const pagedDocuments = visible.slice(startIndex, startIndex + pageSize);
+  const paginationItems = buildPaginationItems(currentPage, totalPages);
+
+  // Fit as many rows as the remaining table height allows so the table fills
+  // the single screen cleanly without creating a vertical scrollbar.
+  useEffect(() => {
+    if (!hasVisibleDocuments) return;
+    const container = tableContainerRef.current;
+    if (!container) return;
+
+    const updateFitSize = () => {
+      const height = container.clientHeight;
+      if (height <= DOCUMENT_TABLE_HEADER_HEIGHT) return;
+      const next = computeDocumentPageSize(height);
+      setPageSize(current => (current === next ? current : next));
+    };
+
+    updateFitSize();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(updateFitSize);
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [hasVisibleDocuments]);
 
   // Stop the browser from navigating to a file dropped outside the zone.
   useEffect(() => {
@@ -433,8 +1544,9 @@ function DocumentsView({
   function queue(candidates: UploadCandidate[]) {
     if (!candidates.length || uploading) return;
     const { accepted, skipped } = filterUploadCandidates(candidates);
+    const warnings: string[] = [];
     if (skipped.length) {
-      onNotice(
+      warnings.push(
         `已跳过 ${skipped.length} 个不支持的文件（仅支持 PDF、TXT、Markdown）：${skipped
           .slice(0, 5)
           .map(candidate => candidate.relativePath)
@@ -443,19 +1555,28 @@ function DocumentsView({
     }
     const batch = accepted.slice(0, MAX_BATCH_FILES);
     if (accepted.length > MAX_BATCH_FILES) {
-      onNotice(`一次最多上传 ${MAX_BATCH_FILES} 个文件，本次先处理前 ${MAX_BATCH_FILES} 个。`);
+      warnings.push(`一次最多上传 ${MAX_BATCH_FILES} 个文件，本次先处理前 ${MAX_BATCH_FILES} 个`);
     }
-    if (batch.length) onUpload(batch, effectiveTarget);
+    if (batch.length) {
+      onUpload(batch, effectiveTarget, warnings);
+    } else if (warnings.length) {
+      onNotice(warnings.join("；"), "info");
+    }
   }
 
   async function create(event: FormEvent) {
     event.preventDefault();
-    if (!name.trim()) return;
-    const created = await onCreateKnowledgeBase(name.trim());
-    if (created) {
-      setTarget(created.id);
-      setName("");
-      setCreating(false);
+    if (!name.trim() || creatingSubmitting) return;
+    setCreatingSubmitting(true);
+    try {
+      const created = await onCreateKnowledgeBase(name.trim());
+      if (created) {
+        setTarget(created.id);
+        setName("");
+        setCreating(false);
+      }
+    } finally {
+      setCreatingSubmitting(false);
     }
   }
 
@@ -464,17 +1585,24 @@ function DocumentsView({
 
   return (
     <div
+      className="flex h-full min-h-0 flex-1 flex-col overflow-hidden"
       onDragEnter={event => {
+        if (!Array.from(event.dataTransfer?.types ?? []).includes("Files")) return;
         event.preventDefault();
         dragDepth.current += 1;
         setDragging(true);
       }}
-      onDragOver={event => event.preventDefault()}
+      onDragOver={event => {
+        if (!Array.from(event.dataTransfer?.types ?? []).includes("Files")) return;
+        event.preventDefault();
+      }}
       onDragLeave={() => {
+        if (!dragDepth.current) return;
         dragDepth.current = Math.max(0, dragDepth.current - 1);
         if (!dragDepth.current) setDragging(false);
       }}
       onDrop={event => {
+        if (!Array.from(event.dataTransfer?.types ?? []).includes("Files")) return;
         event.preventDefault();
         dragDepth.current = 0;
         setDragging(false);
@@ -482,7 +1610,7 @@ function DocumentsView({
         void candidatesFromDataTransfer(event.dataTransfer).then(queue);
       }}
     >
-      <div className="flex flex-wrap items-end justify-between gap-4">
+      <div className="flex shrink-0 flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-[22px] font-semibold tracking-tight text-[#162422]">我的文档</h1>
           <p className="mt-1 text-sm text-[#5b6e6a]">
@@ -551,16 +1679,23 @@ function DocumentsView({
       {creating && (
         <form
           onSubmit={create}
-          className="mt-4 flex gap-2 rounded-xl border border-[#dfeae6] bg-[#f6faf8] p-3"
+          onKeyDown={event => {
+            if (event.key === "Escape" && !creatingSubmitting) {
+              setCreating(false);
+            }
+          }}
+          className="mt-4 flex shrink-0 gap-2 rounded-xl border border-[#dfeae6] bg-[#f6faf8] p-3"
         >
           <Input
             value={name}
+            disabled={creatingSubmitting}
+            aria-label="知识库名称"
             onChange={event => setName(event.target.value)}
             placeholder="知识库名称，例如「产品资料」"
             maxLength={60}
           />
-          <Button type="submit" disabled={!name.trim()}>
-            创建
+          <Button type="submit" disabled={creatingSubmitting || !name.trim()}>
+            {creatingSubmitting ? "创建中…" : "创建"}
           </Button>
         </form>
       )}
@@ -569,13 +1704,17 @@ function DocumentsView({
         role="button"
         tabIndex={0}
         aria-label="拖拽或点击上传资料"
+        aria-disabled={uploading || !effectiveTarget}
         onClick={() => !uploading && effectiveTarget && input.current?.click()}
         onKeyDown={event => {
-          if ((event.key === "Enter" || event.key === " ") && !uploading && effectiveTarget) {
-            input.current?.click();
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            if (!uploading && effectiveTarget) {
+              input.current?.click();
+            }
           }
         }}
-        className={`mt-5 cursor-pointer rounded-xl border border-dashed px-5 py-6 text-center transition-colors ${
+        className={`mt-4 shrink-0 cursor-pointer rounded-xl border border-dashed px-5 py-4 text-center transition-colors ${
           dragging
             ? "border-[#187a6e] bg-[#e6f4f1]"
             : "border-[#c7ddd7] bg-[#f6faf8] hover:border-[#187a6e] hover:bg-[#ecf6f3]"
@@ -594,10 +1733,13 @@ function DocumentsView({
         </p>
       </div>
 
-      <div className="mt-5 flex flex-wrap gap-2">
+      <div className="mt-4 flex shrink-0 flex-wrap gap-2">
         <button
           type="button"
-          onClick={() => setFilter("all")}
+          onClick={() => {
+            setFilter("all");
+            setPage(1);
+          }}
           className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
             filter === "all"
               ? "border-[#187a6e] bg-[#187a6e] text-white"
@@ -610,7 +1752,10 @@ function DocumentsView({
           <button
             key={base.id}
             type="button"
-            onClick={() => setFilter(base.id)}
+            onClick={() => {
+              setFilter(base.id);
+              setPage(1);
+            }}
             className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
               filter === base.id
                 ? "border-[#187a6e] bg-[#187a6e] text-white"
@@ -622,8 +1767,8 @@ function DocumentsView({
         ))}
       </div>
 
-      <div className="mt-5 overflow-hidden rounded-xl border border-[#dfeae6] bg-white">
-        <div className="flex items-center justify-between border-b border-[#ebf2ef] px-5 py-3.5 text-sm font-medium text-[#162422]">
+      <div className="mt-4 flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-[#dfeae6] bg-white">
+        <div className="flex shrink-0 items-center justify-between border-b border-[#ebf2ef] px-5 py-3 text-sm font-medium text-[#162422]">
           <span>
             {filter === "all"
               ? "全部资料"
@@ -635,82 +1780,157 @@ function DocumentsView({
         </div>
 
         {visible.length ? (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[720px] text-left text-sm">
-              <thead className="border-b border-[#e2ece9] bg-white text-xs text-[#5b6e6a]">
-                <tr>
-                  <th className="px-5 py-3 font-medium">名称</th>
-                  <th className="px-5 py-3 font-medium">知识库</th>
-                  <th className="px-5 py-3 font-medium">状态</th>
-                  <th className="px-5 py-3 text-right font-medium">分块</th>
-                  <th className="px-5 py-3 font-medium">解析器</th>
-                  <th className="px-5 py-3" />
-                </tr>
-              </thead>
-              <tbody>
-                {visible.map(document => (
-                  <tr
-                    key={document.document_id}
-                    className="border-t border-[#edf3f1] transition-colors hover:bg-[#f6faf8]/60"
-                  >
-                    <td className="px-5 py-3.5 font-medium text-[#162422]">
-                      {document.document_name}
-                    </td>
-                    <td className="px-5 py-3.5">
-                      <Select
-                        value={document.knowledge_base_id || undefined}
-                        onValueChange={next => next && onMoveDocument(document.document_id, next)}
-                      >
-                        <SelectTrigger
-                          aria-label={`移动 ${document.document_name}`}
-                          className="h-8 w-36 px-2.5 text-xs"
-                        >
-                          <SelectValue placeholder="未分组" />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {knowledgeBases.map(base => (
-                            <SelectItem key={base.id} value={base.id}>
-                              {base.name}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </td>
-                    <td className="px-5 py-3.5">
-                      {document.status === "ready" ? (
-                        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#16794f]">
-                          <span className="h-1.5 w-1.5 rounded-full bg-[#16794f]" />
-                          已就绪
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#c4363c]">
-                          <span className="h-1.5 w-1.5 rounded-full bg-[#c4363c]" />
-                          索引失败
-                        </span>
-                      )}
-                    </td>
-                    <td className="px-5 py-3.5 text-right font-mono text-xs tabular-nums text-[#5b6e6a]">
-                      {document.chunk_count}
-                    </td>
-                    <td className="px-5 py-3.5 font-mono text-xs text-[#5b6e6a]">
-                      {document.parser}
-                    </td>
-                    <td className="px-5 py-3.5 text-right">
-                      <Button
-                        variant="ghost"
-                        className="h-8 px-2.5 text-xs"
-                        onClick={() => onOpen(document.document_id)}
-                      >
-                        查看
-                      </Button>
-                    </td>
+          <>
+            <div
+              ref={tableContainerRef}
+              data-documents-table-container="true"
+              className="min-h-0 flex-1 overflow-x-auto overflow-y-auto"
+            >
+              <table className="w-full min-w-[720px] text-left text-sm">
+                <thead className="border-b border-[#e2ece9] bg-white text-xs text-[#5b6e6a]">
+                  <tr className="h-9">
+                    <th className="whitespace-nowrap px-5 font-medium">名称</th>
+                    <th className="whitespace-nowrap px-5 font-medium">知识库</th>
+                    <th className="whitespace-nowrap px-5 font-medium">状态</th>
+                    <th className="whitespace-nowrap px-5 text-right font-medium">分块</th>
+                    <th className="whitespace-nowrap px-5 font-medium">解析器</th>
+                    <th className="px-5" />
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody>
+                  {pagedDocuments.map(document => (
+                    <tr
+                      key={document.document_id}
+                      className="h-[52px] border-t border-[#edf3f1] transition-colors hover:bg-[#f6faf8]/60"
+                    >
+                      <td
+                        title={document.document_name}
+                        className="max-w-[280px] truncate px-5 py-2 font-medium text-[#162422]"
+                      >
+                        {document.document_name}
+                      </td>
+                      <td className="whitespace-nowrap px-5 py-2">
+                        <Select
+                          value={document.knowledge_base_id || undefined}
+                          disabled={movingDocumentIds.includes(document.document_id)}
+                          onValueChange={next => {
+                            if (next && next !== document.knowledge_base_id) {
+                              onMoveDocument(document.document_id, next);
+                            }
+                          }}
+                        >
+                          <SelectTrigger
+                            aria-label={`移动 ${document.document_name}`}
+                            className="h-8 w-36 px-2.5 text-xs"
+                          >
+                            <SelectValue placeholder="未分组" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {knowledgeBases.map(base => (
+                              <SelectItem key={base.id} value={base.id}>
+                                {base.name}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </td>
+                      <td className="whitespace-nowrap px-5 py-2">
+                        {document.status === "ready" ? (
+                          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#16794f]">
+                            <span className="h-1.5 w-1.5 rounded-full bg-[#16794f]" />
+                            已就绪
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#c4363c]">
+                            <span className="h-1.5 w-1.5 rounded-full bg-[#c4363c]" />
+                            索引失败
+                          </span>
+                        )}
+                      </td>
+                      <td className="whitespace-nowrap px-5 py-2 text-right font-mono text-xs tabular-nums text-[#5b6e6a]">
+                        {document.chunk_count}
+                      </td>
+                      <td className="whitespace-nowrap px-5 py-2 font-mono text-xs text-[#5b6e6a]">
+                        {document.parser}
+                      </td>
+                      <td className="whitespace-nowrap px-5 py-2 text-right">
+                        <Button
+                          variant="ghost"
+                          className="h-8 px-2.5 text-xs"
+                          onClick={() => onOpen(document.document_id)}
+                        >
+                          查看
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <nav
+              aria-label="文档分页"
+              className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-[#ebf2ef] bg-[#fafcfb] px-5 py-2.5 text-xs text-[#5b6e6a]"
+            >
+              <span className="tabular-nums">
+                第 {startIndex + 1}–{Math.min(startIndex + pageSize, visible.length)} 条，共{" "}
+                {visible.length} 份
+              </span>
+
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={currentPage <= 1}
+                  onClick={() => setPage(Math.max(1, currentPage - 1))}
+                  aria-label="上一页"
+                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-[#dfeae6] bg-white px-2 text-xs font-medium text-[#162422] transition-colors hover:bg-[#f2f7f5] disabled:pointer-events-none disabled:opacity-40"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  上一页
+                </button>
+
+                {paginationItems.map((item, index) =>
+                  item === "ellipsis" ? (
+                    <span
+                      key={`ellipsis-${index}`}
+                      aria-hidden="true"
+                      className="px-1.5 text-[#849994]"
+                    >
+                      …
+                    </span>
+                  ) : (
+                    <button
+                      key={item}
+                      type="button"
+                      onClick={() => setPage(item)}
+                      aria-label={`第 ${item} 页`}
+                      aria-current={item === currentPage ? "page" : undefined}
+                      className={`inline-flex h-7 min-w-7 items-center justify-center rounded-lg border px-2 text-xs font-medium tabular-nums transition-colors ${
+                        item === currentPage
+                          ? "border-[#187a6e] bg-[#187a6e] text-white"
+                          : "border-[#dfeae6] bg-white text-[#526662] hover:bg-[#f2f7f5] hover:text-[#162422]"
+                      }`}
+                    >
+                      {item}
+                    </button>
+                  ),
+                )}
+
+                <button
+                  type="button"
+                  disabled={currentPage >= totalPages}
+                  onClick={() => setPage(Math.min(totalPages, currentPage + 1))}
+                  aria-label="下一页"
+                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-[#dfeae6] bg-white px-2 text-xs font-medium text-[#162422] transition-colors hover:bg-[#f2f7f5] disabled:pointer-events-none disabled:opacity-40"
+                >
+                  下一页
+                  <ChevronRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+                </button>
+              </div>
+            </nav>
+          </>
         ) : (
-          <div className="grid min-h-64 place-items-center px-6 text-center">
+          <div className="grid min-h-48 flex-1 place-items-center px-6 text-center">
             <div>
               <p className="text-sm font-medium text-[#162422]">
                 {filter === "all" ? "还没有个人文档" : "这个知识库还没有资料"}
