@@ -1,7 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { DocumentMarkdown } from "./document-markdown";
+import { DocumentMarkdown, extractHeadings } from "./document-markdown";
 
 describe("DocumentMarkdown", () => {
   it("renders document structure instead of showing Markdown markers", () => {
@@ -86,5 +86,86 @@ describe("DocumentMarkdown", () => {
     expect(html).toContain(">a | b</code>");
     expect(html).toContain("x | y");
     expect(html.match(/<td/g)).toHaveLength(2);
+  });
+
+  it("strips YAML frontmatter by default and renders it when hideFrontmatter is false", () => {
+    const md = [
+      "---",
+      "doc_id: rule-001",
+      "group: 门店规范",
+      "keywords: [生鲜, 退换货]",
+      "---",
+      "",
+      "# 超市运营规范",
+      "",
+      "生鲜商品支持当日退换。",
+    ].join("\n");
+
+    const defaultHtml = renderToStaticMarkup(<DocumentMarkdown markdown={md} />);
+    expect(defaultHtml).not.toContain("doc_id: rule-001");
+    expect(defaultHtml).not.toContain("group: 门店规范");
+    expect(defaultHtml).toContain("超市运营规范");
+    expect(defaultHtml).toContain("生鲜商品支持当日退换。");
+
+    const rawHtml = renderToStaticMarkup(
+      <DocumentMarkdown markdown={md} hideFrontmatter={false} />,
+    );
+    expect(rawHtml).toContain("doc_id: rule-001");
+  });
+
+  it("extracts H1–H3 headings matching rendered doc-h-* IDs and skips code fences", () => {
+    const md = [
+      "---",
+      "title: 测试文档",
+      "---",
+      "",
+      "# 第一章 **概览**",
+      "",
+      "```bash",
+      "# code comment is not a heading",
+      "```",
+      "",
+      "## 第二节 `核心流程`",
+      "",
+      "### 子项说明",
+      "",
+      "#### 四级不进大纲",
+    ].join("\n");
+
+    const headings = extractHeadings(md);
+    expect(headings).toEqual([
+      { id: "doc-h-0", level: 1, text: "第一章 概览" },
+      { id: "doc-h-1", level: 2, text: "第二节 核心流程" },
+      { id: "doc-h-2", level: 3, text: "子项说明" },
+    ]);
+
+    const html = renderToStaticMarkup(<DocumentMarkdown markdown={md} />);
+    expect(html).toContain('id="doc-h-0"');
+    expect(html).toContain('id="doc-h-1"');
+    expect(html).toContain('id="doc-h-2"');
+    expect(html).not.toContain('id="doc-h-3"');
+  });
+
+  it("highlights matching chunk passage with forest-teal accent and pill label", () => {
+    const md = [
+      "# 售后服务说明",
+      "",
+      "普通商品在签收后七日内保持包装完好可申请退货。",
+      "",
+      "生鲜与冷藏商品需在签收后二十四小时内拍照联系客服办理退款。",
+    ].join("\n");
+
+    const html = renderToStaticMarkup(
+      <DocumentMarkdown
+        markdown={md}
+        highlightText="生鲜与冷藏商品需在签收后二十四小时内拍照联系客服办理退款。"
+        highlightedChunkLabel="Chunk #02"
+      />,
+    );
+
+    expect(html).toContain('data-highlighted-chunk="true"');
+    expect(html).toContain("border-[#187a6e]");
+    expect(html).toContain("bg-[#edf7f4]");
+    expect(html).toContain("Chunk #02");
   });
 });
