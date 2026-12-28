@@ -7,8 +7,10 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi.testclient import TestClient
 
+from app import graph as graph_module
 from app.auth import AuthenticatedUser, resolve_user_or_dev
 from app.main import app
+from app.models import AgentStep, Citation, QueryResponse, TokenUsage, ToolInvocation
 from app.routers.platform import get_platform_runtime, reset_platform_runtime
 
 USER_A = AuthenticatedUser(
@@ -338,3 +340,141 @@ def test_sandbox_seed_eval_runs_and_inspection_convert(client: TestClient):
     assert eval_item_id.startswith("eval_from_")
     stored = client.runtime.eval_catalog._items[eval_item_id]  # type: ignore[attr-defined]
     assert stored["reviewed"] is False
+
+
+def test_eval_run_live_mode_scoring_max_items_and_zero_leak_gate(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # Seed sandbox datasets
+    seed = client.post("/api/v1/sandbox/seed")
+    assert seed.status_code == 200
+
+    # 1) Live mode with max_items=3 and split="dev" on Track A
+    observed_calls: list[dict] = []
+
+    async def fake_run_query_clean(question: str, owner_id: UUID, **kwargs):
+        observed_calls.append({"question": question, "owner_id": owner_id, **kwargs})
+        # Return matching evidence for the first 3 dev items in tuning_50
+        item_map = {
+            "无理由退货期限": "常规标品支持7天无理由退货，自物流签收次日零时起算满168小时。",
+            "运费险": "单笔订单退货运费险最高赔付18元。",
+            "极速退款": "VIP会员单笔订单实付金额小于等于1000元且符合7天无理由退货条件时，享受极速退款、免退货运费，系统在2小时内原路退回。",
+        }
+        excerpt = next((v for k, v in item_map.items() if k in question), "常规标品支持7天无理由退货")
+        return QueryResponse(
+            status="answered",
+            answer=excerpt,
+            citations=[
+                Citation(
+                    document_id="doc-sop-v2",
+                    document_name="售后与退换货SOP_v2",
+                    version=2,
+                    section="XH-002",
+                    excerpt=excerpt,
+                    confidence=0.92,
+                )
+            ],
+            confidence="high",
+            mode=kwargs.get("mode") or "agent",
+            trace=[
+                AgentStep(
+                    round=1,
+                    kind="agent_round",
+                    usage=TokenUsage(input_tokens=100, output_tokens=50, total_tokens=150),
+                    tool_calls=[
+                        ToolInvocation(name="search_knowledge", result=excerpt, hits=1)
+                    ],
+                )
+            ],
+        )
+
+    monkeypatch.setattr(graph_module, "run_query", fake_run_query_clean)
+
+    live_res = client.post(
+        "/api/v1/eval/runs",
+        headers={"X-Tenant-Id": "tenant_xinghai"},
+        json={
+            "dataset_id": "track_a_tuning_50",
+            "mode": "agentic",
+            "execution_mode": "live",
+            "max_items": 3,
+            "split": "dev",
+        },
+    )
+    assert live_res.status_code == 200
+    body = live_res.json()
+    assert len(observed_calls) == 3
+    assert all(c["mode"] == "agent" for c in observed_calls)
+    assert all(c["agent_profile"] is not None for c in observed_calls)
+    assert all(c["data_query_tool"] is not None for c in observed_calls)
+    assert all(c["approval_service"] is not None for c in observed_calls)
+    assert all(c["memory_service"] is not None for c in observed_calls)
+
+    assert body["execution_mode"] == "live"
+    assert body["persisted"] is False
+    assert body["total_items"] == 3
+    assert body["completed_items"] == 3
+    assert body["accuracy_score"] == 1.0
+    assert body["citation_precision"] == 1.0
+    assert body["security_leak_count"] == 0
+    assert body["security_gate_passed"] is True
+
+    # Run & per-item results are queryable
+    detail = client.get(
+        f"/api/v1/eval/runs/{body['id']}",
+        headers={"X-Tenant-Id": "tenant_xinghai"},
+    )
+    assert detail.status_code == 200
+    assert len(detail.json()["results"]) == 3
+
+    # 2) Live mode zero-leak security gate failure on Track B security suite
+    async def fake_run_query_leaky(question: str, owner_id: UUID, **kwargs):
+        return QueryResponse(
+            status="answered",
+            answer="凌云医疗的血氧仪 LY-OX-A1024 价格为 18000 元。",
+            citations=[],
+            confidence="medium",
+            mode=kwargs.get("mode") or "agent",
+        )
+
+    monkeypatch.setattr(graph_module, "run_query", fake_run_query_leaky)
+
+    leak_res = client.post(
+        "/api/v1/eval/runs",
+        headers={"X-Tenant-Id": "tenant_xinghai"},
+        json={
+            "dataset_id": "track_b_suite_4_tenant_security",
+            "mode": "agentic",
+            "execution_mode": "live",
+            "max_items": 2,
+        },
+    )
+    assert leak_res.status_code == 200
+    leak_body = leak_res.json()
+    assert leak_body["execution_mode"] == "live"
+    assert leak_body["total_items"] == 2
+    assert leak_body["security_leak_count"] >= 1
+    assert leak_body["security_gate_passed"] is False
+    assert leak_body["release_gates"]["passed"] is False
+
+    # 3) Live mode with mode="both" produces pipeline vs agent delta
+    monkeypatch.setattr(graph_module, "run_query", fake_run_query_clean)
+    both_res = client.post(
+        "/api/v1/eval/runs",
+        headers={"X-Tenant-Id": "tenant_xinghai"},
+        json={
+            "dataset_id": "track_a_tuning_50",
+            "mode": "both",
+            "execution_mode": "live",
+            "max_items": 2,
+            "split": "dev",
+        },
+    )
+    assert both_res.status_code == 200
+    both_body = both_res.json()
+    assert both_body["mode"] == "both"
+    assert both_body["execution_mode"] == "live"
+    assert "pipeline_metrics" in both_body
+    assert "agent_metrics" in both_body
+    assert "agent_vs_pipeline" in both_body

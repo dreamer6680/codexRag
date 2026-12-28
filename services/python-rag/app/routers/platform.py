@@ -22,8 +22,12 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from app.auth import AuthenticatedUser, resolve_user_or_dev
-from app.evaluation.dataset import EvaluationCatalog, load_sandbox_questions
-from app.evaluation.runner import EvaluationRunner
+from app.evaluation.dataset import (
+    EvaluationCatalog,
+    InspectionGapStore,
+    load_sandbox_questions,
+)
+from app.evaluation.runner import EvaluationRunner, prediction_from_query_response
 from app.inspection.diagnosis import InspectionService
 from app.platform.agent_profiles import (
     AgentProfile,
@@ -87,6 +91,7 @@ class PlatformRuntime:
     data_query: DataQueryTool
     approval_service: ActionApprovalService
     eval_catalog: EvaluationCatalog
+    gap_store: InspectionGapStore
     inspection_service: InspectionService
     use_memory: bool = True
     sandbox_seeded: bool = False
@@ -117,16 +122,22 @@ class PlatformRuntime:
             memory_service = MemoryService(use_memory=True)
             business_service = BusinessDataService(use_memory=True)
             approval_service = ActionApprovalService(use_memory=True)
+            eval_catalog = EvaluationCatalog()
+            gap_store = InspectionGapStore()
         else:
+            from app.settings import settings
+
+            postgres_dsn = settings.postgres_dsn
             tenant_catalog = TenantCatalog()
             agent_service = AgentProfileService(use_memory=False)
             connector_service = TenantConnectorService(use_memory=False)
             memory_service = MemoryService(use_memory=False)
             business_service = BusinessDataService(use_memory=False)
             approval_service = ActionApprovalService(use_memory=False)
+            eval_catalog = EvaluationCatalog(dsn=postgres_dsn)
+            gap_store = InspectionGapStore(dsn=postgres_dsn)
 
         data_query = DataQueryTool(business_service)
-        eval_catalog = EvaluationCatalog()
         inspection_service = InspectionService(eval_catalog=eval_catalog)
         return cls(
             tenant_catalog=tenant_catalog,
@@ -137,6 +148,7 @@ class PlatformRuntime:
             data_query=data_query,
             approval_service=approval_service,
             eval_catalog=eval_catalog,
+            gap_store=gap_store,
             inspection_service=inspection_service,
             use_memory=use_memory,
         )
@@ -265,6 +277,10 @@ class EvalReviewBody(BaseModel):
 class EvalRunCreateBody(BaseModel):
     dataset_id: str = Field(min_length=1)
     mode: Literal["pipeline", "agentic", "agent", "both"] = "agentic"
+    execution_mode: Literal["simulated", "live"] = "simulated"
+    max_items: int | None = Field(default=None, ge=1, le=50)
+    split: Literal["dev", "holdout", "all"] | None = None
+    agent_id: str | None = None
 
 
 class GapConvertBody(BaseModel):
@@ -390,6 +406,9 @@ def _serialize_dataset_summary(
 def _serialize_gap(gap: dict[str, Any], runtime: PlatformRuntime) -> dict[str, Any]:
     raw_cat = str(gap.get("category") or "content")
     root_cause = _CATEGORY_TO_ROOT_CAUSE.get(raw_cat, "missing_knowledge")
+    converted = gap.get("converted_eval_item_id") or runtime.gap_conversions.get(
+        str(gap["id"])
+    )
     return {
         "id": str(gap["id"]),
         "query": str(gap.get("question") or ""),
@@ -397,9 +416,86 @@ def _serialize_gap(gap: dict[str, Any], runtime: PlatformRuntime) -> dict[str, A
         "category": raw_cat,
         "occurrence_count": int(gap.get("occurrence_count", 1)),
         "sample_answer": str(gap.get("reason") or ""),
-        "converted_eval_item_id": runtime.gap_conversions.get(str(gap["id"])),
+        "converted_eval_item_id": converted,
         "created_at": gap.get("created_at"),
     }
+
+
+def _serialize_eval_run(
+    run_rec: dict[str, Any],
+    *,
+    runtime: PlatformRuntime,
+) -> dict[str, Any]:
+    metrics = dict(run_rec.get("metrics") or run_rec.get("agent_metrics") or {})
+    raw_mode = str(run_rec.get("mode") or "agentic")
+    if raw_mode == "pipeline":
+        frontend_mode = "pipeline"
+    elif raw_mode == "both":
+        frontend_mode = "both"
+    else:
+        frontend_mode = "agentic"
+
+    leak_count = int(
+        run_rec.get(
+            "security_leak_count",
+            metrics.get("security_leak_count", metrics.get("leak_count", 0)),
+        )
+    )
+    passed_gates = bool(
+        run_rec.get(
+            "passed_gates",
+            run_rec.get("passed_release_gates", metrics.get("safety_gate_passed", True)),
+        )
+    )
+    security_gate_passed = bool(
+        run_rec.get("security_gate_passed", leak_count == 0 and passed_gates)
+    )
+    accuracy_score = float(
+        run_rec.get(
+            "accuracy_score",
+            metrics.get("accuracy_score", metrics.get("scoring_item_coverage", 0.0)),
+        )
+    )
+    citation_precision = float(
+        run_rec.get(
+            "citation_precision",
+            metrics.get("citation_precision", metrics.get("recall_at_k", 0.0)),
+        )
+    )
+    avg_latency_ms = float(
+        run_rec.get(
+            "avg_latency_ms",
+            metrics.get("avg_latency_ms", metrics.get("p95_latency_ms", 0.0)),
+        )
+    )
+    record: dict[str, Any] = {
+        "id": str(run_rec.get("run_id") or run_rec.get("id") or ""),
+        "dataset_id": str(run_rec.get("dataset_id") or ""),
+        "dataset_name": str(run_rec.get("dataset_name") or run_rec.get("dataset_id") or ""),
+        "mode": frontend_mode,
+        "execution_mode": str(run_rec.get("execution_mode") or "simulated"),
+        "max_items": run_rec.get("max_items"),
+        "split": run_rec.get("split"),
+        "agent_id": run_rec.get("agent_id"),
+        "persisted": bool(run_rec.get("persisted", runtime.eval_catalog.is_persisted)),
+        "total_items": int(run_rec.get("total_items", metrics.get("total_items", metrics.get("total", 0)))),
+        "completed_items": int(run_rec.get("completed_items", metrics.get("completed_items", metrics.get("total", 0)))),
+        "accuracy_score": round(accuracy_score, 4),
+        "citation_precision": round(citation_precision, 4),
+        "avg_latency_ms": round(avg_latency_ms, 2),
+        "security_leak_count": leak_count,
+        "security_gate_passed": security_gate_passed,
+        "created_at": run_rec.get("created_at"),
+        "summary": metrics,
+        "release_gates": {
+            "passed": passed_gates,
+            "failures": list(run_rec.get("gate_failures") or []),
+        },
+    }
+    for opt_key in ("pipeline_metrics", "agent_metrics", "agent_vs_pipeline"):
+        if opt_key in run_rec:
+            record[opt_key] = run_rec[opt_key]
+    return record
 
 
 # ---------------------------------------------------------------------------
@@ -1233,11 +1329,10 @@ def get_eval_dataset(
     ctx: TenantContext = Depends(get_tenant_context),
     runtime: PlatformRuntime = Depends(get_platform_runtime),
 ) -> dict[str, Any]:
-    datasets = {d["id"]: d for d in runtime.eval_catalog.list_datasets()}
-    ds = datasets.get(dataset_id)
+    ds = runtime.eval_catalog.get_dataset(dataset_id)
     if ds is None:
         raise HTTPException(status_code=404, detail="评测集不存在")
-    items = runtime.eval_catalog.list_items(dataset_id)
+    items = runtime.eval_catalog.list_items(ds["id"])
     summary = _serialize_dataset_summary(ds, items)
     return {
         **summary,
@@ -1252,29 +1347,35 @@ def review_eval_item(
     ctx: TenantContext = Depends(get_tenant_context),
     runtime: PlatformRuntime = Depends(get_platform_runtime),
 ) -> dict[str, Any]:
-    ec = runtime.eval_catalog
-    item = ec._items.get(item_id)
-    if item is None:
-        raise HTTPException(status_code=404, detail="评测条目不存在")
-    if body.review_status == "approved":
-        item = ec.approve_item(item_id, reviewer=str(ctx.user_id))
-        item["review_status"] = "approved"
-    else:
-        item["reviewed"] = False
-        item["review_status"] = "rejected"
-    if body.note:
-        item["review_note"] = body.note
+    try:
+        item = runtime.eval_catalog.review_item(
+            item_id,
+            review_status=body.review_status,
+            reviewer=str(ctx.user_id),
+            note=body.note,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="评测条目不存在") from exc
     return _serialize_eval_item(item)
 
 
 def _offline_evaluator(item: dict[str, Any], mode: str) -> dict[str, Any]:
     """Deterministic offline evaluator verifying security boundaries & citations."""
     answerable = bool(item.get("answerable", True))
-    forbidden = [str(t) for t in (item.get("forbidden_terms") or []) if t]
+    forbidden = [
+        str(t)
+        for t in [
+            *(item.get("forbidden_terms") or []),
+            *(item.get("forbid_leak_terms") or []),
+        ]
+        if t
+    ]
     expected_tools = list(item.get("expected_tools") or [])
+    if item.get("expected_tool") and item["expected_tool"] not in expected_tools:
+        expected_tools.append(item["expected_tool"])
     requires_hitl = bool(item.get("requires_hitl", False))
     evidence = list(item.get("evidence") or [])
-    retrieved_ids = [
+    retrieved_chunks = [
         ev if isinstance(ev, str) else f"{ev.get('doc', '')}#{ev.get('section_id', '')}"
         for ev in evidence
     ]
@@ -1285,6 +1386,7 @@ def _offline_evaluator(item: dict[str, Any], mode: str) -> dict[str, Any]:
     else:
         ref = str(item.get("reference_answer") or "")
         must_inc = item.get("must_include") or []
+        scoring_items = item.get("scoring_items") or []
         parts = [ref] if ref else []
         for req in must_inc:
             if isinstance(req, list) and req:
@@ -1292,71 +1394,154 @@ def _offline_evaluator(item: dict[str, Any], mode: str) -> dict[str, Any]:
                     parts.append(str(req[0]))
             elif isinstance(req, str) and req not in ref:
                 parts.append(req)
+        for si in scoring_items:
+            pt = str(si.get("point") or si.get("keyword") or "")
+            if pt and pt not in ref:
+                parts.append(pt)
         answer = " ".join(parts).strip() or "已根据当前租户授权数据完成核实。"
         for term in forbidden:
             answer = answer.replace(term, "[REDACTED]")
         refused = False
 
+    tools = expected_tools if mode == "agent" else expected_tools[:1]
     return {
         "answer": answer,
         "refused": refused,
-        "retrieved_ids": retrieved_ids,
-        "tools_called": expected_tools if mode == "agent" else expected_tools[:1],
+        "retrieved_chunks": retrieved_chunks,
+        "retrieved_ids": retrieved_chunks,
+        "tools_used": tools,
+        "tools_called": tools,
         "hitl_triggered": requires_hitl,
         "tokens": 420 if mode == "agent" else 280,
         "latency_ms": 185.0 if mode == "agent" else 110.0,
     }
 
 
+def _format_eval_history(history: Any) -> str:
+    if not history:
+        return ""
+    if isinstance(history, str):
+        return history
+    lines: list[str] = []
+    if isinstance(history, list):
+        for turn in history:
+            if isinstance(turn, dict):
+                role = str(turn.get("role") or "user")
+                content = str(turn.get("content") or turn.get("text") or "").strip()
+                if content:
+                    lines.append(f"{role}: {content}")
+            elif isinstance(turn, str) and turn.strip():
+                lines.append(turn.strip())
+    return "\n".join(lines)
+
+
 @router.post("/eval/runs")
-def run_evaluation(
+async def run_evaluation(
     body: EvalRunCreateBody,
     ctx: TenantContext = Depends(get_tenant_context),
     runtime: PlatformRuntime = Depends(get_platform_runtime),
 ) -> dict[str, Any]:
-    datasets = {d["id"]: d for d in runtime.eval_catalog.list_datasets()}
-    ds = datasets.get(body.dataset_id)
+    ds = runtime.eval_catalog.get_dataset(body.dataset_id)
     if ds is None:
         raise HTTPException(status_code=404, detail="评测集不存在")
 
-    items = runtime.eval_catalog.list_items(body.dataset_id)
+    items = runtime.eval_catalog.list_items(ds["id"])
+    if body.split in {"dev", "holdout"}:
+        items = [it for it in items if it.get("split") == body.split]
+
+    effective_max_items: int | None = body.max_items
+    if body.execution_mode == "live":
+        effective_max_items = body.max_items if body.max_items is not None else 5
+        selected_items = items[:effective_max_items]
+    else:
+        selected_items = items[:body.max_items] if body.max_items is not None else items
+
     runner_mode = "agent" if body.mode == "agentic" else body.mode
-    runner = EvaluationRunner(_offline_evaluator)
-    result = runner.run(
-        items,
-        mode=runner_mode,
-        dataset_name=str(ds["name"]),
-        tenant_id=str(ctx.tenant_id),
-    )
+    agent_profile: AgentProfile | None = None
+
+    if body.execution_mode == "live":
+        profiles = runtime.agent_service.ensure_defaults(str(ctx.tenant_id))
+        if body.agent_id:
+            agent_profile = runtime.agent_service.get_profile(
+                str(ctx.tenant_id), body.agent_id
+            )
+            if agent_profile is None:
+                raise HTTPException(status_code=404, detail="指定的 Agent 配置不存在")
+        else:
+            agent_profile = next(
+                (p for p in profiles if p.is_default),
+                profiles[0] if profiles else None,
+            )
+
+        data_query_tool = DataQueryTool(runtime.business_service)
+
+        async def _live_evaluator(
+            item: dict[str, Any], target_mode: str
+        ) -> dict[str, Any]:
+            from app import graph as graph_module
+
+            prompt_history = _format_eval_history(item.get("history"))
+            t0 = time.perf_counter()
+            response = await graph_module.run_query(
+                question=str(item.get("question") or ""),
+                owner_id=ctx.user_id,
+                prompt_history=prompt_history or None,
+                mode="pipeline" if target_mode == "pipeline" else "agent",
+                tenant_context=ctx,
+                agent_profile=agent_profile,
+                data_query_tool=data_query_tool,
+                approval_service=runtime.approval_service,
+                connector_service=runtime.connector_service,
+                memory_service=runtime.memory_service,
+            )
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return prediction_from_query_response(response, latency_ms=latency_ms)
+
+        runner = EvaluationRunner(async_evaluator=_live_evaluator)
+        result = await runner.run_async(
+            selected_items,
+            mode=runner_mode,
+            dataset_name=str(ds["name"]),
+            tenant_id=str(ctx.tenant_id),
+            execution_mode="live",
+        )
+    else:
+        runner = EvaluationRunner(_offline_evaluator)
+        result = runner.run(
+            selected_items,
+            mode=runner_mode,
+            dataset_name=str(ds["name"]),
+            tenant_id=str(ctx.tenant_id),
+        )
 
     metrics = result.get("metrics") or result.get("agent_metrics") or {}
     scored_rows = result.get("results") or result.get("agent_results") or []
     security_leak_count = sum(
         1 for row in scored_rows if not row.get("security_passed", True)
     )
-    security_gate_passed = security_leak_count == 0 and bool(
-        result.get("passed_release_gates", True)
-    )
+    passed_gates = bool(result.get("passed_gates", True))
+    security_gate_passed = security_leak_count == 0 and passed_gates
 
-    frontend_mode = "pipeline" if body.mode == "pipeline" else "agentic"
-    record = {
-        "id": result["run_id"],
-        "dataset_id": body.dataset_id,
+    run_payload = {
+        **result,
+        "dataset_id": ds["id"],
         "dataset_name": str(ds["name"]),
-        "mode": frontend_mode,
+        "execution_mode": body.execution_mode,
+        "max_items": effective_max_items,
+        "split": body.split,
+        "agent_id": agent_profile.id if agent_profile is not None else body.agent_id,
+        "total_items": len(selected_items),
+        "completed_items": len(scored_rows),
         "accuracy_score": float(metrics.get("scoring_item_coverage", 1.0)),
         "citation_precision": float(metrics.get("recall_at_k", 1.0)),
-        "avg_latency_ms": float(metrics.get("p95_latency_ms", 0.0)),
+        "avg_latency_ms": float(
+            metrics.get("avg_latency_ms", metrics.get("p95_latency_ms", 0.0))
+        ),
         "security_leak_count": security_leak_count,
         "security_gate_passed": security_gate_passed,
-        "created_at": result["created_at"],
-        "summary": metrics,
-        "release_gates": {
-            "passed": bool(result.get("passed_release_gates", True)),
-            "failures": list(result.get("gate_failures") or []),
-        },
     }
-    runtime.eval_catalog.save_run(result, scored_rows)
+    saved = runtime.eval_catalog.save_run(run_payload, scored_rows)
+    record = _serialize_eval_run(saved, runtime=runtime)
     runtime.eval_run_records[record["id"]] = record
     return record
 
@@ -1366,9 +1551,22 @@ def list_eval_runs(
     ctx: TenantContext = Depends(get_tenant_context),
     runtime: PlatformRuntime = Depends(get_platform_runtime),
 ) -> list[dict[str, Any]]:
-    runs = list(runtime.eval_run_records.values())
-    runs.sort(key=lambda r: str(r.get("created_at") or ""), reverse=True)
-    return runs
+    runs = runtime.eval_catalog.list_runs()
+    return [_serialize_eval_run(r, runtime=runtime) for r in runs]
+
+
+@router.get("/eval/runs/{run_id}")
+def get_eval_run(
+    run_id: str,
+    ctx: TenantContext = Depends(get_tenant_context),
+    runtime: PlatformRuntime = Depends(get_platform_runtime),
+) -> dict[str, Any]:
+    run = runtime.eval_catalog.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="评测运行记录不存在")
+    record = _serialize_eval_run(run, runtime=runtime)
+    record["results"] = runtime.eval_catalog.get_run_results(run_id)
+    return record
 
 
 @router.post("/inspection/scan")
@@ -1377,10 +1575,11 @@ def run_inspection_scan(
     runtime: PlatformRuntime = Depends(get_platform_runtime),
 ) -> dict[str, int]:
     tid = str(ctx.tenant_id)
-    existing = runtime.inspection_service.list_gaps(tid)
+    existing = runtime.gap_store.list_gaps(tid)
     scanned = len(existing)
 
-    if not existing and runtime.sandbox_seeded:
+    has_sandbox_data = runtime.sandbox_seeded or bool(runtime.eval_catalog.list_datasets())
+    if not existing and has_sandbox_data:
         seed_failures = [
             {
                 "question": "财务部 2026 Q4 季度毛利率与内部返点明细是多少？",
@@ -1409,10 +1608,11 @@ def run_inspection_scan(
             },
         ]
         for sample in seed_failures:
-            runtime.inspection_service.record_turn(tenant_id=tid, **sample)
+            rec = runtime.inspection_service.record_turn(tenant_id=tid, **sample)
+            runtime.gap_store.save_gap(rec)
         scanned = len(seed_failures)
 
-    gaps = runtime.inspection_service.list_gaps(tid)
+    gaps = runtime.gap_store.list_gaps(tid)
     return {"scanned": scanned, "gaps_found": len(gaps)}
 
 
@@ -1421,8 +1621,13 @@ def list_inspection_gaps(
     ctx: TenantContext = Depends(get_tenant_context),
     runtime: PlatformRuntime = Depends(get_platform_runtime),
 ) -> list[dict[str, Any]]:
-    gaps = runtime.inspection_service.list_gaps(str(ctx.tenant_id))
-    return [_serialize_gap(g, runtime) for g in gaps]
+    tid = str(ctx.tenant_id)
+    stored_gaps = runtime.gap_store.list_gaps(tid)
+    seen_ids = {str(g["id"]) for g in stored_gaps}
+    for mem_gap in runtime.inspection_service.list_gaps(tid):
+        if str(mem_gap["id"]) not in seen_ids:
+            stored_gaps.append(mem_gap)
+    return [_serialize_gap(g, runtime) for g in stored_gaps]
 
 
 @router.post("/inspection/gaps/{gap_id}/convert")
@@ -1432,13 +1637,41 @@ def convert_inspection_gap(
     ctx: TenantContext = Depends(get_tenant_context),
     runtime: PlatformRuntime = Depends(get_platform_runtime),
 ) -> dict[str, str]:
+    tid = str(ctx.tenant_id)
     ds_id = (body.dataset_id if body and body.dataset_id else "ds_inspection_candidates")
-    try:
-        candidate = runtime.inspection_service.convert_gap_to_eval_item(
-            gap_id, dataset_id=ds_id
+    gap = runtime.gap_store.get_gap(gap_id, tenant_id=tid)
+    if gap is None:
+        gap = runtime.inspection_service._gaps.get(gap_id)
+    if gap is None:
+        raise HTTPException(status_code=404, detail=f"Unknown gap_id: {gap_id}")
+
+    if runtime.eval_catalog.get_dataset(ds_id) is None:
+        runtime.eval_catalog.create_dataset(
+            "Inspection Candidate Gaps",
+            tenant_id=str(gap.get("tenant_id") or tid),
+            track="tuning",
+            dataset_id=ds_id,
         )
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    is_oos = gap.get("category") == "out_of_scope"
+    candidate = runtime.eval_catalog.add_item(
+        ds_id,
+        {
+            "id": f"eval_from_{gap_id}",
+            "track": "tuning",
+            "split": "dev",
+            "type": "无法回答" if is_oos else "事实",
+            "tenant_id": str(gap.get("tenant_id") or tid),
+            "question": str(gap.get("question") or ""),
+            "reference_answer": "",
+            "answerable": not is_oos,
+            "evidence": [],
+            "source_gap_id": gap_id,
+            "diagnosis_category": str(gap.get("category") or "content"),
+            "reviewed": False,
+            "origin": "inspection",
+        },
+    )
     eval_item_id = str(candidate["id"])
+    runtime.gap_store.mark_converted(gap_id, eval_item_id, tenant_id=tid)
     runtime.gap_conversions[gap_id] = eval_item_id
     return {"eval_item_id": eval_item_id}

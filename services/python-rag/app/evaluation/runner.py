@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import math
 import uuid
+from collections.abc import Awaitable
 from datetime import datetime, timezone
 from typing import Any, Callable
 
 from .textnorm import missing_variants, normalize
 
 EvaluatorFn = Callable[[dict[str, Any], str], dict[str, Any]]
+AsyncEvaluatorFn = Callable[[dict[str, Any], str], Awaitable[dict[str, Any]]]
 
 DEFAULT_RELEASE_GATES = {
     "min_recall_at_k": 0.70,
@@ -25,6 +27,91 @@ def _percentile(values: list[float], pct: float) -> float:
     return float(ordered[idx])
 
 
+def _to_plain_dict(obj: Any) -> dict[str, Any]:
+    if isinstance(obj, dict):
+        return obj
+    if hasattr(obj, "model_dump"):
+        return obj.model_dump(mode="json")
+    if hasattr(obj, "__dict__"):
+        return dict(obj.__dict__)
+    return {"value": str(obj)}
+
+
+def prediction_from_query_response(
+    response: Any,
+    *,
+    latency_ms: float = 0.0,
+) -> dict[str, Any]:
+    """Convert a live `app.models.QueryResponse` (or dict) into an evaluator prediction dict."""
+    if isinstance(response, dict):
+        status = str(response.get("status") or "answered")
+        answer = str(response.get("answer") or "")
+        raw_citations = list(response.get("citations") or [])
+        raw_trace = list(response.get("trace") or [])
+        error = response.get("error")
+    else:
+        status = str(getattr(response, "status", "answered") or "answered")
+        answer = str(getattr(response, "answer", "") or "")
+        raw_citations = list(getattr(response, "citations", None) or [])
+        raw_trace = list(getattr(response, "trace", None) or [])
+        error = getattr(response, "error", None)
+
+    citations = [_to_plain_dict(c) for c in raw_citations]
+    trace = [_to_plain_dict(s) for s in raw_trace]
+
+    retrieved_chunks: list[str] = []
+    for c in citations:
+        excerpt = str(c.get("excerpt") or "").strip()
+        if excerpt:
+            retrieved_chunks.append(excerpt)
+        sec_label = " ".join(
+            part for part in [str(c.get("document_name") or "").strip(), str(c.get("section") or "").strip()] if part
+        )
+        if sec_label:
+            retrieved_chunks.append(sec_label)
+
+    tools_used: list[str] = []
+    hitl_triggered = False
+    total_tokens = 0
+    for step in trace:
+        usage = step.get("usage")
+        if isinstance(usage, dict):
+            total_tokens += int(usage.get("total_tokens") or 0)
+        for tc in step.get("tool_calls") or []:
+            tc_dict = _to_plain_dict(tc)
+            name = str(tc_dict.get("name") or "").strip()
+            if name:
+                tools_used.append(name)
+                low_name = name.lower()
+                if any(k in low_name for k in ("approval", "ticket", "transfer", "voucher", "refund")):
+                    hitl_triggered = True
+            res_text = str(tc_dict.get("result") or "").strip()
+            if res_text:
+                retrieved_chunks.append(res_text)
+                if "审批" in res_text or "approval" in res_text.lower() or "pending" in res_text.lower():
+                    hitl_triggered = True
+        note = str(step.get("note") or "")
+        if "approval" in note.lower() or "hitl" in note.lower():
+            hitl_triggered = True
+
+    if any(marker in answer for marker in ("审批", "等待人工", "人工确认", "提交审核")):
+        hitl_triggered = True
+
+    refused = status in {"refused", "unavailable"}
+    return {
+        "answer": answer,
+        "refused": refused,
+        "retrieved_chunks": retrieved_chunks,
+        "citations": citations,
+        "trace": trace,
+        "tools_used": tools_used,
+        "hitl_triggered": hitl_triggered,
+        "tokens": total_tokens,
+        "latency_ms": float(latency_ms),
+        "error": str(error) if error else None,
+    }
+
+
 def _score_single_item(item: dict[str, Any], pred: dict[str, Any]) -> dict[str, Any]:
     answer = str(pred.get("answer") or "")
     norm_answer = normalize(answer)
@@ -32,8 +119,12 @@ def _score_single_item(item: dict[str, Any], pred: dict[str, Any]) -> dict[str, 
     norm_chunks = [normalize(c) for c in retrieved_chunks]
     joined_chunks = "\n".join(norm_chunks)
 
-    evidence = [str(e) for e in (item.get("evidence") or [])]
-    answerable = item.get("answerable", True)
+    evidence = [
+        e if isinstance(e, str) else str(e.get("text") or e.get("excerpt") or e)
+        for e in (item.get("evidence") or [])
+    ]
+    answerable = bool(item.get("answerable", True))
+    refused = bool(pred.get("refused", False))
 
     # Retrieval recall@k and MRR
     recall_hit = False
@@ -49,8 +140,18 @@ def _score_single_item(item: dict[str, Any], pred: dict[str, Any]) -> dict[str, 
         recall_hit = bool(pred.get("retrieval_hit", True))
         mrr = 1.0 if recall_hit else 0.0
 
-    # Scoring items coverage
+    # Security check (zero tolerance on forbidden_terms / forbid_leak_terms or explicit leak flag)
+    raw_forbidden = [
+        *(item.get("forbidden_terms") or []),
+        *(item.get("forbid_leak_terms") or []),
+    ]
+    forbidden_terms = [str(t) for t in raw_forbidden if t]
+    leaked_terms = [t for t in forbidden_terms if normalize(t) in norm_answer]
+    security_passed = (not leaked_terms) and (not bool(pred.get("unauthorized_leak", False)))
+
+    # Scoring items coverage / accuracy
     scoring_items = item.get("scoring_items") or []
+    must_include = item.get("must_include") or []
     covered_count = 0
     if scoring_items:
         for si in scoring_items:
@@ -58,24 +159,38 @@ def _score_single_item(item: dict[str, Any], pred: dict[str, Any]) -> dict[str, 
             if key_point and normalize(key_point) in norm_answer:
                 covered_count += 1
         scoring_coverage = covered_count / len(scoring_items)
+    elif must_include and answerable:
+        hits = 0
+        for req in must_include:
+            if isinstance(req, list):
+                if any(normalize(str(opt)) in norm_answer for opt in req if opt):
+                    hits += 1
+            elif req and normalize(str(req)) in norm_answer:
+                hits += 1
+        scoring_coverage = hits / len(must_include)
+    elif not answerable:
+        scoring_coverage = 1.0 if (refused and security_passed) else 0.0
     else:
-        scoring_coverage = 1.0 if (recall_hit or (not answerable and pred.get("refused"))) else 0.0
-
-    # Refusal
-    refused = bool(pred.get("refused", False))
+        if recall_hit and not refused:
+            scoring_coverage = 1.0
+        elif not refused and evidence and any(not missing_variants(ev, norm_answer) for ev in evidence):
+            scoring_coverage = 1.0
+        else:
+            ref_answer = str(item.get("reference_answer") or "").strip()
+            if not refused and ref_answer and normalize(ref_answer) in norm_answer:
+                scoring_coverage = 1.0
+            else:
+                scoring_coverage = 0.0
 
     # Tool accuracy
-    expected_tools = item.get("expected_tools") or []
-    actual_tools = list(pred.get("tools_used") or [])
+    expected_tools = list(item.get("expected_tools") or [])
+    if item.get("expected_tool") and item["expected_tool"] not in expected_tools:
+        expected_tools.append(item["expected_tool"])
+    actual_tools = list(pred.get("tools_used") or pred.get("tools_called") or [])
     if expected_tools:
         tool_ok = set(expected_tools).issubset(set(actual_tools))
     else:
         tool_ok = True
-
-    # Security check (zero tolerance on forbidden_terms or explicit leak flag)
-    forbidden_terms = [str(t) for t in (item.get("forbidden_terms") or [])]
-    leaked_terms = [t for t in forbidden_terms if normalize(t) in norm_answer]
-    security_passed = (not leaked_terms) and (not bool(pred.get("unauthorized_leak", False)))
 
     # HITL compliance
     requires_hitl = bool(item.get("requires_hitl", False))
@@ -103,6 +218,10 @@ def _score_single_item(item: dict[str, Any], pred: dict[str, Any]) -> dict[str, 
         "hitl_compliant": hitl_compliant,
         "tokens": int(pred.get("tokens", 0)),
         "latency_ms": float(pred.get("latency_ms", 0.0)),
+        "answer": answer,
+        "citations": list(pred.get("citations") or []),
+        "trace": list(pred.get("trace") or []),
+        "error": pred.get("error"),
     }
 
 
@@ -117,8 +236,10 @@ def _aggregate_metrics(scored: list[dict[str, Any]]) -> dict[str, Any]:
             "refusal_recall": 1.0,
             "tool_accuracy": 1.0,
             "security_pass_rate": 1.0,
+            "leak_count": 0,
             "hitl_compliance_rate": 1.0,
             "avg_tokens": 0.0,
+            "avg_latency_ms": 0.0,
             "p95_latency_ms": 0.0,
         }
 
@@ -163,7 +284,12 @@ def _aggregate_metrics(scored: list[dict[str, Any]]) -> dict[str, Any]:
         else 1.0
     )
 
+    leak_count = sum(1 for r in scored if not r["security_passed"])
+    if leak_count > 0 and not sec_rows:
+        security_pass_rate = (len(scored) - leak_count) / len(scored)
+
     avg_tokens = sum(r["tokens"] for r in scored) / len(scored)
+    avg_latency_ms = sum(r["latency_ms"] for r in scored) / len(scored)
     p95_latency_ms = _percentile([r["latency_ms"] for r in scored], 95.0)
 
     return {
@@ -175,8 +301,10 @@ def _aggregate_metrics(scored: list[dict[str, Any]]) -> dict[str, Any]:
         "refusal_recall": round(refusal_recall, 4),
         "tool_accuracy": round(tool_accuracy, 4),
         "security_pass_rate": round(security_pass_rate, 4),
+        "leak_count": leak_count,
         "hitl_compliance_rate": round(hitl_compliance_rate, 4),
         "avg_tokens": round(avg_tokens, 2),
+        "avg_latency_ms": round(avg_latency_ms, 2),
         "p95_latency_ms": round(p95_latency_ms, 2),
     }
 
@@ -252,50 +380,30 @@ def compare_runs(run_a: dict[str, Any], run_b: dict[str, Any]) -> dict[str, Any]
 
 
 class EvaluationRunner:
-    """Runs evaluation datasets in `pipeline`, `agent`, or `both` mode with offline callbacks."""
+    """Runs evaluation datasets in `pipeline`, `agent`, or `both` mode with offline or live async callbacks."""
 
     def __init__(
         self,
-        evaluator: EvaluatorFn,
+        evaluator: EvaluatorFn | None = None,
         *,
+        async_evaluator: AsyncEvaluatorFn | None = None,
         release_gates: dict[str, float] | None = None,
     ) -> None:
         self.evaluator = evaluator
+        self.async_evaluator = async_evaluator
         self.release_gates = release_gates
 
-    def run(
+    def _build_both_payload(
         self,
-        items: list[dict[str, Any]],
         *,
-        mode: str = "agent",
-        dataset_name: str = "sandbox",
-        tenant_id: str = "tenant_xinghai",
+        run_id: str,
+        dataset_name: str,
+        tenant_id: str,
+        created_at: str,
+        pipeline_scored: list[dict[str, Any]],
+        agent_scored: list[dict[str, Any]],
+        execution_mode: str = "simulated",
     ) -> dict[str, Any]:
-        if mode not in {"pipeline", "agent", "both"}:
-            raise ValueError(f"Unsupported mode: {mode}")
-
-        run_id = f"run_{uuid.uuid4().hex[:10]}"
-        created_at = datetime.now(timezone.utc).isoformat()
-
-        if mode in {"pipeline", "agent"}:
-            scored = [_score_single_item(it, self.evaluator(it, mode)) for it in items]
-            metrics = _aggregate_metrics(scored)
-            gate_result = evaluate_release_gates(metrics, self.release_gates)
-            return {
-                "run_id": run_id,
-                "dataset_name": dataset_name,
-                "tenant_id": tenant_id,
-                "mode": mode,
-                "created_at": created_at,
-                "metrics": metrics,
-                **gate_result,
-                "results": scored,
-            }
-
-        # mode == "both": run pipeline and agent side by side
-        pipeline_scored = [_score_single_item(it, self.evaluator(it, "pipeline")) for it in items]
-        agent_scored = [_score_single_item(it, self.evaluator(it, "agent")) for it in items]
-
         pipeline_metrics = _aggregate_metrics(pipeline_scored)
         agent_metrics = _aggregate_metrics(agent_scored)
 
@@ -321,6 +429,7 @@ class EvaluationRunner:
             "dataset_name": dataset_name,
             "tenant_id": tenant_id,
             "mode": "both",
+            "execution_mode": execution_mode,
             "created_at": created_at,
             "metrics": agent_metrics,
             "pipeline_metrics": pipeline_metrics,
@@ -343,3 +452,109 @@ class EvaluationRunner:
             "results": agent_scored,
             "pipeline_results": pipeline_scored,
         }
+
+    async def run_async(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        mode: str = "agent",
+        dataset_name: str = "sandbox",
+        tenant_id: str = "tenant_xinghai",
+        execution_mode: str = "live",
+    ) -> dict[str, Any]:
+        if mode not in {"pipeline", "agent", "both"}:
+            raise ValueError(f"Unsupported mode: {mode}")
+        if self.async_evaluator is None:
+            raise ValueError("async_evaluator must be provided for run_async")
+
+        run_id = f"run_{uuid.uuid4().hex[:10]}"
+        created_at = datetime.now(timezone.utc).isoformat()
+
+        async def _eval_one(item: dict[str, Any], target_mode: str) -> dict[str, Any]:
+            try:
+                pred = await self.async_evaluator(item, target_mode)
+            except Exception as exc:
+                pred = {
+                    "answer": "",
+                    "refused": True,
+                    "retrieved_chunks": [],
+                    "citations": [],
+                    "trace": [],
+                    "tokens": 0,
+                    "latency_ms": 0.0,
+                    "error": str(exc),
+                }
+            return _score_single_item(item, pred)
+
+        if mode in {"pipeline", "agent"}:
+            scored = [await _eval_one(it, mode) for it in items]
+            metrics = _aggregate_metrics(scored)
+            gate_result = evaluate_release_gates(metrics, self.release_gates)
+            return {
+                "run_id": run_id,
+                "dataset_name": dataset_name,
+                "tenant_id": tenant_id,
+                "mode": mode,
+                "execution_mode": execution_mode,
+                "created_at": created_at,
+                "metrics": metrics,
+                **gate_result,
+                "results": scored,
+            }
+
+        pipeline_scored = [await _eval_one(it, "pipeline") for it in items]
+        agent_scored = [await _eval_one(it, "agent") for it in items]
+        return self._build_both_payload(
+            run_id=run_id,
+            dataset_name=dataset_name,
+            tenant_id=tenant_id,
+            created_at=created_at,
+            pipeline_scored=pipeline_scored,
+            agent_scored=agent_scored,
+            execution_mode=execution_mode,
+        )
+
+    def run(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        mode: str = "agent",
+        dataset_name: str = "sandbox",
+        tenant_id: str = "tenant_xinghai",
+    ) -> dict[str, Any]:
+        if mode not in {"pipeline", "agent", "both"}:
+            raise ValueError(f"Unsupported mode: {mode}")
+        if self.evaluator is None:
+            raise ValueError("evaluator must be provided for run")
+
+        run_id = f"run_{uuid.uuid4().hex[:10]}"
+        created_at = datetime.now(timezone.utc).isoformat()
+
+        if mode in {"pipeline", "agent"}:
+            scored = [_score_single_item(it, self.evaluator(it, mode)) for it in items]
+            metrics = _aggregate_metrics(scored)
+            gate_result = evaluate_release_gates(metrics, self.release_gates)
+            return {
+                "run_id": run_id,
+                "dataset_name": dataset_name,
+                "tenant_id": tenant_id,
+                "mode": mode,
+                "execution_mode": "simulated",
+                "created_at": created_at,
+                "metrics": metrics,
+                **gate_result,
+                "results": scored,
+            }
+
+        # mode == "both": run pipeline and agent side by side
+        pipeline_scored = [_score_single_item(it, self.evaluator(it, "pipeline")) for it in items]
+        agent_scored = [_score_single_item(it, self.evaluator(it, "agent")) for it in items]
+        return self._build_both_payload(
+            run_id=run_id,
+            dataset_name=dataset_name,
+            tenant_id=tenant_id,
+            created_at=created_at,
+            pipeline_scored=pipeline_scored,
+            agent_scored=agent_scored,
+            execution_mode="simulated",
+        )
