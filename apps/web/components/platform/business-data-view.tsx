@@ -3,6 +3,7 @@
 import * as React from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Skeleton, TopProgressBar } from "@/components/ui/skeleton";
 import {
   commitSamplePreview,
   createBusinessRow,
@@ -73,6 +74,8 @@ export function BusinessDataView({ tenantId }: BusinessDataViewProps) {
   const [rows, setRows] = React.useState<BusinessRow[]>([]);
   const [searchQuery, setSearchQuery] = React.useState("");
   const [loading, setLoading] = React.useState(true);
+  const [refreshing, setRefreshing] = React.useState(false);
+  const hasLoadedRef = React.useRef(false);
   const [error, setError] = React.useState<string | null>(null);
   const [notice, setNotice] = React.useState<string | null>(null);
 
@@ -107,15 +110,21 @@ export function BusinessDataView({ tenantId }: BusinessDataViewProps) {
 
   const loadRows = React.useCallback(
     async (entity: BusinessEntityKey, q?: string) => {
-      setLoading(true);
+      if (hasLoadedRef.current) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+      }
       setError(null);
       try {
         const result = await listBusinessRows(entity, { q: q?.trim() || undefined }, { tenantId });
         setRows(result.rows ?? []);
+        hasLoadedRef.current = true;
       } catch (err) {
         setError(err instanceof Error ? err.message : "加载业务数据失败");
       } finally {
         setLoading(false);
+        setRefreshing(false);
       }
     },
     [tenantId],
@@ -219,9 +228,11 @@ export function BusinessDataView({ tenantId }: BusinessDataViewProps) {
   }
 
   const displayFields = activeSchema?.fields ?? [];
+  const skeletonColCount = Math.max(displayFields.length, 4);
 
   return (
-    <div className="space-y-4 rounded-2xl bg-[#f2f7f5] p-5 text-[#162422]">
+    <div className="relative space-y-4 rounded-2xl bg-[#f2f7f5] p-5 text-[#162422]">
+      <TopProgressBar active={refreshing} />
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-semibold">业务数据中心</h2>
@@ -409,9 +420,35 @@ export function BusinessDataView({ tenantId }: BusinessDataViewProps) {
       </div>
 
       {/* Data Table */}
-      <div className="overflow-x-auto rounded-xl border border-[#dfeae6] bg-[#ffffff]">
+      <div
+        className={cn(
+          "overflow-x-auto rounded-xl border border-[#dfeae6] bg-[#ffffff]",
+          refreshing && "pointer-events-none opacity-60 transition-opacity",
+        )}
+      >
         {loading ? (
-          <div className="p-6 text-sm text-[#5b6e6a]">正在加载数据...</div>
+          <div
+            role="status"
+            aria-label="正在加载业务数据"
+            className="w-full"
+          >
+            <div className="flex items-center gap-4 border-b border-[#dfeae6] bg-[#f6faf8] px-3.5 py-2.5">
+              {Array.from({ length: skeletonColCount }).map((_, idx) => (
+                <Skeleton key={idx} className="h-3.5 flex-1" />
+              ))}
+              <Skeleton className="h-3.5 w-12 shrink-0" />
+            </div>
+            <div className="divide-y divide-[#dfeae6]">
+              {Array.from({ length: 6 }).map((_, rowIdx) => (
+                <div key={rowIdx} className="flex items-center gap-4 px-3.5 py-3">
+                  {Array.from({ length: skeletonColCount }).map((__, colIdx) => (
+                    <Skeleton key={colIdx} className="h-4 flex-1" />
+                  ))}
+                  <Skeleton className="h-7 w-12 shrink-0" />
+                </div>
+              ))}
+            </div>
+          </div>
         ) : rows.length === 0 ? (
           <div className="p-6 text-sm text-[#5b6e6a]">当前实体暂无数据记录。</div>
         ) : (
@@ -428,7 +465,9 @@ export function BusinessDataView({ tenantId }: BusinessDataViewProps) {
                     ) : null}
                   </th>
                 ))}
-                <th className="px-3.5 py-2.5 text-right font-medium">操作</th>
+                <th className="shrink-0 whitespace-nowrap px-3.5 py-2.5 text-right font-medium">
+                  操作
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#dfeae6]">
@@ -444,12 +483,14 @@ export function BusinessDataView({ tenantId }: BusinessDataViewProps) {
                         {isStatus && strVal !== "-" ? (
                           <Badge className={statusToneClass(strVal)}>{strVal}</Badge>
                         ) : (
-                          strVal
+                          <div className="max-w-[220px] truncate" title={strVal}>
+                            {strVal}
+                          </div>
                         )}
                       </td>
                     );
                   })}
-                  <td className="px-3.5 py-2.5 text-right">
+                  <td className="shrink-0 whitespace-nowrap px-3.5 py-2.5 text-right">
                     {confirmDeleteId === row.id ? (
                       <div className="inline-flex items-center gap-1.5">
                         <Button

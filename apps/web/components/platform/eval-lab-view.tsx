@@ -3,6 +3,7 @@
 import * as React from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Skeleton, TopProgressBar } from "@/components/ui/skeleton";
 import {
   convertGapToEval,
   getEvalDataset,
@@ -39,6 +40,8 @@ export interface EvalLabViewProps {
 export function EvalLabView({ tenantId }: EvalLabViewProps) {
   const [activeTab, setActiveTab] = React.useState<EvalTab>("datasets");
   const [loading, setLoading] = React.useState(true);
+  const [refreshing, setRefreshing] = React.useState(false);
+  const hasLoadedRef = React.useRef(false);
   const [error, setError] = React.useState<string | null>(null);
   const [notice, setNotice] = React.useState<string | null>(null);
 
@@ -53,7 +56,11 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
   const [convertingGapId, setConvertingGapId] = React.useState<string | null>(null);
 
   const loadAll = React.useCallback(async () => {
-    setLoading(true);
+    if (hasLoadedRef.current) {
+      setRefreshing(true);
+    } else {
+      setLoading(true);
+    }
     setError(null);
     try {
       const [datasetList, runList, gapList] = await Promise.all([
@@ -64,10 +71,12 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
       setDatasets(datasetList);
       setRuns(runList);
       setGaps(gapList);
+      hasLoadedRef.current = true;
     } catch (err) {
       setError(err instanceof Error ? err.message : "加载评测实验室数据失败");
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   }, [tenantId]);
 
@@ -164,7 +173,10 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
   }
 
   return (
-    <div className="space-y-4 rounded-2xl bg-[#f2f7f5] p-5 text-[#162422]">
+    <div className="relative space-y-4 rounded-2xl bg-[#f2f7f5] p-5 text-[#162422]">
+      <TopProgressBar
+        active={refreshing || seeding || scanning || runningEvalKey !== null}
+      />
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-semibold">双轨评测实验室与拒答巡检</h2>
@@ -225,11 +237,41 @@ export function EvalLabView({ tenantId }: EvalLabViewProps) {
       ) : null}
 
       {loading ? (
-        <div className="rounded-xl border border-[#dfeae6] bg-[#ffffff] p-6 text-sm text-[#5b6e6a]">
-          正在加载评测数据...
+        <div
+          role="status"
+          aria-label="正在加载评测数据"
+          className="grid gap-3 md:grid-cols-2"
+        >
+          {Array.from({ length: 6 }).map((_, index) => (
+            <div
+              key={index}
+              className="rounded-xl border border-[#dfeae6] bg-[#ffffff] p-4 shadow-xs"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex-1 space-y-2">
+                  <div className="flex items-center gap-1.5">
+                    <Skeleton className="h-4 w-36" />
+                    <Skeleton className="h-5 w-14 rounded-full" />
+                    <Skeleton className="h-5 w-12 rounded-full" />
+                  </div>
+                  <Skeleton className="h-3.5 w-28" />
+                </div>
+                <Skeleton className="h-8 w-16 shrink-0" />
+              </div>
+              <div className="mt-4 flex flex-wrap gap-2">
+                <Skeleton className="h-8 w-28" />
+                <Skeleton className="h-8 w-28" />
+              </div>
+            </div>
+          ))}
         </div>
       ) : activeTab === "datasets" ? (
-        <div className="space-y-4">
+        <div
+          className={cn(
+            "space-y-4",
+            refreshing && "pointer-events-none opacity-60 transition-opacity",
+          )}
+        >
           <div className="grid gap-3 md:grid-cols-2">
             {datasets.length === 0 ? (
               <div className="rounded-xl border border-[#dfeae6] bg-[#ffffff] p-6 text-sm text-[#5b6e6a] md:col-span-2">

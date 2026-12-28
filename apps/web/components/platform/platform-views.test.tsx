@@ -97,10 +97,25 @@ describe("Platform UI Views", () => {
     expect(container.textContent).toContain("售后运营部");
     expect(container.textContent).toContain("45%");
 
-    const select = container.querySelector("select") as HTMLSelectElement;
-    await act(async () => {
-      setNativeValue(select, "tenant_lingyun");
-    });
+    const select = container.querySelector("select") as HTMLSelectElement | null;
+    if (select) {
+      await act(async () => {
+        setNativeValue(select, "tenant_lingyun");
+      });
+    } else {
+      const trigger = container.querySelector('button[aria-label="切换租户"]') as HTMLButtonElement;
+      expect(trigger).toBeTruthy();
+      await act(async () => {
+        trigger.click();
+      });
+      const option = Array.from(document.body.querySelectorAll("button")).find((btn) =>
+        btn.textContent?.includes("凌云医疗科技"),
+      );
+      expect(option).toBeTruthy();
+      await act(async () => {
+        option?.click();
+      });
+    }
     expect(onSwitch).toHaveBeenCalledWith("tenant_lingyun");
   });
 
@@ -144,6 +159,9 @@ describe("Platform UI Views", () => {
     });
 
     expect(container.textContent).toContain("默认商贸助手");
+    const modeTrigger = container.querySelector("#agent-mode-select");
+    expect(modeTrigger?.tagName).toBe("BUTTON");
+    expect(modeTrigger?.getAttribute("role")).toBe("combobox");
 
     const nameInput = container.querySelector("#agent-name-input") as HTMLInputElement;
     await act(async () => {
@@ -326,5 +344,25 @@ describe("Platform UI Views", () => {
       findButton(container, "拒绝").click();
     });
     expect(onReject).toHaveBeenCalledWith("apr-1", "核对物流退回单号无误");
+  });
+
+  it("renders geometric skeletons while platform views are loading", async () => {
+    const pendingFetch = vi.fn(() => new Promise<Response>(() => {}));
+    vi.stubGlobal("fetch", pendingFetch);
+
+    await act(async () => {
+      root.render(<AgentsHubView tenantId="tenant_xinghai" />);
+    });
+    expect(container.querySelector('[role="status"][aria-label="正在加载租户配置"]')).toBeTruthy();
+
+    await act(async () => {
+      root.render(<BusinessDataView tenantId="tenant_xinghai" />);
+    });
+    expect(container.querySelector('[role="status"][aria-label="正在加载业务数据"]')).toBeTruthy();
+
+    await act(async () => {
+      root.render(<EvalLabView tenantId="tenant_xinghai" />);
+    });
+    expect(container.querySelector('[role="status"][aria-label="正在加载评测数据"]')).toBeTruthy();
   });
 });

@@ -574,4 +574,16 @@ describe("ModelsView", () => {
     });
     act(() => root.unmount());
   });
+
+  it("renders geometric Models Skeleton while initial configuration is loading", async () => {
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>(() => {})));
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(<ModelsView onNotice={() => undefined} />);
+    });
+
+    expect(container.querySelector('[role="status"][aria-label="正在加载模型配置"]')).toBeTruthy();
+    act(() => root.unmount());
+  });
 });

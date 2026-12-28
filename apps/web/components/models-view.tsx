@@ -10,6 +10,7 @@ import {
 import { ChannelListCard } from "@/components/models/channel-list-card";
 import { ModelCatalogCard } from "@/components/models/model-catalog-card";
 import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
 import { jsonRequest } from "@/lib/json-request";
 import {
   IDLE_PROBE,
@@ -383,7 +384,60 @@ export function ModelsView({ onNotice }: { onNotice: (message: string | null) =>
         </div>
       );
     }
-    return <div className="py-16 text-center text-sm text-[#5b6e6a]">正在加载模型配置…</div>;
+    return (
+      <div
+        role="status"
+        aria-label="正在加载模型配置"
+        className="space-y-8 text-[#162422]"
+      >
+        <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#edf3f1] pb-5">
+          <div className="space-y-2">
+            <Skeleton className="h-7 w-36" />
+            <Skeleton className="h-4 w-72" />
+          </div>
+          <Skeleton className="h-9 w-44" />
+        </div>
+
+        <div className="space-y-4 rounded-xl border border-[#dfeae6] bg-[#ffffff] p-5">
+          <div className="space-y-1.5">
+            <Skeleton className="h-5 w-32" />
+            <Skeleton className="h-3.5 w-64" />
+          </div>
+          <div className="grid gap-4 md:grid-cols-3">
+            {Array.from({ length: 3 }).map((_, idx) => (
+              <div key={idx} className="space-y-2">
+                <Skeleton className="h-3.5 w-20" />
+                <Skeleton className="h-9 w-full" />
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="space-y-4 rounded-xl border border-[#dfeae6] bg-[#ffffff] p-5">
+          <div className="space-y-1.5">
+            <Skeleton className="h-5 w-28" />
+            <Skeleton className="h-3.5 w-56" />
+          </div>
+          <div className="space-y-3">
+            {Array.from({ length: 3 }).map((_, idx) => (
+              <div
+                key={idx}
+                className="flex items-center justify-between gap-4 rounded-lg border border-[#edf3f1] p-3"
+              >
+                <div className="flex-1 space-y-1.5">
+                  <Skeleton className="h-4 w-40" />
+                  <Skeleton className="h-3 w-56" />
+                </div>
+                <div className="flex items-center gap-2">
+                  <Skeleton className="h-8 w-16" />
+                  <Skeleton className="h-8 w-16" />
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
   }
 
   return (

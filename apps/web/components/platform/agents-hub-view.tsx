@@ -1,8 +1,17 @@
 "use client";
 
 import * as React from "react";
+import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Skeleton, TopProgressBar } from "@/components/ui/skeleton";
 import {
   createAgent,
   createConnector,
@@ -38,6 +47,8 @@ export interface AgentsHubViewProps {
 export function AgentsHubView({ tenantId }: AgentsHubViewProps) {
   const [activeTab, setActiveTab] = React.useState<HubTab>("agents");
   const [loading, setLoading] = React.useState(true);
+  const [refreshing, setRefreshing] = React.useState(false);
+  const hasLoadedRef = React.useRef(false);
   const [error, setError] = React.useState<string | null>(null);
 
   const [agents, setAgents] = React.useState<AgentProfile[]>([]);
@@ -70,7 +81,11 @@ export function AgentsHubView({ tenantId }: AgentsHubViewProps) {
   const [savingMemory, setSavingMemory] = React.useState(false);
 
   const loadAll = React.useCallback(async () => {
-    setLoading(true);
+    if (hasLoadedRef.current) {
+      setRefreshing(true);
+    } else {
+      setLoading(true);
+    }
     setError(null);
     try {
       const [agentList, connectorList, memoryList] = await Promise.all([
@@ -81,10 +96,14 @@ export function AgentsHubView({ tenantId }: AgentsHubViewProps) {
       setAgents(agentList);
       setConnectors(connectorList);
       setMemories(memoryList);
+      hasLoadedRef.current = true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : "加载 Agent 中心数据失败");
+      const message = err instanceof Error ? err.message : "加载 Agent 中心数据失败";
+      setError(message);
+      toast.error(message);
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   }, [tenantId]);
 
@@ -135,13 +154,17 @@ export function AgentsHubView({ tenantId }: AgentsHubViewProps) {
       if (editingAgentId) {
         const updated = await updateAgent(editingAgentId, payload, { tenantId });
         setAgents((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+        toast.success("Agent 配置已更新");
       } else {
         const created = await createAgent(payload, { tenantId });
         setAgents((prev) => [...prev, created]);
+        toast.success("已创建 Agent 配置");
       }
       resetAgentForm();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "保存 Agent 失败");
+      const message = err instanceof Error ? err.message : "保存 Agent 失败";
+      setError(message);
+      toast.error(message);
     } finally {
       setSavingAgent(false);
     }
@@ -151,8 +174,11 @@ export function AgentsHubView({ tenantId }: AgentsHubViewProps) {
     try {
       await deleteAgent(agentId, { tenantId });
       setAgents((prev) => prev.filter((item) => item.id !== agentId));
+      toast.success("已删除 Agent");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "删除 Agent 失败");
+      const message = err instanceof Error ? err.message : "删除 Agent 失败";
+      setError(message);
+      toast.error(message);
     }
   }
 
@@ -174,8 +200,11 @@ export function AgentsHubView({ tenantId }: AgentsHubViewProps) {
       setConnectors((prev) => [...prev, created]);
       setConnName("");
       setConnEndpoint("");
+      toast.success("已添加租户连接器");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "新增连接器失败");
+      const message = err instanceof Error ? err.message : "新增连接器失败";
+      setError(message);
+      toast.error(message);
     } finally {
       setSavingConnector(false);
     }
@@ -215,8 +244,11 @@ export function AgentsHubView({ tenantId }: AgentsHubViewProps) {
       });
       setMemKey("");
       setMemContent("");
+      toast.success("记忆条目已保存");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "保存记忆失败");
+      const message = err instanceof Error ? err.message : "保存记忆失败";
+      setError(message);
+      toast.error(message);
     } finally {
       setSavingMemory(false);
     }
@@ -226,13 +258,17 @@ export function AgentsHubView({ tenantId }: AgentsHubViewProps) {
     try {
       await deleteMemory(memoryId, { tenantId });
       setMemories((prev) => prev.filter((item) => item.id !== memoryId));
+      toast.success("已删除记忆条目");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "删除记忆失败");
+      const message = err instanceof Error ? err.message : "删除记忆失败";
+      setError(message);
+      toast.error(message);
     }
   }
 
   return (
-    <div className="space-y-4 rounded-2xl bg-[#f2f7f5] p-5 text-[#162422]">
+    <div className="relative space-y-4 rounded-2xl bg-[#f2f7f5] p-5 text-[#162422]">
+      <TopProgressBar active={refreshing} />
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-semibold text-[#162422]">Agent 能力中心</h2>
@@ -272,11 +308,77 @@ export function AgentsHubView({ tenantId }: AgentsHubViewProps) {
       ) : null}
 
       {loading ? (
-        <div className="rounded-xl border border-[#dfeae6] bg-[#ffffff] p-6 text-sm text-[#5b6e6a]">
-          正在加载租户配置...
+        <div
+          role="status"
+          aria-label="正在加载租户配置"
+          className="grid gap-4 lg:grid-cols-3"
+        >
+          <div className="space-y-3 lg:col-span-2">
+            {Array.from({ length: 4 }).map((_, index) => (
+              <div
+                key={index}
+                className="rounded-xl border border-[#dfeae6] bg-[#ffffff] p-4 shadow-xs"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex-1 space-y-2">
+                    <div className="flex items-center gap-2">
+                      <Skeleton className="h-4 w-36" />
+                      <Skeleton className="h-5 w-14 rounded-full" />
+                      <Skeleton className="h-5 w-20 rounded-full" />
+                    </div>
+                    <Skeleton className="h-3.5 w-3/4" />
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <Skeleton className="h-8 w-12" />
+                    <Skeleton className="h-8 w-12" />
+                  </div>
+                </div>
+                <div className="mt-3 flex flex-wrap gap-1.5">
+                  <Skeleton className="h-5 w-24 rounded-full" />
+                  <Skeleton className="h-5 w-20 rounded-full" />
+                  <Skeleton className="h-5 w-28 rounded-full" />
+                </div>
+              </div>
+            ))}
+          </div>
+          <div className="space-y-3 rounded-xl border border-[#dfeae6] bg-[#ffffff] p-4">
+            <Skeleton className="h-4 w-32" />
+            <div className="space-y-1.5">
+              <Skeleton className="h-3 w-16" />
+              <Skeleton className="h-9 w-full" />
+            </div>
+            <div className="space-y-1.5">
+              <Skeleton className="h-3 w-12" />
+              <Skeleton className="h-9 w-full" />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div className="space-y-1.5">
+                <Skeleton className="h-3 w-14" />
+                <Skeleton className="h-9 w-full" />
+              </div>
+              <div className="space-y-1.5">
+                <Skeleton className="h-3 w-16" />
+                <Skeleton className="h-9 w-full" />
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <Skeleton className="h-3 w-16" />
+              <div className="flex flex-wrap gap-1.5">
+                <Skeleton className="h-6 w-24 rounded-full" />
+                <Skeleton className="h-6 w-20 rounded-full" />
+                <Skeleton className="h-6 w-24 rounded-full" />
+              </div>
+            </div>
+            <Skeleton className="h-9 w-full" />
+          </div>
         </div>
       ) : activeTab === "agents" ? (
-        <div className="grid gap-4 lg:grid-cols-3">
+        <div
+          className={cn(
+            "grid gap-4 lg:grid-cols-3",
+            refreshing && "pointer-events-none opacity-60 transition-opacity",
+          )}
+        >
           <div className="space-y-3 lg:col-span-2">
             {agents.length === 0 ? (
               <div className="rounded-xl border border-[#dfeae6] bg-[#ffffff] p-6 text-sm text-[#5b6e6a]">
@@ -374,18 +476,31 @@ export function AgentsHubView({ tenantId }: AgentsHubViewProps) {
                 <label htmlFor="agent-mode-select" className="block text-xs text-[#5b6e6a]">
                   运行模式
                 </label>
-                <select
-                  id="agent-mode-select"
+                <Select
                   value={agentMode}
-                  onChange={(e) =>
-                    setAgentMode(e.target.value as "pipeline" | "agentic" | "hybrid")
+                  onValueChange={(value) =>
+                    setAgentMode(value as "pipeline" | "agentic" | "hybrid")
                   }
-                  className="mt-1 h-9 w-full rounded-lg border border-[#d7e5e0] bg-[#f6faf8] px-2.5 text-sm"
                 >
-                  <option value="agentic">agentic</option>
-                  <option value="pipeline">pipeline</option>
-                  <option value="hybrid">hybrid</option>
-                </select>
+                  <SelectTrigger
+                    id="agent-mode-select"
+                    size="md"
+                    className="mt-1 w-full bg-[#f6faf8]"
+                  >
+                    <SelectValue placeholder="选择运行模式" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="agentic" description="自动多步规划与工具调用">
+                      agentic
+                    </SelectItem>
+                    <SelectItem value="pipeline" description="固定检索生成链路">
+                      pipeline
+                    </SelectItem>
+                    <SelectItem value="hybrid" description="按需混合调度">
+                      hybrid
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
               </div>
               <div>
                 <label htmlFor="agent-max-calls" className="block text-xs text-[#5b6e6a]">
@@ -446,7 +561,12 @@ export function AgentsHubView({ tenantId }: AgentsHubViewProps) {
           </form>
         </div>
       ) : activeTab === "connectors" ? (
-        <div className="grid gap-4 lg:grid-cols-3">
+        <div
+          className={cn(
+            "grid gap-4 lg:grid-cols-3",
+            refreshing && "pointer-events-none opacity-60 transition-opacity",
+          )}
+        >
           <div className="space-y-3 lg:col-span-2">
             {connectors.length === 0 ? (
               <div className="rounded-xl border border-[#dfeae6] bg-[#ffffff] p-6 text-sm text-[#5b6e6a]">
@@ -525,15 +645,26 @@ export function AgentsHubView({ tenantId }: AgentsHubViewProps) {
               <label htmlFor="conn-type-select" className="block text-xs text-[#5b6e6a]">
                 协议类型
               </label>
-              <select
-                id="conn-type-select"
+              <Select
                 value={connType}
-                onChange={(e) => setConnType(e.target.value as "http" | "mcp")}
-                className="mt-1 h-9 w-full rounded-lg border border-[#d7e5e0] bg-[#f6faf8] px-2.5 text-sm"
+                onValueChange={(value) => setConnType(value as "http" | "mcp")}
               >
-                <option value="http">HTTP</option>
-                <option value="mcp">MCP</option>
-              </select>
+                <SelectTrigger
+                  id="conn-type-select"
+                  size="md"
+                  className="mt-1 w-full bg-[#f6faf8]"
+                >
+                  <SelectValue placeholder="选择协议类型" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="http" description="标准 REST / Webhook 回调">
+                    HTTP
+                  </SelectItem>
+                  <SelectItem value="mcp" description="Model Context Protocol 工具服务">
+                    MCP
+                  </SelectItem>
+                </SelectContent>
+              </Select>
             </div>
             <div>
               <label htmlFor="conn-url-input" className="block text-xs text-[#5b6e6a]">
@@ -563,7 +694,12 @@ export function AgentsHubView({ tenantId }: AgentsHubViewProps) {
           </form>
         </div>
       ) : (
-        <div className="grid gap-4 lg:grid-cols-3">
+        <div
+          className={cn(
+            "grid gap-4 lg:grid-cols-3",
+            refreshing && "pointer-events-none opacity-60 transition-opacity",
+          )}
+        >
           <div className="space-y-3 lg:col-span-2">
             {memories.length === 0 ? (
               <div className="rounded-xl border border-[#dfeae6] bg-[#ffffff] p-6 text-sm text-[#5b6e6a]">
@@ -612,15 +748,26 @@ export function AgentsHubView({ tenantId }: AgentsHubViewProps) {
               <label htmlFor="mem-scope-select" className="block text-xs text-[#5b6e6a]">
                 作用域
               </label>
-              <select
-                id="mem-scope-select"
+              <Select
                 value={memScope}
-                onChange={(e) => setMemScope(e.target.value as "user" | "tenant")}
-                className="mt-1 h-9 w-full rounded-lg border border-[#d7e5e0] bg-[#f6faf8] px-2.5 text-sm"
+                onValueChange={(value) => setMemScope(value as "user" | "tenant")}
               >
-                <option value="tenant">租户级 (tenant)</option>
-                <option value="user">个人级 (user)</option>
-              </select>
+                <SelectTrigger
+                  id="mem-scope-select"
+                  size="md"
+                  className="mt-1 w-full bg-[#f6faf8]"
+                >
+                  <SelectValue placeholder="选择记忆作用域" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="tenant" description="全租户共享的业务口径与规则">
+                    租户级 (tenant)
+                  </SelectItem>
+                  <SelectItem value="user" description="仅当前成员可见的个人偏好">
+                    个人级 (user)
+                  </SelectItem>
+                </SelectContent>
+              </Select>
             </div>
             <div>
               <label htmlFor="mem-key-input" className="block text-xs text-[#5b6e6a]">
