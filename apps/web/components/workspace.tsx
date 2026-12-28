@@ -1,7 +1,9 @@
 "use client";
 
-import { FormEvent, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { FormEvent, useContext, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { ReactReduxContext } from "react-redux";
 import { ChevronLeft, ChevronRight, Trash2 } from "lucide-react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -11,11 +13,29 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Skeleton, TopProgressBar } from "@/components/ui/skeleton";
 import { ChatPanel } from "@/components/chat-panel";
 import { ChatSidebar, type SidebarView } from "@/components/chat-sidebar";
 import { DocumentDetailView, type DocumentDetail } from "@/components/document-detail-view";
 import { ModelsView } from "@/components/models-view";
-import { TenantSwitcher } from "@/components/platform/tenant-switcher";
+import { TenantSwitcher, TenantSwitcherSkeleton } from "@/components/platform/tenant-switcher";
+import { formatPathEllipsis } from "@/lib/display-format";
+import { AppProviders } from "@/store/provider";
+import { useAppDispatch, useAppSelector } from "@/store/hooks";
+import {
+  finishTenantSwitch,
+  setTenantsError,
+  setTenantsLoaded,
+  setTenantsLoading,
+  setTenantUsage as setTenantUsageAction,
+  startTenantSwitch,
+} from "@/store/slices/tenantSlice";
+import { setUserIdentity } from "@/store/slices/userSlice";
+import {
+  setActiveView as setWorkspaceActiveView,
+  setLoadingDetail as setWorkspaceLoadingDetail,
+  setLoadingDocuments as setWorkspaceLoadingDocuments,
+} from "@/store/slices/workspaceSlice";
 import { AgentsHubView } from "@/components/platform/agents-hub-view";
 import { BusinessDataView } from "@/components/platform/business-data-view";
 import { EvalLabView } from "@/components/platform/eval-lab-view";
@@ -82,6 +102,26 @@ const getClientHydrated = () => true;
 const getServerHydrated = () => false;
 
 export function Workspace() {
+  const reduxCtx = useContext(ReactReduxContext);
+  if (!reduxCtx?.store) {
+    return (
+      <AppProviders>
+        <WorkspaceInner />
+      </AppProviders>
+    );
+  }
+  return <WorkspaceInner />;
+}
+
+function WorkspaceInner() {
+  const dispatch = useAppDispatch();
+  const tenants = useAppSelector(state => state.tenant.tenants);
+  const activeTenantId = useAppSelector(state => state.tenant.activeTenantId);
+  const tenantUsage = useAppSelector(state => state.tenant.usage);
+  const tenantStatus = useAppSelector(state => state.tenant.status);
+  const currentUser = useAppSelector(state => state.user);
+  const loadingDocuments = useAppSelector(state => state.workspace.loadingDocuments);
+  const loadingDetail = useAppSelector(state => state.workspace.loadingDetail);
   const isHydrated = useSyncExternalStore(
     subscribeNoop,
     getClientHydrated,
@@ -113,6 +153,7 @@ export function Workspace() {
       openDocAbortRef.current = null;
     }
     setView(next);
+    dispatch(setWorkspaceActiveView(next));
     syncUrl(next, docId);
   }
 
@@ -172,20 +213,25 @@ export function Workspace() {
   const [uploading, setUploading] = useState(false);
   const [notice, setNoticeState] = useState<NoticeState | null>(null);
   const [detail, setDetail] = useState<DocumentDetail | null>(null);
-  const [tenants, setTenants] = useState<TenantInfo[]>([]);
-  const [activeTenantId, setActiveTenantId] = useState<string>("");
-  const [tenantUsage, setTenantUsage] = useState<TenantUsage | null>(null);
   const [pendingApprovals, setPendingApprovals] = useState<ApprovalRecord[]>([]);
+  const [platformSupported, setPlatformSupported] = useState<boolean>(true);
 
   function setNotice(message: string | null, tone?: "info" | "error") {
     if (!message) {
       setNoticeState(null);
       return;
     }
+    const resolvedTone =
+      tone ?? (/(失败|无法|错误|不可用|异常|未找到|超时)/.test(message) ? "error" : "info");
     setNoticeState({
       message,
-      tone: tone ?? (/(失败|无法|错误|不可用|异常|未找到|超时)/.test(message) ? "error" : "info"),
+      tone: resolvedTone,
     });
+    if (resolvedTone === "error") {
+      toast.error(message);
+    } else {
+      toast.success(message);
+    }
   }
 
   function cancelStreamBatch() {
@@ -323,42 +369,72 @@ export function Workspace() {
   }, []);
 
   async function loadDocuments() {
-    const payload = await jsonRequest<{ documents: DocumentRecord[] }>("/api/documents");
-    setDocuments(payload.documents || []);
+    dispatch(setWorkspaceLoadingDocuments(true));
+    try {
+      const payload = await jsonRequest<{ documents: DocumentRecord[] }>("/api/documents");
+      if (mountedRef.current) {
+        setDocuments(payload.documents || []);
+      }
+    } finally {
+      if (mountedRef.current) {
+        dispatch(setWorkspaceLoadingDocuments(false));
+      }
+    }
   }
 
   async function loadKnowledgeBases() {
     const payload = await jsonRequest<{ knowledge_bases: KnowledgeBaseRecord[] }>("/api/knowledge-bases");
-    setKnowledgeBases(payload.knowledge_bases || []);
+    if (mountedRef.current) {
+      setKnowledgeBases(payload.knowledge_bases || []);
+    }
   }
 
-  async function loadPlatformContext(preferredTenantId?: string) {
+  async function loadPlatformContext(preferredTenantId?: string, isSwitch = false) {
+    if (!isSwitch) {
+      dispatch(setTenantsLoading());
+    }
     try {
       const list = await listTenants();
-      if (!mountedRef.current || !Array.isArray(list) || !list.length) return;
-      setTenants(list);
+      if (!mountedRef.current || !Array.isArray(list) || !list.length) {
+        if (mountedRef.current) {
+          setPlatformSupported(false);
+          dispatch(setTenantsError("未获取到租户列表"));
+        }
+        return;
+      }
+      setPlatformSupported(true);
+      const personalTenant = list.find(t => t.slug?.startsWith("personal-") && t.name.includes("@"));
+      if (personalTenant) {
+        dispatch(setUserIdentity({ email: personalTenant.name }));
+      }
       const nextTenantId =
         preferredTenantId && list.some(t => t.id === preferredTenantId)
           ? preferredTenantId
           : list[0].id;
-      setActiveTenantId(nextTenantId);
+      dispatch(setTenantsLoaded({ tenants: list, activeTenantId: nextTenantId }));
       const [usage, approvals] = await Promise.all([
         getTenantUsage({ tenantId: nextTenantId }).catch(() => null),
         listApprovals("pending", { tenantId: nextTenantId }).catch(() => []),
       ]);
       if (!mountedRef.current) return;
-      if (usage) setTenantUsage(usage);
+      dispatch(setTenantUsageAction(usage));
+      if (isSwitch) {
+        dispatch(finishTenantSwitch({ activeTenantId: nextTenantId, usage }));
+      }
       if (Array.isArray(approvals)) setPendingApprovals(approvals);
     } catch {
       // Optional during legacy single-tenant tests when /api/platform is unmocked.
+      if (mountedRef.current) {
+        setPlatformSupported(false);
+        dispatch(setTenantsError("platform-unavailable"));
+      }
     }
   }
 
   async function handleSwitchTenant(nextTenantId: string) {
-    setActiveTenantId(nextTenantId);
+    dispatch(startTenantSwitch(nextTenantId));
     setPendingApprovals([]);
-    setTenantUsage(null);
-    await loadPlatformContext(nextTenantId);
+    await loadPlatformContext(nextTenantId, true);
   }
 
   async function handleApprovalDecision(
@@ -1197,6 +1273,11 @@ export function Workspace() {
     openDocAbortRef.current?.abort();
     const controller = new AbortController();
     openDocAbortRef.current = controller;
+    setDetail(current => (current?.document_id === id ? current : null));
+    dispatch(setWorkspaceLoadingDetail({ loading: true, detailId: id }));
+    setView("detail");
+    dispatch(setWorkspaceActiveView("detail"));
+    syncUrl("detail", id);
     try {
       const loaded = await jsonRequest<DocumentDetail>(
         `/api/documents/${encodeURIComponent(id)}`,
@@ -1211,8 +1292,6 @@ export function Workspace() {
         return;
       }
       setDetail(loaded);
-      setView("detail");
-      syncUrl("detail", id);
     } catch (error) {
       if (
         ((error instanceof DOMException || error instanceof Error) && error.name === "AbortError") ||
@@ -1224,18 +1303,27 @@ export function Workspace() {
       }
       if (!mountedRef.current) return;
       setNotice(error instanceof Error ? error.message : "无法读取文档", "error");
-      if (options?.isInitial) {
-        setView("documents");
-        syncUrl("documents");
-      }
+      setView("documents");
+      dispatch(setWorkspaceActiveView("documents"));
+      syncUrl("documents");
     } finally {
       if (openDocAbortRef.current === controller) {
         openDocAbortRef.current = null;
       }
+      if (mountedRef.current && openDocSeqRef.current === seq) {
+        dispatch(setWorkspaceLoadingDetail({ loading: false, detailId: id }));
+      }
     }
   }
 
-  const isSingleScreenView = view === "chat" || view === "documents";
+  const isSingleScreenView = view === "chat" || view === "documents" || view === "detail";
+  const detailKnowledgeBaseName = detail
+    ? documents.find(doc => doc.document_id === detail.document_id)?.knowledge_base_name ?? null
+    : null;
+  const globalRefreshing =
+    tenantStatus === "switching" ||
+    loadingDetail ||
+    (loadingDocuments && documents.length > 0);
 
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-[#f2f7f5] text-[#162422] lg:block">
@@ -1245,15 +1333,19 @@ export function Workspace() {
         view={view}
         loadingConversations={loadingConversations}
         deletingId={deletingConversationId}
+        user={currentUser.email || currentUser.displayName ? currentUser : null}
         tenantHeader={
           tenants.length > 0 ? (
             <TenantSwitcher
               tenants={tenants}
               activeTenantId={activeTenantId}
               usage={tenantUsage}
+              switching={tenantStatus === "switching"}
               onSwitchTenant={id => void handleSwitchTenant(id)}
               className="p-2.5"
             />
+          ) : platformSupported && (tenantStatus === "idle" || tenantStatus === "loading") ? (
+            <TenantSwitcherSkeleton className="p-2.5" />
           ) : undefined
         }
         onNew={startNewChat}
@@ -1262,7 +1354,8 @@ export function Workspace() {
         onView={next => switchView(next)}
       />
       <main className="flex min-h-0 flex-1 flex-col lg:h-full lg:p-2 lg:pl-[236px]">
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-white lg:rounded-2xl lg:border lg:border-[#dfeae6]">
+        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-white lg:rounded-2xl lg:border lg:border-[#dfeae6]">
+          <TopProgressBar active={globalRefreshing} />
           <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[#ebf2ef] px-4 lg:hidden">
             <span className="text-xs font-medium text-[#5b6e6a]">最近对话</span>
             <div className="flex items-center gap-1.5">
@@ -1308,7 +1401,13 @@ export function Workspace() {
           </header>
 
           {isSingleScreenView ? (
-            <div className="mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col overflow-hidden px-5 py-5 sm:px-8 sm:py-6">
+            <div
+              className={
+                view === "detail"
+                  ? "flex min-h-0 w-full flex-1 flex-col overflow-hidden"
+                  : "mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col overflow-hidden px-5 py-5 sm:px-8 sm:py-6"
+              }
+            >
               {notice && (
                 <div
                   role={notice.tone === "error" ? "alert" : "status"}
@@ -1375,6 +1474,7 @@ export function Workspace() {
                 <DocumentsView
                   documents={documents}
                   knowledgeBases={knowledgeBases}
+                  loading={loadingDocuments}
                   uploading={uploading}
                   movingDocumentIds={movingDocumentIds}
                   onUpload={upload}
@@ -1382,6 +1482,18 @@ export function Workspace() {
                   onCreateKnowledgeBase={createKnowledgeBase}
                   onMoveDocument={moveDocument}
                   onNotice={setNotice}
+                />
+              )}
+              {view === "detail" && (
+                <DocumentDetailView
+                  detail={detail}
+                  loading={loadingDetail && !detail}
+                  knowledgeBaseName={detailKnowledgeBaseName}
+                  onBack={() => switchView("documents")}
+                  onAskInChat={docId => {
+                    setSelectedDocumentIds([docId]);
+                    switchView("chat");
+                  }}
                 />
               )}
             </div>
@@ -1413,9 +1525,6 @@ export function Workspace() {
                   </div>
                 )}
 
-                {view === "detail" && (
-                  <DocumentDetailView detail={detail} onBack={() => switchView("documents")} />
-                )}
                 {view === "agents" && (
                   <AgentsHubView tenantId={activeTenantId || "default"} />
                 )}
@@ -1466,6 +1575,7 @@ function buildPaginationItems(currentPage: number, totalPages: number): Array<nu
 function DocumentsView({
   documents,
   knowledgeBases,
+  loading = false,
   uploading,
   movingDocumentIds,
   onUpload,
@@ -1476,6 +1586,7 @@ function DocumentsView({
 }: {
   documents: DocumentRecord[];
   knowledgeBases: KnowledgeBaseRecord[];
+  loading?: boolean;
   uploading: boolean;
   movingDocumentIds: string[];
   onUpload: (uploads: UploadCandidate[], knowledgeBaseId?: string, warnings?: string[]) => void;
@@ -1779,7 +1890,30 @@ function DocumentsView({
           </span>
         </div>
 
-        {visible.length ? (
+        {loading && !documents.length ? (
+          <div
+            role="status"
+            aria-label="正在加载文档列表"
+            className="min-h-0 flex-1 space-y-2.5 p-5"
+          >
+            {Array.from({ length: 6 }).map((_, idx) => (
+              <div
+                key={idx}
+                className="flex items-center justify-between gap-4 border-b border-[#edf3f1] pb-3 last:border-b-0"
+              >
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <Skeleton className="h-4 w-48" />
+                  <Skeleton className="h-3 w-28" />
+                </div>
+                <Skeleton className="h-8 w-32 rounded-lg" />
+                <Skeleton className="h-4 w-14 rounded-full" />
+                <Skeleton className="h-4 w-8" />
+                <Skeleton className="h-4 w-16" />
+                <Skeleton className="h-7 w-12 rounded-lg" />
+              </div>
+            ))}
+          </div>
+        ) : visible.length ? (
           <>
             <div
               ref={tableContainerRef}
@@ -1798,16 +1932,27 @@ function DocumentsView({
                   </tr>
                 </thead>
                 <tbody>
-                  {pagedDocuments.map(document => (
+                  {pagedDocuments.map(document => {
+                    const formattedPath = formatPathEllipsis(document.document_name, 38);
+                    return (
                     <tr
                       key={document.document_id}
                       className="h-[52px] border-t border-[#edf3f1] transition-colors hover:bg-[#f6faf8]/60"
                     >
                       <td
                         title={document.document_name}
-                        className="max-w-[280px] truncate px-5 py-2 font-medium text-[#162422]"
+                        className="max-w-[280px] px-5 py-2"
                       >
-                        {document.document_name}
+                        <div className="min-w-0">
+                          <div className="truncate font-medium text-[#162422]">
+                            {formattedPath.fileName}
+                          </div>
+                          {formattedPath.directory ? (
+                            <div className="truncate font-mono text-[11px] text-[#6b7f7b]">
+                              {formattedPath.directory}
+                            </div>
+                          ) : null}
+                        </div>
                       </td>
                       <td className="whitespace-nowrap px-5 py-2">
                         <Select
@@ -1863,7 +2008,8 @@ function DocumentsView({
                         </Button>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

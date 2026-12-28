@@ -117,13 +117,20 @@ function findButton(root: ParentNode, label: string): HTMLButtonElement {
   return button;
 }
 
-function findCheckboxForLabel(root: ParentNode, labelText: string): HTMLInputElement {
-  const label = Array.from(root.querySelectorAll("label")).find(item =>
-    item.textContent?.includes(labelText),
+async function selectFilterOption(root: ParentNode, triggerSubstring: string, optionLabel: string) {
+  const trigger = Array.from(root.querySelectorAll("button")).find(btn =>
+    btn.textContent?.includes(triggerSubstring),
   );
-  const checkbox = label?.querySelector<HTMLInputElement>('input[type="checkbox"]');
-  if (!checkbox) throw new Error(`Checkbox for "${labelText}" not found`);
-  return checkbox;
+  if (!trigger) throw new Error(`Filter trigger containing "${triggerSubstring}" not found`);
+  await act(async () => {
+    trigger.click();
+  });
+  const option = Array.from(document.body.querySelectorAll("[cmdk-item], [role='option'], button"))
+    .find(el => el !== trigger && el.textContent?.includes(optionLabel)) as HTMLElement | undefined;
+  if (!option) throw new Error(`Filter option "${optionLabel}" not found`);
+  await act(async () => {
+    option.click();
+  });
 }
 
 function mockWorkspaceApi(
@@ -224,14 +231,10 @@ describe("Workspace lazy new-chat draft workflow", () => {
       findButton(container, "新建聊天").click();
     });
 
-    await act(async () => {
-      findCheckboxForLabel(container, "人事制度").click();
-    });
+    await selectFilterOption(container, "可访问全部", "人事制度");
     expect(container.textContent).toContain("可访问 1/2 个知识库");
 
-    await act(async () => {
-      findCheckboxForLabel(container, "员工手册.pdf").click();
-    });
+    await selectFilterOption(container, "全部我的文档", "员工手册.pdf");
     expect(container.textContent).toContain("已选 1 个文档");
 
     const mutationCalls = fetchMock.mock.calls.filter(
@@ -345,12 +348,8 @@ describe("Workspace lazy new-chat draft workflow", () => {
       findButton(container, "新建聊天").click();
     });
 
-    await act(async () => {
-      findCheckboxForLabel(container, "人事制度").click();
-    });
-    await act(async () => {
-      findCheckboxForLabel(container, "员工手册.pdf").click();
-    });
+    await selectFilterOption(container, "可访问全部", "人事制度");
+    await selectFilterOption(container, "全部我的文档", "员工手册.pdf");
 
     const questionInput = findComposerInput(container);
 
