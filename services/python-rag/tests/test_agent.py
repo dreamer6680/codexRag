@@ -422,3 +422,203 @@ def test_agent_uses_search_with_report_and_project_platform_blocks_ssrf(monkeypa
     monkeypatch.setattr(settings, "agent_project_platform_token", "secret-token")
     res = asyncio.run(project_platform(path="http://evil.example/steal"))
     assert "不允许跳转到外部地址" in res
+
+
+def test_extract_multiclause_subqueries_handles_enumerated_and_simple_questions():
+    from app.agent import _extract_multiclause_subqueries
+
+    # 1. `从…、…、…到…` 4-hop question skips a focused existing clause and keeps uncovered hops.
+    q_cold = (
+        "VIP客户购买生鲜冷链商品签收时发现冰袋完全融化且箱温高于8℃，"
+        "从报损时效、基础赔付比例、VIP上浮系数到客诉升级后的最高无门槛券额度，完整处理标准是什么？"
+    )
+    subs_after_focused = _extract_multiclause_subqueries(q_cold, ["生鲜冷链 报损时效"], max_extra=4)
+    assert len(subs_after_focused) == 3
+    assert all("报损时效" not in q for q in subs_after_focused)
+    assert any("基础赔付比例" in q for q in subs_after_focused)
+    assert any("VIP上浮系数" in q for q in subs_after_focused)
+    assert any("最高无门槛券额度" in q for q in subs_after_focused)
+
+    # 2. An omnibus query stuffing all clauses still triggers dedicated per-clause fan-out.
+    subs_after_omnibus = _extract_multiclause_subqueries(
+        q_cold,
+        ["生鲜冷链 报损时效 基础赔付比例 VIP上浮系数 客诉升级后的最高无门槛券额度"],
+        max_extra=4,
+    )
+    assert len(subs_after_omnibus) == 4
+
+    # 3. `、` + `以及` + `分别` enumeration extracts all 4 clauses with shared topic prefix.
+    q_travel = "企业差旅报销中，交通标准、住宿上限、餐补额度以及超标审批流程分别是什么？"
+    subs_travel = _extract_multiclause_subqueries(q_travel, ["差旅报销 交通标准"], max_extra=3)
+    assert len(subs_travel) == 3
+    assert any("住宿上限" in q and "差旅报销" in q for q in subs_travel)
+    assert any("餐补额度" in q for q in subs_travel)
+    assert any("超标审批流程" in q for q in subs_travel)
+
+    # 4. Simple single-clause / non-enumerated questions MUST return [].
+    assert _extract_multiclause_subqueries("星海商贸常规标品的无理由退货期限是几天？从什么时候开始计算？", []) == []
+    assert _extract_multiclause_subqueries("退货期限和例外条款是什么？", []) == []
+    assert _extract_multiclause_subqueries("公司报销标准是多少？", []) == []
+    assert _extract_multiclause_subqueries("问题", []) == []
+
+
+def test_agent_round1_multiclause_fanout_and_early_convergence(monkeypatch):
+    monkeypatch.setattr(settings, "agent_max_tool_calls", 6)
+
+    q_cold = (
+        "VIP客户购买生鲜冷链商品签收时发现冰袋完全融化且箱温高于8℃，"
+        "从报损时效、基础赔付比例、VIP上浮系数到客诉升级后的最高无门槛券额度，完整处理标准是什么？"
+    )
+
+    class RoutingSearchTool:
+        def __init__(self):
+            self.queries: list[str] = []
+
+        async def search(self, query, owner_id, document_ids=None, strategy=None, knowledge_base_ids=None):
+            self.queries.append(query)
+            if "报损时效" in query:
+                return [
+                    Citation(
+                        document_id="doc-sop",
+                        document_name="01_after_sales_sop_v2.md",
+                        version=1,
+                        section="生鲜冷链报损",
+                        excerpt="XH-004 生鲜冷链签收后48小时内提交腐损或融化报损申请。",
+                        confidence=0.86,
+                    )
+                ]
+            if "基础赔付比例" in query:
+                return [
+                    Citation(
+                        document_id="doc-sop",
+                        document_name="01_after_sales_sop_v2.md",
+                        version=1,
+                        section="冷链赔付",
+                        excerpt="冰袋完全融化且箱温高于8℃按基础赔付比例30%赔付。",
+                        confidence=0.84,
+                    )
+                ]
+            if "VIP上浮系数" in query:
+                return [
+                    Citation(
+                        document_id="doc-vip",
+                        document_name="02_vip_rights.md",
+                        version=1,
+                        section="VIP赔付上浮",
+                        excerpt="VIP客户冷链赔付适用1.5倍上浮系数。",
+                        confidence=0.88,
+                    )
+                ]
+            if "无门槛券" in query:
+                return [
+                    Citation(
+                        document_id="doc-vip",
+                        document_name="02_vip_rights.md",
+                        version=1,
+                        section="客诉升级",
+                        excerpt="客诉升级后最高可发200元无门槛券。",
+                        confidence=0.82,
+                    )
+                ]
+            return [
+                Citation(
+                    document_id="doc-sop",
+                    document_name="01_after_sales_sop_v2.md",
+                    version=1,
+                    section="总则",
+                    excerpt="生鲜冷链商品异常按专项标准处理。",
+                    confidence=0.72,
+                )
+            ]
+
+    tool = RoutingSearchTool()
+    # Even if the model would otherwise emit a redundant Round 2 search, fast convergence
+    # routes directly to finish with tools=[] right after Round 1 parallel fan-out.
+    client = FakeClient([
+        tool_turn("生鲜冷链 冰袋融化 完整处理标准"),
+        {"content": "完整标准：48小时报损 [2]，基础30% [3]，VIP 1.5倍 [4]，最高200元券 [5]。"},
+    ])
+
+    result = asyncio.run(AgentRunner(client=client, tool=tool).run(q_cold, OWNER))
+
+    assert result.status == "answered"
+    assert len(client.requests) == 2
+    assert client.requests[-1]["tools"] == []
+    assert len(tool.queries) == 5
+    assert any("报损时效" in q for q in tool.queries)
+    assert any("最高无门槛券额度" in q for q in tool.queries)
+    assert len(result.citations) >= 4
+    assert any("XH-004" in c.excerpt for c in result.citations)
+    assert result.trace[-1].note == "sufficient_evidence"
+
+
+def test_agent_single_clause_high_confidence_converges_in_one_round(monkeypatch):
+    monkeypatch.setattr(settings, "agent_max_tool_calls", 6)
+
+    c1 = Citation(
+        document_id="doc-sop",
+        document_name="01_after_sales_sop_v2.md",
+        version=1,
+        section="无理由退货",
+        excerpt="常规标品支持7天无理由退货，退货期限自物流签收次日零时起算满168小时。",
+        confidence=0.85,
+    )
+    c2 = Citation(
+        document_id="doc-sop",
+        document_name="01_after_sales_sop_v2.md",
+        version=1,
+        section="退货条件",
+        excerpt="常规标品无理由退货需保持商品完好且不影响二次销售。",
+        confidence=0.74,
+    )
+    tool = FakeTool([[c1, c2]])
+    # Model only gets 2 turns (Round 1 search -> finish); no redundant Round 2 call.
+    client = FakeClient([
+        tool_turn("星海商贸 常规标品 无理由退货期限"),
+        {"content": "常规标品无理由退货期限为7天，自物流签收次日零时起算满168小时 [1]。"},
+    ])
+
+    result = asyncio.run(
+        AgentRunner(client=client, tool=tool).run(
+            "星海商贸常规标品的无理由退货期限是几天？从什么时候开始计算？",
+            OWNER,
+        )
+    )
+
+    assert result.status == "answered"
+    assert len(tool.queries) == 1
+    assert len(client.requests) == 2
+    assert client.requests[-1]["tools"] == []
+    assert result.trace[-1].note == "sufficient_evidence"
+
+
+def test_early_convergence_defers_when_business_data_followup_is_needed(monkeypatch):
+    from app.agent import _should_converge_early
+
+    c1 = Citation(
+        document_id="doc-sop",
+        document_name="01_after_sales_sop_v2.md",
+        version=1,
+        section="无理由退货",
+        excerpt="常规标品支持7天无理由退货，退货期限自物流签收次日零时起算。",
+        confidence=0.90,
+    )
+    c2 = Citation(
+        document_id="doc-sop",
+        document_name="01_after_sales_sop_v2.md",
+        version=1,
+        section="退货条件",
+        excerpt="常规标品无理由退货需保持商品完好。",
+        confidence=0.82,
+    )
+    assert not _should_converge_early(
+        "订单 A1024 购买的常规标品是否符合无理由退货期限要求？",
+        round_number=1,
+        order=[c1, c2],
+        new_evidence=2,
+        had_search_success=True,
+        had_non_search_ok=False,
+        executed_search_count_in_round=1,
+        used_multiclause_fanout=False,
+        active_tool_names={"search_knowledge", "query_business_data"},
+    )
