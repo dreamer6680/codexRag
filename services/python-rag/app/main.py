@@ -182,6 +182,62 @@ def _resolve_chat_platform_bindings(
     }
 
 
+def _resolve_document_tenant_context(
+    user: AuthenticatedUser,
+    x_tenant_id: str | None,
+) -> Any | None:
+    """Resolve optional tenant context for document endpoints without breaking legacy owner-only calls."""
+    requested_tenant = x_tenant_id.strip() if x_tenant_id and x_tenant_id.strip() else None
+    if requested_tenant is None:
+        return None
+    try:
+        runtime = get_platform_runtime()
+        return runtime.tenant_catalog.resolve_context(user, requested_tenant)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(503, "平台租户服务当前不可用") from exc
+
+
+def _normalize_visibility(raw: str | None) -> str:
+    value = (raw or "private").strip().lower() or "private"
+    if value not in ("private", "department", "tenant"):
+        raise HTTPException(400, "visibility 必须是 private、department 或 tenant")
+    return value
+
+
+def _parse_allowed_department_ids(raw: str | list[str] | None) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, list):
+        items = [str(item).strip() for item in raw if str(item).strip()]
+    else:
+        text = raw.strip()
+        if not text:
+            return []
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+            except ValueError as exc:
+                raise HTTPException(400, "allowed_department_ids JSON 格式无效") from exc
+            if not isinstance(parsed, list):
+                raise HTTPException(400, "allowed_department_ids 必须是列表")
+            items = [str(item).strip() for item in parsed if str(item).strip()]
+        else:
+            items = [part.strip() for part in text.split(",") if part.strip()]
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        try:
+            canonical = str(UUID(item))
+        except ValueError as exc:
+            raise HTTPException(400, f"无效的部门 ID: {item}") from exc
+        if canonical not in seen:
+            seen.add(canonical)
+            normalized.append(canonical)
+    return normalized
+
+
 def _display_name(relative_path: str | None, fallback: str) -> str:
     """Readable name for a folder upload, with traversal segments removed."""
     if not relative_path:
@@ -220,12 +276,31 @@ async def query(
     question = payload.question.strip()
     if not question:
         raise HTTPException(400, "问题不能为空")
+    tenant_context = _resolve_document_tenant_context(user, x_tenant_id)
     try:
         document_catalog.upsert_user(user)
-        ready_scopes = document_catalog.ready_document_scopes(user.id, payload.document_ids)
+        scope_kwargs = (
+            _filter_supported_kwargs(
+                document_catalog.ready_document_scopes,
+                {"tenant_context": tenant_context},
+            )
+            if tenant_context is not None
+            else {}
+        )
+        get_kwargs = (
+            _filter_supported_kwargs(
+                document_catalog.get,
+                {"tenant_context": tenant_context},
+            )
+            if tenant_context is not None
+            else {}
+        )
+        ready_scopes = document_catalog.ready_document_scopes(
+            user.id, payload.document_ids, **scope_kwargs
+        )
         ready_ids = {doc_id for doc_id, _ in ready_scopes}
         missing_document = any(
-            doc_id not in ready_ids and not document_catalog.get(doc_id, user.id)
+            doc_id not in ready_ids and not document_catalog.get(doc_id, user.id, **get_kwargs)
             for doc_id in payload.document_ids
         )
         knowledge_base_ids = _granted_knowledge_bases(user.id, payload.knowledge_base_ids)
@@ -321,7 +396,10 @@ async def upload(
     pdf_type: str | None = Form(default=None),
     knowledge_base_id: str | None = Form(default=None),
     relative_path: str | None = Form(default=None),
+    visibility: str = Form(default="private"),
+    allowed_department_ids: str = Form(default=""),
     user: AuthenticatedUser = Depends(require_user),
+    x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
 ):
     """Parse, chunk, embed and index one user-uploaded document."""
     filename = _sanitize_filename(file.filename)
@@ -330,6 +408,14 @@ async def upload(
     if not filename or content_type is None:
         raise HTTPException(415, "当前仅支持 PDF、TXT 和 Markdown 文件")
     document_name = _display_name(relative_path, filename)
+    normalized_visibility = _normalize_visibility(visibility)
+    normalized_dept_ids = (
+        _parse_allowed_department_ids(allowed_department_ids)
+        if normalized_visibility == "department"
+        else []
+    )
+    tenant_context = _resolve_document_tenant_context(user, x_tenant_id)
+    tenant_id_str = str(tenant_context.tenant_id) if tenant_context is not None else None
 
     max_bytes = settings.max_upload_mb * 1024 * 1024
     raw = await file.read(max_bytes + 1)
@@ -372,7 +458,13 @@ async def upload(
     processor = DocumentProcessor()
     document = processor.from_text(document_id, document_name, content)
     request = processor.to_index_request(document).model_copy(
-        update={"owner_id": user.id, "knowledge_base_id": knowledge_base_id}
+        update={
+            "owner_id": user.id,
+            "knowledge_base_id": knowledge_base_id,
+            "tenant_id": tenant_id_str,
+            "visibility": normalized_visibility,
+            "allowed_department_ids": normalized_dept_ids,
+        }
     )
     try:
         object_storage.put_bytes(original_key, raw, content_type)
@@ -389,6 +481,9 @@ async def upload(
             content_type=file.content_type or "application/octet-stream",
             parser=parser_used,
             knowledge_base_id=knowledge_base_id,
+            tenant_id=tenant_id_str,
+            visibility=normalized_visibility,
+            allowed_department_ids=normalized_dept_ids,
             page_count=page_count,
             pdf_type=pdf_type,
             chunk_count=count,
@@ -410,11 +505,19 @@ async def upload(
 async def documents(
     knowledge_base_id: str | None = None,
     user: AuthenticatedUser = Depends(require_user),
+    x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
 ):
     document_catalog.upsert_user(user)
-    return DocumentListResponse(
-        documents=document_catalog.list_documents(user.id, knowledge_base_id)
-    )
+    tenant_context = _resolve_document_tenant_context(user, x_tenant_id)
+    if tenant_context is not None:
+        list_kwargs = _filter_supported_kwargs(
+            document_catalog.list_documents,
+            {"tenant_context": tenant_context},
+        )
+        records = document_catalog.list_documents(user.id, knowledge_base_id, **list_kwargs)
+    else:
+        records = document_catalog.list_documents(user.id, knowledge_base_id)
+    return DocumentListResponse(documents=records)
 
 
 @app.patch("/rag/documents/{document_id}", response_model=DocumentRecord)
@@ -422,14 +525,72 @@ async def move_document(
     document_id: str,
     payload: MoveDocumentRequest,
     user: AuthenticatedUser = Depends(require_user),
+    x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
 ):
-    """Move one owned document to another owned knowledge base."""
-    try:
-        record = document_catalog.move_document(
-            document_id, user.id, payload.knowledge_base_id
+    """Move a document across knowledge bases and/or update its visibility & department access."""
+    if (
+        payload.knowledge_base_id is None
+        and payload.visibility is None
+        and payload.allowed_department_ids is None
+    ):
+        raise HTTPException(400, "至少需要提供一个更新字段")
+
+    tenant_context = _resolve_document_tenant_context(user, x_tenant_id)
+    normalized_dept_ids = (
+        _parse_allowed_department_ids(payload.allowed_department_ids)
+        if payload.allowed_department_ids is not None
+        else None
+    )
+
+    record: DocumentRecord | None = None
+    if payload.knowledge_base_id is not None:
+        try:
+            move_kwargs = (
+                _filter_supported_kwargs(
+                    document_catalog.move_document,
+                    {"tenant_context": tenant_context},
+                )
+                if tenant_context is not None
+                else {}
+            )
+            record = document_catalog.move_document(
+                document_id, user.id, payload.knowledge_base_id, **move_kwargs
+            )
+        except (LookupError, ValueError) as exc:
+            raise HTTPException(404, str(exc)) from exc
+        if not record:
+            raise HTTPException(404, "Document not found")
+
+    if payload.visibility is not None or normalized_dept_ids is not None:
+        try:
+            access_kwargs = (
+                _filter_supported_kwargs(
+                    document_catalog.update_document_access,
+                    {"tenant_context": tenant_context},
+                )
+                if tenant_context is not None
+                else {}
+            )
+            record = document_catalog.update_document_access(
+                document_id,
+                user.id,
+                visibility=payload.visibility,
+                allowed_department_ids=normalized_dept_ids,
+                **access_kwargs,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if not record:
+            raise HTTPException(404, "Document not found")
+        VectorStore().update_document_visibility_payload(
+            document_id,
+            record.owner_id or user.id,
+            tenant_id=record.tenant_id
+            or (str(tenant_context.tenant_id) if tenant_context is not None else None),
+            visibility=record.visibility,
+            allowed_department_ids=record.allowed_department_ids,
         )
-    except (LookupError, ValueError) as exc:
-        raise HTTPException(404, str(exc)) from exc
+
     if not record:
         raise HTTPException(404, "Document not found")
     return record
@@ -633,12 +794,22 @@ async def bootstrap_model_settings(user: AuthenticatedUser = Depends(require_adm
 
 
 @app.get("/rag/documents/{document_id}", response_model=DocumentDetailResponse)
-async def document_detail(document_id: str, user: AuthenticatedUser = Depends(require_user)):
-    record = document_catalog.get(document_id, user.id)
+async def document_detail(
+    document_id: str,
+    user: AuthenticatedUser = Depends(require_user),
+    x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
+):
+    tenant_context = _resolve_document_tenant_context(user, x_tenant_id)
+    get_kwargs = (
+        _filter_supported_kwargs(document_catalog.get, {"tenant_context": tenant_context})
+        if tenant_context is not None
+        else {}
+    )
+    record = document_catalog.get(document_id, user.id, **get_kwargs)
     if not record:
         raise HTTPException(404, "Document not found")
     markdown = object_storage.get_bytes(record.markdown_object_key).decode("utf-8")
-    chunks = VectorStore().chunks_for_document(document_id, user.id, record.version)
+    chunks = VectorStore().chunks_for_document(document_id, record.owner_id or user.id, record.version)
     return DocumentDetailResponse(
         **record.model_dump(),
         original_url=f"/rag/documents/{document_id}/original",
@@ -648,8 +819,18 @@ async def document_detail(document_id: str, user: AuthenticatedUser = Depends(re
 
 
 @app.get("/rag/documents/{document_id}/original")
-async def document_original(document_id: str, user: AuthenticatedUser = Depends(require_user)):
-    record = document_catalog.get(document_id, user.id)
+async def document_original(
+    document_id: str,
+    user: AuthenticatedUser = Depends(require_user),
+    x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
+):
+    tenant_context = _resolve_document_tenant_context(user, x_tenant_id)
+    get_kwargs = (
+        _filter_supported_kwargs(document_catalog.get, {"tenant_context": tenant_context})
+        if tenant_context is not None
+        else {}
+    )
+    record = document_catalog.get(document_id, user.id, **get_kwargs)
     if not record:
         raise HTTPException(404, "Document not found")
     data, content_type = object_storage.stream(record.original_object_key)

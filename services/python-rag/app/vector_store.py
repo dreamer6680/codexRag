@@ -1,7 +1,9 @@
+from typing import Any
 from uuid import uuid5, NAMESPACE_URL
 from uuid import UUID
 from qdrant_client import QdrantClient
-from qdrant_client.http.models import Distance, FieldCondition, Filter, MatchValue, PointStruct, Range, VectorParams
+from qdrant_client.http.models import Distance, FieldCondition, Filter, MatchAny, MatchValue, PointStruct, Range, VectorParams
+from .document_catalog import is_document_visible_to
 from .models import Citation, DocumentChunkDetail, IndexRequest
 from .embeddings import BaseEmbedding, OllamaEmbedding
 from .keyword_search import KeywordDoc, bm25_search
@@ -27,12 +29,37 @@ def _scope_filter(
     document_scope: list[tuple[str, int]] | None,
     *,
     tenant_id: UUID | None = None,
+    tenant_context: Any | None = None,
 ) -> Filter:
-    must = [
-        FieldCondition(key="owner_id", match=MatchValue(value=str(owner_id))),
-    ]
-    if tenant_id is not None:
-        must.append(FieldCondition(key="tenant_id", match=MatchValue(value=str(tenant_id))))
+    if tenant_context is not None:
+        must: list[Any] = [
+            FieldCondition(key="tenant_id", match=MatchValue(value=str(tenant_context.tenant_id))),
+        ]
+        if tenant_context.role not in ("platform_admin", "tenant_admin"):
+            visibility_should: list[Any] = [
+                FieldCondition(key="owner_id", match=MatchValue(value=str(tenant_context.user_id))),
+                FieldCondition(key="visibility", match=MatchValue(value="tenant")),
+            ]
+            dept_values = [str(item) for item in (tenant_context.department_ids or ()) if str(item).strip()]
+            if dept_values:
+                visibility_should.append(
+                    Filter(
+                        must=[
+                            FieldCondition(key="visibility", match=MatchValue(value="department")),
+                            FieldCondition(
+                                key="allowed_department_ids",
+                                match=MatchAny(any=dept_values),
+                            ),
+                        ]
+                    )
+                )
+            must.append(Filter(should=visibility_should))
+    else:
+        must = [
+            FieldCondition(key="owner_id", match=MatchValue(value=str(owner_id))),
+        ]
+        if tenant_id is not None:
+            must.append(FieldCondition(key="tenant_id", match=MatchValue(value=str(tenant_id))))
     return Filter(
         must=must,
         must_not=[
@@ -82,9 +109,27 @@ class VectorStore:
                     f"expected {existing_size}, got {dimension}"
                 )
 
-    async def index(self, request: IndexRequest, *, tenant_id: UUID | None = None) -> int:
+    async def index(
+        self,
+        request: IndexRequest,
+        *,
+        tenant_id: UUID | str | None = None,
+        visibility: str | None = None,
+        allowed_department_ids: list[str] | None = None,
+    ) -> int:
         if request.owner_id is None:
             raise ValueError("owner_id is required for vector indexing")
+        effective_tenant_id = tenant_id if tenant_id is not None else getattr(request, "tenant_id", None)
+        effective_visibility = (
+            visibility if visibility is not None else (getattr(request, "visibility", None) or "private")
+        )
+        raw_depts = (
+            allowed_department_ids
+            if allowed_department_ids is not None
+            else (getattr(request, "allowed_department_ids", None) or [])
+        )
+        effective_depts = [str(item) for item in raw_depts if item is not None and str(item).strip()]
+
         vectors = await self.embedding.embed([chunk.text for chunk in request.chunks])
         self.ensure_collection(len(vectors[0]))
         points = []
@@ -103,9 +148,11 @@ class VectorStore:
                 "ocr_risk": ocr_risk_level(chunk.confidence),
                 "char_start": chunk.char_start,
                 "char_end": chunk.char_end,
+                "visibility": effective_visibility,
+                "allowed_department_ids": effective_depts,
             }
-            if tenant_id is not None:
-                payload["tenant_id"] = str(tenant_id)
+            if effective_tenant_id is not None and str(effective_tenant_id).strip():
+                payload["tenant_id"] = str(effective_tenant_id)
             points.append(
                 PointStruct(
                     id=str(uuid5(NAMESPACE_URL, f"{request.document_id}:{request.version}:{i}")),
@@ -115,6 +162,41 @@ class VectorStore:
             )
         self.client.upsert(COLLECTION, points=points, wait=True)
         return len(points)
+
+    def update_document_visibility_payload(
+        self,
+        document_id: str,
+        owner_id: UUID,
+        *,
+        tenant_id: str | None,
+        visibility: str,
+        allowed_department_ids: list[str],
+    ) -> bool:
+        """Best-effort update of visibility payload fields on all chunks of a document."""
+        payload: dict[str, Any] = {
+            "visibility": visibility,
+            "allowed_department_ids": [
+                str(item) for item in allowed_department_ids if item is not None and str(item).strip()
+            ],
+        }
+        if tenant_id is not None and str(tenant_id).strip():
+            payload["tenant_id"] = str(tenant_id)
+        must = [FieldCondition(key="document_id", match=MatchValue(value=document_id))]
+        if owner_id is not None:
+            must.append(FieldCondition(key="owner_id", match=MatchValue(value=str(owner_id))))
+        try:
+            set_payload = getattr(self.client, "set_payload", None)
+            if not callable(set_payload):
+                return False
+            set_payload(
+                collection_name=COLLECTION,
+                payload=payload,
+                points=Filter(must=must),
+                wait=True,
+            )
+            return True
+        except Exception:
+            return False
 
     def neighbor_chunks(
         self,
@@ -177,11 +259,13 @@ class VectorStore:
         question: str,
         owner_id: UUID,
         document_scope: list[tuple[str, int]] | None = None,
+        *,
+        tenant_context: Any | None = None,
     ) -> list[Citation]:
         if document_scope is not None and not document_scope:
             return []
         vector = (await self.embedding.embed([question]))[0]
-        query_filter = _scope_filter(owner_id, document_scope)
+        query_filter = _scope_filter(owner_id, document_scope, tenant_context=tenant_context)
         hits = self.client.query_points(
             COLLECTION,
             query=vector,
@@ -189,7 +273,31 @@ class VectorStore:
             limit=settings.retrieval_top_k,
             score_threshold=settings.retrieval_score_threshold,
         ).points
-        return [Citation(document_id=p.payload["document_id"], document_name=p.payload["document_name"], version=p.payload["version"], page=p.payload.get("page"), section=p.payload.get("section"), excerpt=p.payload["text"], confidence=min(1, max(0, p.score))) for p in hits if p.payload.get("confidence", 1) >= .7]
+        results: list[Citation] = []
+        for p in hits:
+            payload = getattr(p, "payload", None) or {}
+            if payload.get("confidence", 1) < 0.7:
+                continue
+            if tenant_context is not None and not is_document_visible_to(
+                payload,
+                user_id=tenant_context.user_id,
+                tenant_id=tenant_context.tenant_id,
+                role=tenant_context.role,
+                department_ids=tenant_context.department_ids,
+            ):
+                continue
+            results.append(
+                Citation(
+                    document_id=payload["document_id"],
+                    document_name=payload["document_name"],
+                    version=payload["version"],
+                    page=payload.get("page"),
+                    section=payload.get("section"),
+                    excerpt=payload["text"],
+                    confidence=min(1, max(0, p.score)),
+                )
+            )
+        return results
 
     async def keyword_search(
         self,
@@ -197,10 +305,12 @@ class VectorStore:
         owner_id: UUID,
         document_scope: list[tuple[str, int]] | None = None,
         limit: int | None = None,
+        *,
+        tenant_context: Any | None = None,
     ) -> list[Citation]:
         if document_scope is not None and not document_scope:
             return []
-        scroll_filter = _scope_filter(owner_id, document_scope)
+        scroll_filter = _scope_filter(owner_id, document_scope, tenant_context=tenant_context)
         docs: list[KeywordDoc] = []
         next_offset = None
         while len(docs) < MAX_KEYWORD_SCROLL_CHUNKS:
@@ -217,6 +327,14 @@ class VectorStore:
                 break
             for point in points:
                 payload = getattr(point, "payload", None) or {}
+                if tenant_context is not None and not is_document_visible_to(
+                    payload,
+                    user_id=tenant_context.user_id,
+                    tenant_id=tenant_context.tenant_id,
+                    role=tenant_context.role,
+                    department_ids=tenant_context.department_ids,
+                ):
+                    continue
                 text = payload.get("text")
                 document_id = payload.get("document_id")
                 document_name = payload.get("document_name")

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from dataclasses import dataclass
-from typing import Awaitable
+from typing import Any, Awaitable
 from uuid import UUID
 
 from langchain_core.prompts import ChatPromptTemplate
@@ -76,6 +77,14 @@ def format_retrieval_summary(report: RetrievalReport | None) -> str:
     )
 
 
+def _supports_kwarg(fn: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 class MultiStrategyRetriever:
     def __init__(
         self,
@@ -113,11 +122,23 @@ class MultiStrategyRetriever:
         document_ids: list[str] | None = None,
         strategy: str | None = None,
         knowledge_base_ids: list[str] | None = None,
+        *,
+        tenant_context: Any | None = None,
     ) -> list[Citation]:
         try:
-            document_scope = self.catalog.ready_document_scopes(
-                owner_id, document_ids, knowledge_base_ids
-            )
+            if tenant_context is not None and _supports_kwarg(
+                self.catalog.ready_document_scopes, "tenant_context"
+            ):
+                document_scope = self.catalog.ready_document_scopes(
+                    owner_id,
+                    document_ids,
+                    knowledge_base_ids,
+                    tenant_context=tenant_context,
+                )
+            else:
+                document_scope = self.catalog.ready_document_scopes(
+                    owner_id, document_ids, knowledge_base_ids
+                )
         except Exception as exc:
             raise CatalogUnavailableError("document catalog unavailable") from exc
 
@@ -125,22 +146,47 @@ class MultiStrategyRetriever:
         supports_keyword = hasattr(self.store, "keyword_search")
         expanded_queries: list[str] = []
 
+        vector_kwargs = (
+            {"tenant_context": tenant_context}
+            if tenant_context is not None and _supports_kwarg(self.store.search, "tenant_context")
+            else {}
+        )
+        keyword_kwargs = (
+            {"tenant_context": tenant_context}
+            if supports_keyword
+            and tenant_context is not None
+            and _supports_kwarg(self.store.keyword_search, "tenant_context")
+            else {}
+        )
+
         route_specs: list[tuple[str, float, Awaitable[list[Citation]]]] = []
         vector_weight = settings.retrieval_vector_weight
         keyword_weight = settings.retrieval_keyword_weight
 
         if selected == "vector":
-            route_specs.append(("vector", vector_weight, self.store.search(question, owner_id, document_scope)))
+            route_specs.append(
+                ("vector", vector_weight, self.store.search(question, owner_id, document_scope, **vector_kwargs))
+            )
         elif selected == "keyword":
             if supports_keyword:
                 route_specs.append(
-                    ("keyword", keyword_weight, self.store.keyword_search(question, owner_id, document_scope))
+                    (
+                        "keyword",
+                        keyword_weight,
+                        self.store.keyword_search(question, owner_id, document_scope, **keyword_kwargs),
+                    )
                 )
         else:
-            route_specs.append(("vector", vector_weight, self.store.search(question, owner_id, document_scope)))
+            route_specs.append(
+                ("vector", vector_weight, self.store.search(question, owner_id, document_scope, **vector_kwargs))
+            )
             if supports_keyword:
                 route_specs.append(
-                    ("keyword", keyword_weight, self.store.keyword_search(question, owner_id, document_scope))
+                    (
+                        "keyword",
+                        keyword_weight,
+                        self.store.keyword_search(question, owner_id, document_scope, **keyword_kwargs),
+                    )
                 )
 
             try:
@@ -152,7 +198,7 @@ class MultiStrategyRetriever:
                             (
                                 f"mqe_{idx}",
                                 vector_weight * 0.8,
-                                self.store.search(extra_query, owner_id, document_scope),
+                                self.store.search(extra_query, owner_id, document_scope, **vector_kwargs),
                             )
                         )
                 elif selected == "hyde":
@@ -163,7 +209,7 @@ class MultiStrategyRetriever:
                             (
                                 f"hyde_{idx}",
                                 vector_weight * 0.8,
-                                self.store.search(hyde_doc, owner_id, document_scope),
+                                self.store.search(hyde_doc, owner_id, document_scope, **vector_kwargs),
                             )
                         )
             except Exception:

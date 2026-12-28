@@ -1,5 +1,7 @@
-"""Owner-scoped Postgres document catalog for parsed artifact metadata."""
+"""Owner- and tenant-scoped Postgres document catalog for parsed artifact metadata."""
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 from .auth import AuthenticatedUser
@@ -8,6 +10,78 @@ from .settings import settings
 
 
 _MIGRATED_DSNS: set[str] = set()
+VALID_DOCUMENT_VISIBILITIES: frozenset[str] = frozenset({"private", "department", "tenant"})
+
+
+def _normalize_uuid_list(values: Iterable[UUID | str] | None) -> list[UUID]:
+    normalized: list[UUID] = []
+    seen: set[UUID] = set()
+    for item in values or ():
+        if item is None:
+            continue
+        text = str(item).strip()
+        if not text:
+            continue
+        parsed = item if isinstance(item, UUID) else UUID(text)
+        if parsed not in seen:
+            seen.add(parsed)
+            normalized.append(parsed)
+    return normalized
+
+
+def _row_to_record(row: dict[str, Any]) -> DocumentRecord:
+    data = dict(row)
+    raw_tenant = data.get("tenant_id")
+    data["tenant_id"] = str(raw_tenant) if raw_tenant is not None else None
+    data["visibility"] = data.get("visibility") or "private"
+    raw_depts = data.get("allowed_department_ids") or []
+    data["allowed_department_ids"] = [
+        str(item) for item in raw_depts if item is not None and str(item).strip()
+    ]
+    return DocumentRecord(**data)
+
+
+def is_document_visible_to(
+    record_or_row: DocumentRecord | dict[str, Any],
+    *,
+    user_id: UUID,
+    tenant_id: UUID | None = None,
+    role: str | None = None,
+    department_ids: Iterable[UUID | str] | None = None,
+) -> bool:
+    """Evaluate document visibility RBAC for a caller within an optional tenant boundary."""
+    if isinstance(record_or_row, dict):
+        doc_owner = record_or_row.get("owner_id")
+        doc_tenant = record_or_row.get("tenant_id")
+        visibility = str(record_or_row.get("visibility") or "private").strip().lower()
+        raw_allowed = record_or_row.get("allowed_department_ids") or ()
+    else:
+        doc_owner = record_or_row.owner_id
+        doc_tenant = record_or_row.tenant_id
+        visibility = str(record_or_row.visibility or "private").strip().lower()
+        raw_allowed = record_or_row.allowed_department_ids or ()
+
+    doc_tenant_str = str(doc_tenant).strip() if doc_tenant is not None else None
+    if tenant_id is not None and doc_tenant_str and doc_tenant_str != str(tenant_id):
+        return False
+
+    doc_owner_str = str(doc_owner).strip() if doc_owner is not None else None
+    if role in ("platform_admin", "tenant_admin") or (
+        doc_owner_str is not None and doc_owner_str == str(user_id)
+    ):
+        return True
+
+    if visibility == "tenant":
+        return True
+
+    if visibility == "department":
+        doc_depts = {str(item).strip() for item in raw_allowed if item is not None and str(item).strip()}
+        caller_depts = {
+            str(item).strip() for item in (department_ids or ()) if item is not None and str(item).strip()
+        }
+        return bool(doc_depts & caller_depts)
+
+    return False
 
 
 def reset_schema_cache() -> None:
@@ -66,6 +140,14 @@ class DocumentCatalog:
         values["knowledge_base_id"] = (
             UUID(str(values["knowledge_base_id"])) if values.get("knowledge_base_id") else None
         )
+        values["tenant_id"] = (
+            UUID(str(values["tenant_id"])) if values.get("tenant_id") else None
+        )
+        visibility = str(values.get("visibility") or "private").strip().lower()
+        if visibility not in VALID_DOCUMENT_VISIBILITIES:
+            raise ValueError(f"Invalid document visibility: {visibility}")
+        values["visibility"] = visibility
+        values["allowed_department_ids"] = _normalize_uuid_list(values.get("allowed_department_ids"))
         return values
 
     def upsert(self, record: DocumentRecord, owner_id: UUID) -> None:
@@ -75,12 +157,14 @@ class DocumentCatalog:
                 """
                 INSERT INTO rag_documents (
                     owner_id, document_id, document_name, version, content_type, parser, status,
-                    knowledge_base_id, page_count, pdf_type, chunk_count,
+                    knowledge_base_id, tenant_id, visibility, allowed_department_ids,
+                    page_count, pdf_type, chunk_count,
                     original_object_key, markdown_object_key
                 )
                 VALUES (
                     %(owner_id)s, %(document_id)s, %(document_name)s, %(version)s, %(content_type)s, %(parser)s,
-                    %(status)s, %(knowledge_base_id)s, %(page_count)s, %(pdf_type)s, %(chunk_count)s,
+                    %(status)s, %(knowledge_base_id)s, %(tenant_id)s, %(visibility)s, %(allowed_department_ids)s,
+                    %(page_count)s, %(pdf_type)s, %(chunk_count)s,
                     %(original_object_key)s, %(markdown_object_key)s
                 )
                 ON CONFLICT (document_id) DO UPDATE SET
@@ -91,6 +175,9 @@ class DocumentCatalog:
                     parser = EXCLUDED.parser,
                     status = EXCLUDED.status,
                     knowledge_base_id = EXCLUDED.knowledge_base_id,
+                    tenant_id = COALESCE(EXCLUDED.tenant_id, rag_documents.tenant_id),
+                    visibility = EXCLUDED.visibility,
+                    allowed_department_ids = EXCLUDED.allowed_department_ids,
                     page_count = EXCLUDED.page_count,
                     pdf_type = EXCLUDED.pdf_type,
                     chunk_count = EXCLUDED.chunk_count,
@@ -163,11 +250,13 @@ class DocumentCatalog:
                 """
                 INSERT INTO rag_documents (
                     owner_id, document_id, document_name, version, content_type, parser, status,
-                    knowledge_base_id, page_count, pdf_type, chunk_count,
+                    knowledge_base_id, tenant_id, visibility, allowed_department_ids,
+                    page_count, pdf_type, chunk_count,
                     original_object_key, markdown_object_key
                 ) VALUES (
                     %(owner_id)s, %(document_id)s, %(document_name)s, %(version)s,
                     %(content_type)s, %(parser)s, 'ready', %(knowledge_base_id)s,
+                    %(tenant_id)s, %(visibility)s, %(allowed_department_ids)s,
                     %(page_count)s, %(pdf_type)s, %(chunk_count)s,
                     %(original_object_key)s, %(markdown_object_key)s
                 )
@@ -178,6 +267,9 @@ class DocumentCatalog:
                     parser = EXCLUDED.parser,
                     status = 'ready',
                     knowledge_base_id = EXCLUDED.knowledge_base_id,
+                    tenant_id = COALESCE(EXCLUDED.tenant_id, rag_documents.tenant_id),
+                    visibility = EXCLUDED.visibility,
+                    allowed_department_ids = EXCLUDED.allowed_department_ids,
                     page_count = EXCLUDED.page_count,
                     pdf_type = EXCLUDED.pdf_type,
                     chunk_count = EXCLUDED.chunk_count,
@@ -220,6 +312,8 @@ class DocumentCatalog:
         owner_id: UUID,
         document_ids: list[str] | None = None,
         knowledge_base_ids: list[str] | None = None,
+        *,
+        tenant_context: Any | None = None,
     ) -> list[tuple[str, int]]:
         """Ready (document_id, version) pairs inside the caller's allowed scope.
 
@@ -229,7 +323,39 @@ class DocumentCatalog:
         be retrieved.
         """
         self.ensure_schema()
-        params: list[object] = [owner_id]
+        if tenant_context is None:
+            params: list[object] = [owner_id]
+            selected = ""
+            if document_ids:
+                selected += " AND document_id = ANY(%s)"
+                params.append(document_ids)
+            if knowledge_base_ids:
+                selected += " AND knowledge_base_id = ANY(%s)"
+                params.append([UUID(str(item)) for item in knowledge_base_ids])
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT document_id, version, owner_id,
+                           tenant_id::text AS tenant_id,
+                           COALESCE(visibility, 'private') AS visibility,
+                           COALESCE(allowed_department_ids, '{{}}') AS allowed_department_ids
+                    FROM rag_documents
+                    WHERE owner_id = %s AND status = 'ready'{selected}
+                    ORDER BY updated_at DESC
+                    """,
+                    tuple(params),
+                ).fetchall()
+            return [(row["document_id"], row["version"]) for row in rows]
+
+        params = [tenant_context.tenant_id, tenant_context.user_id]
+        visibility_sql = ""
+        if tenant_context.role not in ("platform_admin", "tenant_admin"):
+            visibility_sql = (
+                " AND (owner_id = %s OR COALESCE(visibility, 'private') = 'tenant'"
+                " OR (COALESCE(visibility, 'private') = 'department'"
+                " AND COALESCE(allowed_department_ids, '{}') && %s::uuid[]))"
+            )
+            params.extend([tenant_context.user_id, list(tenant_context.department_ids)])
         selected = ""
         if document_ids:
             selected += " AND document_id = ANY(%s)"
@@ -240,22 +366,72 @@ class DocumentCatalog:
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT document_id, version
+                SELECT document_id, version, owner_id,
+                       tenant_id::text AS tenant_id,
+                       COALESCE(visibility, 'private') AS visibility,
+                       COALESCE(allowed_department_ids, '{{}}') AS allowed_department_ids
                 FROM rag_documents
-                WHERE owner_id = %s AND status = 'ready'{selected}
+                WHERE (tenant_id = %s OR (tenant_id IS NULL AND owner_id = %s))
+                  AND status = 'ready'{visibility_sql}{selected}
                 ORDER BY updated_at DESC
                 """,
                 tuple(params),
             ).fetchall()
-        return [(row["document_id"], row["version"]) for row in rows]
+        return [
+            (row["document_id"], row["version"])
+            for row in rows
+            if is_document_visible_to(
+                row,
+                user_id=tenant_context.user_id,
+                tenant_id=tenant_context.tenant_id,
+                role=tenant_context.role,
+                department_ids=tenant_context.department_ids,
+            )
+        ]
 
     def list_documents(
         self,
         owner_id: UUID,
         knowledge_base_id: str | None = None,
+        *,
+        tenant_context: Any | None = None,
     ) -> list[DocumentRecord]:
         self.ensure_schema()
-        params: list[object] = [owner_id]
+        if tenant_context is None:
+            params: list[object] = [owner_id]
+            selected = ""
+            if knowledge_base_id:
+                selected = " AND d.knowledge_base_id = %s"
+                params.append(UUID(str(knowledge_base_id)))
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT d.owner_id, d.document_id, d.document_name, d.version, d.content_type,
+                           d.parser, d.status, d.knowledge_base_id::text,
+                           kb.name AS knowledge_base_name,
+                           d.tenant_id::text AS tenant_id,
+                           COALESCE(d.visibility, 'private') AS visibility,
+                           COALESCE(d.allowed_department_ids, '{{}}') AS allowed_department_ids,
+                           d.page_count, d.pdf_type, d.chunk_count, d.original_object_key,
+                           d.markdown_object_key, d.created_at::text, d.updated_at::text
+                    FROM rag_documents d
+                    LEFT JOIN knowledge_bases kb ON kb.id = d.knowledge_base_id
+                    WHERE d.owner_id = %s{selected}
+                    ORDER BY d.updated_at DESC
+                    """,
+                    tuple(params),
+                ).fetchall()
+            return [_row_to_record(row) for row in rows]
+
+        params = [tenant_context.tenant_id, tenant_context.user_id]
+        visibility_sql = ""
+        if tenant_context.role not in ("platform_admin", "tenant_admin"):
+            visibility_sql = (
+                " AND (d.owner_id = %s OR COALESCE(d.visibility, 'private') = 'tenant'"
+                " OR (COALESCE(d.visibility, 'private') = 'department'"
+                " AND COALESCE(d.allowed_department_ids, '{}') && %s::uuid[]))"
+            )
+            params.extend([tenant_context.user_id, list(tenant_context.department_ids)])
         selected = ""
         if knowledge_base_id:
             selected = " AND d.knowledge_base_id = %s"
@@ -266,59 +442,209 @@ class DocumentCatalog:
                 SELECT d.owner_id, d.document_id, d.document_name, d.version, d.content_type,
                        d.parser, d.status, d.knowledge_base_id::text,
                        kb.name AS knowledge_base_name,
+                       d.tenant_id::text AS tenant_id,
+                       COALESCE(d.visibility, 'private') AS visibility,
+                       COALESCE(d.allowed_department_ids, '{{}}') AS allowed_department_ids,
                        d.page_count, d.pdf_type, d.chunk_count, d.original_object_key,
                        d.markdown_object_key, d.created_at::text, d.updated_at::text
                 FROM rag_documents d
                 LEFT JOIN knowledge_bases kb ON kb.id = d.knowledge_base_id
-                WHERE d.owner_id = %s{selected}
+                WHERE (d.tenant_id = %s OR (d.tenant_id IS NULL AND d.owner_id = %s)){visibility_sql}{selected}
                 ORDER BY d.updated_at DESC
                 """,
                 tuple(params),
             ).fetchall()
-        return [DocumentRecord(**row) for row in rows]
+        return [
+            _row_to_record(row)
+            for row in rows
+            if is_document_visible_to(
+                row,
+                user_id=tenant_context.user_id,
+                tenant_id=tenant_context.tenant_id,
+                role=tenant_context.role,
+                department_ids=tenant_context.department_ids,
+            )
+        ]
 
-    def get(self, document_id: str, owner_id: UUID) -> DocumentRecord | None:
+    def get(
+        self,
+        document_id: str,
+        owner_id: UUID,
+        *,
+        tenant_context: Any | None = None,
+    ) -> DocumentRecord | None:
         self.ensure_schema()
+        if tenant_context is None:
+            with self._connect() as conn:
+                row = conn.execute(
+                    """
+                    SELECT d.owner_id, d.document_id, d.document_name, d.version, d.content_type,
+                           d.parser, d.status, d.knowledge_base_id::text,
+                           kb.name AS knowledge_base_name,
+                           d.tenant_id::text AS tenant_id,
+                           COALESCE(d.visibility, 'private') AS visibility,
+                           COALESCE(d.allowed_department_ids, '{}') AS allowed_department_ids,
+                           d.page_count, d.pdf_type, d.chunk_count, d.original_object_key,
+                           d.markdown_object_key, d.created_at::text, d.updated_at::text
+                    FROM rag_documents d
+                    LEFT JOIN knowledge_bases kb ON kb.id = d.knowledge_base_id
+                    WHERE d.document_id = %s AND d.owner_id = %s
+                    """,
+                    (document_id, owner_id),
+                ).fetchone()
+            return _row_to_record(row) if row else None
+
         with self._connect() as conn:
             row = conn.execute(
                 """
                 SELECT d.owner_id, d.document_id, d.document_name, d.version, d.content_type,
                        d.parser, d.status, d.knowledge_base_id::text,
                        kb.name AS knowledge_base_name,
+                       d.tenant_id::text AS tenant_id,
+                       COALESCE(d.visibility, 'private') AS visibility,
+                       COALESCE(d.allowed_department_ids, '{}') AS allowed_department_ids,
                        d.page_count, d.pdf_type, d.chunk_count, d.original_object_key,
                        d.markdown_object_key, d.created_at::text, d.updated_at::text
                 FROM rag_documents d
                 LEFT JOIN knowledge_bases kb ON kb.id = d.knowledge_base_id
-                WHERE d.document_id = %s AND d.owner_id = %s
+                WHERE d.document_id = %s
+                  AND (d.tenant_id = %s OR (d.tenant_id IS NULL AND d.owner_id = %s))
                 """,
-                (document_id, owner_id),
+                (document_id, tenant_context.tenant_id, tenant_context.user_id),
             ).fetchone()
-        return DocumentRecord(**row) if row else None
+        if not row:
+            return None
+        if not is_document_visible_to(
+            row,
+            user_id=tenant_context.user_id,
+            tenant_id=tenant_context.tenant_id,
+            role=tenant_context.role,
+            department_ids=tenant_context.department_ids,
+        ):
+            return None
+        return _row_to_record(row)
+
+    def get_document(
+        self,
+        document_id: str,
+        owner_id: UUID,
+        *,
+        tenant_context: Any | None = None,
+    ) -> DocumentRecord | None:
+        return self.get(document_id, owner_id, tenant_context=tenant_context)
 
     def move_document(
         self,
         document_id: str,
         owner_id: UUID,
         knowledge_base_id: str,
+        *,
+        tenant_context: Any | None = None,
     ) -> DocumentRecord | None:
-        """Move one owned document into another owned knowledge base."""
+        """Move one owned (or tenant-admin-managed) document into another knowledge base."""
         self.ensure_schema()
+        kb_uuid = UUID(str(knowledge_base_id))
         with self._connect() as conn:
-            owned = conn.execute(
-                "SELECT 1 FROM knowledge_bases WHERE id = %s AND owner_id = %s",
-                (UUID(str(knowledge_base_id)), owner_id),
-            ).fetchone()
-            if owned is None:
-                raise LookupError("知识库不存在")
+            if tenant_context is not None and tenant_context.role in ("platform_admin", "tenant_admin"):
+                owned = conn.execute(
+                    "SELECT 1 FROM knowledge_bases WHERE id = %s AND (owner_id = %s OR tenant_id = %s)",
+                    (kb_uuid, tenant_context.user_id, tenant_context.tenant_id),
+                ).fetchone()
+                if owned is None:
+                    raise LookupError("知识库不存在")
+                updated = conn.execute(
+                    """
+                    UPDATE rag_documents SET knowledge_base_id = %s, updated_at = now()
+                    WHERE document_id = %s
+                      AND (tenant_id = %s OR (tenant_id IS NULL AND owner_id = %s))
+                    RETURNING document_id
+                    """,
+                    (kb_uuid, document_id, tenant_context.tenant_id, tenant_context.user_id),
+                ).fetchone()
+            else:
+                owned = conn.execute(
+                    "SELECT 1 FROM knowledge_bases WHERE id = %s AND owner_id = %s",
+                    (kb_uuid, owner_id),
+                ).fetchone()
+                if owned is None:
+                    raise LookupError("知识库不存在")
+                updated = conn.execute(
+                    """
+                    UPDATE rag_documents SET knowledge_base_id = %s, updated_at = now()
+                    WHERE document_id = %s AND owner_id = %s
+                    RETURNING document_id
+                    """,
+                    (kb_uuid, document_id, owner_id),
+                ).fetchone()
+        return self.get(document_id, owner_id, tenant_context=tenant_context) if updated else None
+
+    def update_document_access(
+        self,
+        document_id: str,
+        owner_id: UUID,
+        *,
+        visibility: str | None = None,
+        allowed_department_ids: list[str] | list[UUID] | None = None,
+        tenant_context: Any | None = None,
+    ) -> DocumentRecord | None:
+        """Update document visibility and department allowlist (owner or tenant_admin only)."""
+        self.ensure_schema()
+        updates: list[str] = []
+        params: list[object] = []
+
+        normalized_visibility: str | None = None
+        if visibility is not None:
+            normalized_visibility = str(visibility).strip().lower()
+            if normalized_visibility not in VALID_DOCUMENT_VISIBILITIES:
+                raise ValueError(f"无效的可见范围: {visibility}")
+            updates.append("visibility = %s")
+            params.append(normalized_visibility)
+
+        if allowed_department_ids is not None:
+            normalized_depts = _normalize_uuid_list(allowed_department_ids)
+            if normalized_visibility in ("private", "tenant"):
+                normalized_depts = []
+            updates.append("allowed_department_ids = %s")
+            params.append(normalized_depts)
+        elif normalized_visibility in ("private", "tenant"):
+            updates.append("allowed_department_ids = %s")
+            params.append([])
+
+        if tenant_context is not None:
+            updates.append("tenant_id = COALESCE(tenant_id, %s)")
+            params.append(tenant_context.tenant_id)
+
+        if not updates:
+            return self.get(document_id, owner_id, tenant_context=tenant_context)
+
+        updates.append("updated_at = now()")
+        set_clause = ", ".join(updates)
+
+        with self._connect() as conn:
+            if tenant_context is None:
+                where_clause = "document_id = %s AND owner_id = %s"
+                params.extend([document_id, owner_id])
+            elif tenant_context.role in ("platform_admin", "tenant_admin"):
+                where_clause = (
+                    "document_id = %s AND (tenant_id = %s OR (tenant_id IS NULL AND owner_id = %s))"
+                )
+                params.extend([document_id, tenant_context.tenant_id, tenant_context.user_id])
+            else:
+                where_clause = (
+                    "document_id = %s AND owner_id = %s AND (tenant_id = %s OR tenant_id IS NULL)"
+                )
+                params.extend([document_id, tenant_context.user_id, tenant_context.tenant_id])
+
             updated = conn.execute(
-                """
-                UPDATE rag_documents SET knowledge_base_id = %s, updated_at = now()
-                WHERE document_id = %s AND owner_id = %s
+                f"""
+                UPDATE rag_documents
+                SET {set_clause}
+                WHERE {where_clause}
                 RETURNING document_id
                 """,
-                (UUID(str(knowledge_base_id)), document_id, owner_id),
+                tuple(params),
             ).fetchone()
-        return self.get(document_id, owner_id) if updated else None
+        return self.get(document_id, owner_id, tenant_context=tenant_context) if updated else None
 
     def ensure_default_knowledge_base(self, owner_id: UUID) -> str:
         """Delegate to the knowledge-base catalog without a circular import."""

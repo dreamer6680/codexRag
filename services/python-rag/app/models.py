@@ -223,7 +223,9 @@ class UpdateKnowledgeBaseRequest(BaseModel):
 
 
 class MoveDocumentRequest(BaseModel):
-    knowledge_base_id: str = Field(min_length=1)
+    knowledge_base_id: str | None = Field(default=None, min_length=1)
+    visibility: Literal["private", "department", "tenant"] | None = None
+    allowed_department_ids: list[str] | None = None
 
 
 class QueryResponse(BaseModel):
@@ -260,6 +262,9 @@ class IndexRequest(BaseModel):
     version: int = Field(ge=1)
     # Optional: omitted means the owner's default knowledge base.
     knowledge_base_id: str | None = None
+    tenant_id: str | None = None
+    visibility: Literal["private", "department", "tenant"] = "private"
+    allowed_department_ids: list[str] = Field(default_factory=list)
     chunks: list[ChunkInput] = Field(min_length=1)
 
 
@@ -298,6 +303,9 @@ class DocumentRecord(BaseModel):
     status: Literal["indexing", "ready", "index_failed"] = "ready"
     knowledge_base_id: str | None = None
     knowledge_base_name: str | None = None
+    tenant_id: str | None = None
+    visibility: Literal["private", "department", "tenant"] = "private"
+    allowed_department_ids: list[str] = Field(default_factory=list)
     page_count: int | None = None
     pdf_type: str | None = None
     chunk_count: int
@@ -305,6 +313,31 @@ class DocumentRecord(BaseModel):
     markdown_object_key: str
     created_at: str | None = None
     updated_at: str | None = None
+
+    @field_validator("tenant_id", mode="before")
+    @classmethod
+    def _normalize_tenant_id(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        text = str(value).strip()
+        return text or None
+
+    @field_validator("visibility", mode="before")
+    @classmethod
+    def _normalize_visibility(cls, value: Any) -> str:
+        if value is None or not str(value).strip():
+            return "private"
+        return str(value).strip().lower()
+
+    @field_validator("allowed_department_ids", mode="before")
+    @classmethod
+    def _normalize_allowed_department_ids(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, (list, tuple, set)):
+            return [str(item) for item in value if item is not None and str(item).strip()]
+        text = str(value).strip()
+        return [text] if text else []
 
 
 class DocumentListResponse(BaseModel):
