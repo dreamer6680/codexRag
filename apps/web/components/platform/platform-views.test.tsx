@@ -363,10 +363,7 @@ describe("Platform UI Views", () => {
       root.render(<EvalLabView tenantId="tenant_xinghai" />);
     });
 
-    const liveToggle = findButton(container, "真实 LLM 评测 (Live · 抽样 5 题)");
-    await act(async () => {
-      liveToggle.click();
-    });
+    const liveToggle = findButton(container, "真实 LLM 评测 (Live · 5 题)");
     expect(liveToggle.getAttribute("aria-pressed")).toBe("true");
 
     const runBtn = findButton(container, "运行 Agentic 评测");
@@ -645,8 +642,8 @@ describe("Platform UI Views", () => {
     expect(container.textContent).toContain("星海旗舰耳机支持多久无理由退货？");
     expect(container.textContent).toContain("命中");
 
-    // Quick trigger executes benchmark with run_tag + mode + max_items
-    const runRetrievalBtn = findButton(container, "运行检索基准 (Retrieval)");
+    // Quick trigger executes benchmark with run_tag + mode + selected sample_limit (default 5)
+    const runRetrievalBtn = findButton(container, "运行检索基准 (5 题)");
     await act(async () => {
       runRetrievalBtn.click();
     });
@@ -658,7 +655,7 @@ describe("Platform UI Views", () => {
     expect(JSON.parse(String(execCall?.[1]?.body))).toEqual({
       run_tag: "manual_check",
       mode: "retrieval_only",
-      max_items: 30,
+      max_items: 5,
       async_run: true,
     });
     expect(container.textContent).toContain("manual_check");
@@ -865,7 +862,18 @@ describe("Platform UI Views", () => {
       expect(statusPanel?.textContent).toContain("1 / 5");
       expect(statusPanel?.textContent).toContain("星海旗舰耳机支持多久无理由退货？");
       expect(statusPanel?.textContent).toContain("tune_001");
+      expect(statusPanel?.querySelector('[data-single-axis-waterfall="true"]')).toBeTruthy();
+
+      // 运行第 2 题时切到左侧第 1 题，可查看第 1 题回答与流程，并出现快捷跳回条
+      const q1Btn = statusPanel?.querySelector(
+        'button[data-queue-item-id="tune_001"]',
+      ) as HTMLButtonElement | null;
+      expect(q1Btn).toBeTruthy();
+      await act(async () => {
+        q1Btn?.click();
+      });
       expect(statusPanel?.textContent).toContain("星海会员积分自发放之日起 12 个月内有效。");
+      expect(statusPanel?.textContent).toContain("跳回第 2 题实时流");
 
       await act(async () => {
         await vi.advanceTimersByTimeAsync(1100);
@@ -875,6 +883,14 @@ describe("Platform UI Views", () => {
       expect(statusPanel?.textContent).toContain("已完成");
       expect(statusPanel?.textContent).toContain("100%");
       expect(statusPanel?.textContent).toContain("tune_002");
+
+      const q2Btn = statusPanel?.querySelector(
+        'button[data-queue-item-id="tune_002"]',
+      ) as HTMLButtonElement | null;
+      expect(q2Btn).toBeTruthy();
+      await act(async () => {
+        q2Btn?.click();
+      });
       expect(statusPanel?.textContent).toContain("普通商品支持 7 天退货。");
       expect(statusPanel?.textContent).toContain("通过");
       expect(statusPanel?.textContent).toContain("未通过");
@@ -1065,11 +1081,9 @@ describe("Platform UI Views", () => {
       root.render(<EvalLabView tenantId="tenant_xinghai" />);
     });
 
-    // Switch to Live mode and verify thinking switch is enabled by default
-    const liveToggle = findButton(container, "真实 LLM 评测 (Live · 抽样 5 题)");
-    await act(async () => {
-      liveToggle.click();
-    });
+    // Live mode & thinking switch are enabled by default
+    const liveToggle = findButton(container, "真实 LLM 评测 (Live · 5 题)");
+    expect(liveToggle.getAttribute("aria-pressed")).toBe("true");
     const thinkingSwitch = container.querySelector('[role="switch"]') as HTMLButtonElement;
     expect(thinkingSwitch).toBeTruthy();
     expect(thinkingSwitch.getAttribute("aria-checked")).toBe("true");
@@ -1079,56 +1093,59 @@ describe("Platform UI Views", () => {
       runBtn.click();
     });
 
-    // Live execution panel shows current question, stage, status message, thinking, answer draft, and tool steps
+    // Live execution panel shows current question, single-axis waterfall, stage, status message, thinking, answer draft, and tool steps
     const livePanel = container.querySelector('[data-live-execution-panel="true"]');
     expect(livePanel).toBeTruthy();
+    expect(livePanel?.querySelector('[data-single-axis-waterfall="true"]')).toBeTruthy();
     const liveText = livePanel?.textContent ?? "";
-    expect(liveText).toContain("正在评测 [Q-003]");
+    expect(liveText).toContain("[Q-003]");
     expect(liveText).toContain("华东冷链生鲜报损的赔付时效与审批流程是什么？");
-    expect(liveText).toContain("调用工具");
+    expect(liveText).toContain("调用业务工具");
     expect(liveText).toContain("正在检索：冷链报损时效");
     expect(liveText).toContain("先查阅冷链售后 SOP，再核对近期报损工单口径。");
     expect(liveText).toContain("search_knowledge");
     expect(liveText).toContain("query_business_data");
     expect(liveText).toContain("根据冷链售后 SOP，生鲜报损需在签收后 24 小时内提交…");
 
-    // Filter bar: clicking 只看错题 filters out passed Q-001 and keeps failed Q-002
+    // Filter bar in left queue: clicking 只看错题 filters out passed Q-001 and keeps failed Q-002
     const failedFilterBtn = findButton(container, "只看错题 (1)");
     expect(container.textContent).toContain("召回漏检 ×1");
     await act(async () => {
       failedFilterBtn.click();
     });
 
-    const tableRows = container.querySelectorAll('[data-eval-status-panel="true"] tbody tr');
-    expect(tableRows.length).toBe(1);
-    expect(tableRows[0]?.textContent).toContain("Q-002");
-    expect(tableRows[0]?.textContent).not.toContain("Q-001");
-    expect(tableRows[0]?.textContent).toContain("召回漏检：未命中音频退换货细则");
+    const queueButtons = container.querySelectorAll(
+      '[data-eval-status-panel="true"] button[data-queue-item-id]',
+    );
+    expect(queueButtons.length).toBe(1);
+    expect(queueButtons[0]?.textContent).toContain("Q-002");
+    expect(queueButtons[0]?.textContent).not.toContain("Q-001");
 
-    // Clicking 查看详情 opens Per-Question Detail Inspector with diagnosis, comparison, thinking & tool trace
-    const inspectBtn = findButton(container, "查看详情");
+    // Clicking Q-002 switches right pane directly to Q-002 diagnosis & single-axis waterfall (no modal overlay)
     await act(async () => {
-      inspectBtn.click();
+      (queueButtons[0] as HTMLButtonElement).click();
     });
 
-    const detailDrawer = container.querySelector('[data-eval-item-detail="true"]');
-    expect(detailDrawer).toBeTruthy();
-    const drawerText = detailDrawer?.textContent ?? "";
-    expect(drawerText).toContain("[Q-002]");
-    expect(drawerText).toContain("未命中关键文档《星海旗舰音频退换货细则》第 4 条");
-    expect(drawerText).toContain("未调用 query_business_data 校验商品类目退换规则");
-    expect(drawerText).toContain("《星海旗舰音频退换货细则》第 4 条");
-    expect(drawerText).toContain("星海 Pro 耳机拆封激活后不支持 15 天无理由退货，仅质量问题支持 15 天换货。");
-    expect(drawerText).toContain("普通商品支持 7 天无理由退货。");
-    expect(drawerText).toContain("先用 search_knowledge 查询通用退货政策，并尝试核对商品数据。");
-    expect(drawerText).toContain("search_knowledge");
-    expect(drawerText).toContain("query_business_data");
-    expect(drawerText).toContain("通用售后退货指引.md");
+    const detailPane = container.querySelector('[data-eval-item-detail="true"]');
+    expect(detailPane).toBeTruthy();
+    expect(detailPane?.querySelector('[data-single-axis-waterfall="true"]')).toBeTruthy();
+    const detailText = detailPane?.textContent ?? "";
+    expect(detailText).toContain("[Q-002]");
+    expect(detailText).toContain("未命中关键文档《星海旗舰音频退换货细则》第 4 条");
+    expect(detailText).toContain("未调用 query_business_data 校验商品类目退换规则");
+    expect(detailText).toContain("《星海旗舰音频退换货细则》第 4 条");
+    expect(detailText).toContain("星海 Pro 耳机拆封激活后不支持 15 天无理由退货，仅质量问题支持 15 天换货。");
+    expect(detailText).toContain("普通商品支持 7 天无理由退货。");
+    expect(detailText).toContain("先用 search_knowledge 查询通用退货政策，并尝试核对商品数据。");
+    expect(detailText).toContain("search_knowledge");
+    expect(detailText).toContain("query_business_data");
+    expect(detailText).toContain("通用售后退货指引.md");
 
-    // Pressing Escape closes the inspector
+    // Jump-back banner lets user return immediately to live running Q-003
+    const jumpBackBtn = findButton(container, "跳回第 3 题实时流");
     await act(async () => {
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      jumpBackBtn.click();
     });
-    expect(container.querySelector('[data-eval-item-detail="true"]')).toBeNull();
+    expect(container.querySelector('[data-live-execution-panel="true"]')).toBeTruthy();
   });
 });

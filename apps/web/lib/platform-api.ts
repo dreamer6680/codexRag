@@ -181,14 +181,32 @@ export interface EvalDatasetDetail extends EvalDatasetSummary {
   items: EvalItem[];
 }
 
+export interface EvalPlannedItem {
+  index: number;
+  item_id: string;
+  question: string;
+  category?: string;
+  expected_answer?: string;
+}
+
+export interface EvalStageTimings {
+  think_ms: number;
+  retrieve_ms: number;
+  tool_ms: number;
+  answer_ms: number;
+}
+
 export interface EvalLiveStep {
+  id?: string;
   round: number;
-  kind: "status" | "thinking" | "tool";
+  kind: "status" | "thinking" | "tool" | "retrieving" | "answering";
+  stage?: string;
   name?: string;
   arguments?: Record<string, unknown>;
   status: "running" | "done" | "error";
   message?: string;
   result_preview?: string;
+  started_offset_ms?: number;
   duration_ms?: number;
 }
 
@@ -266,6 +284,8 @@ export interface EvalRunItemResult {
   error_category?: EvalErrorCategory;
   failure_reasons?: string[];
   diagnosis_summary?: string;
+  timeline_steps?: EvalLiveStep[];
+  stage_timings?: EvalStageTimings;
 }
 
 export interface EvalRunRecord {
@@ -279,6 +299,8 @@ export interface EvalRunRecord {
   total_items?: number;
   completed_items?: number;
   progress_pct?: number;
+  planned_items?: EvalPlannedItem[];
+  current_item_index?: number | null;
   current_item_id?: string | null;
   current_question?: string | null;
   current_stage?: string | null;
@@ -286,6 +308,8 @@ export interface EvalRunRecord {
   current_thinking?: string;
   current_answer_preview?: string;
   current_steps?: EvalLiveStep[];
+  current_stage_timings?: EvalStageTimings;
+  current_item_elapsed_ms?: number;
   elapsed_ms?: number;
   error?: string | null;
   accuracy_score: number;
@@ -305,6 +329,7 @@ export interface CreateEvalRunPayload {
   mode: "pipeline" | "agentic" | "agent";
   execution_mode?: "simulated" | "live";
   max_items?: number;
+  run_all?: boolean;
   split?: "dev" | "holdout" | "all";
   agent_id?: string;
   async_run?: boolean;
@@ -345,6 +370,8 @@ export interface BenchmarkRunRecord {
   total_items?: number;
   completed_items?: number;
   progress_pct?: number;
+  planned_items?: EvalPlannedItem[];
+  current_item_index?: number | null;
   current_item_id?: string | null;
   current_question?: string | null;
   current_stage?: string | null;
@@ -352,6 +379,8 @@ export interface BenchmarkRunRecord {
   current_thinking?: string;
   current_answer_preview?: string;
   current_steps?: EvalLiveStep[];
+  current_stage_timings?: EvalStageTimings;
+  current_item_elapsed_ms?: number;
   elapsed_ms?: number;
   error?: string | null;
   avg_retrieval_ms: number;
@@ -414,6 +443,8 @@ export interface BenchmarkCaseResult {
   error_category?: EvalErrorCategory;
   failure_reasons?: string[];
   diagnosis_summary?: string;
+  timeline_steps?: EvalLiveStep[];
+  stage_timings?: EvalStageTimings;
   answer?: string;
   refused?: boolean;
   passed?: boolean;
@@ -448,6 +479,7 @@ export interface ExecuteBenchmarkPayload {
   mode?: BenchmarkMode;
   dataset_id?: string;
   max_items?: number;
+  run_all?: boolean;
   async_run?: boolean;
   enable_thinking?: boolean;
 }
@@ -860,6 +892,201 @@ export function executeBenchmarkRun(
   return platformFetch<BenchmarkRunRecord>(
     "benchmarks/execute",
     { method: "POST", body: JSON.stringify(payload) },
+    opts,
+  );
+}
+
+// --- SSE Live Stream Subscriptions ---
+
+export type PlatformSseEventType = "snapshot" | "update" | "done";
+
+export interface PlatformSseCallbacks<T> {
+  onOpen?: () => void;
+  onEvent: (eventType: PlatformSseEventType, data: T) => void;
+  onError?: (error: Error) => void;
+  onClose?: () => void;
+}
+
+function subscribePlatformSse<T>(
+  path: string,
+  callbacks: PlatformSseCallbacks<T>,
+  options: PlatformRequestOptions = {},
+): () => void {
+  const controller = new AbortController();
+  let closed = false;
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  const maxRetries = 2;
+  const retryDelaysMs = [400, 900];
+
+  const abortExternal = () => {
+    controller.abort();
+  };
+  if (options.signal) {
+    if (options.signal.aborted) {
+      controller.abort();
+    } else {
+      options.signal.addEventListener("abort", abortExternal, { once: true });
+    }
+  }
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    if (options.signal) {
+      options.signal.removeEventListener("abort", abortExternal);
+    }
+    if (activeReader) {
+      void activeReader.cancel().catch(() => {});
+      activeReader = null;
+    }
+    controller.abort();
+  };
+
+  const connect = async (attempt: number): Promise<void> => {
+    if (closed) return;
+    let receivedDone = false;
+    try {
+      const headers = new Headers({ Accept: "text/event-stream" });
+      if (options.tenantId) {
+        headers.set("X-Tenant-Id", options.tenantId);
+      }
+      const response = await fetch(`/api/platform/${path.replace(/^\/+/, "")}`, {
+        method: "GET",
+        headers,
+        signal: controller.signal,
+        cache: "no-store",
+      });
+      if (!response.ok || !response.body) {
+        throw new PlatformApiError(
+          response.status,
+          `无法建立实时流连接 (${response.status})`,
+        );
+      }
+      const resContentType = response.headers.get("content-type") || "";
+      if (!resContentType.includes("text/event-stream")) {
+        // 上游未返回 SSE 流（如旧代理或降级环境），直接通知上层切入轮询无需徒劳重连
+        callbacks.onError?.(
+          new PlatformApiError(response.status, "服务端未返回事件流，切换为轮询模式"),
+        );
+        return;
+      }
+      callbacks.onOpen?.();
+
+      const reader = response.body.getReader();
+      activeReader = reader;
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+
+      const flushFrame = (frame: string) => {
+        const lines = frame.split(/\r?\n/);
+        let eventName = "update";
+        const dataLines: string[] = [];
+        for (const rawLine of lines) {
+          if (!rawLine || rawLine.startsWith(":")) continue;
+          if (rawLine.startsWith("event:")) {
+            eventName = rawLine.slice(6).trim() || "update";
+          } else if (rawLine.startsWith("data:")) {
+            dataLines.push(rawLine.slice(5).trimStart());
+          }
+        }
+        if (dataLines.length === 0) return;
+        try {
+          const parsed = JSON.parse(dataLines.join("\n")) as T;
+          const normalizedType: PlatformSseEventType =
+            eventName === "snapshot" || eventName === "done" ? eventName : "update";
+          if (normalizedType === "done") {
+            receivedDone = true;
+          }
+          callbacks.onEvent(normalizedType, parsed);
+        } catch {
+          // 忽略非 JSON 心跳或损坏帧
+        }
+      };
+
+      while (!closed) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+        let sepIdx = buffer.indexOf("\n\n");
+        while (sepIdx !== -1) {
+          const frame = buffer.slice(0, sepIdx);
+          buffer = buffer.slice(sepIdx + 2);
+          if (frame.trim()) {
+            flushFrame(frame);
+          }
+          sepIdx = buffer.indexOf("\n\n");
+        }
+      }
+      activeReader = null;
+      if (!closed && buffer.trim()) {
+        flushFrame(buffer);
+      }
+      if (!closed) {
+        if (!receivedDone && attempt < maxRetries) {
+          const delay = retryDelaysMs[attempt] ?? 900;
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
+            void connect(attempt + 1);
+          }, delay);
+          return;
+        }
+        callbacks.onClose?.();
+      }
+    } catch (err) {
+      activeReader = null;
+      if (closed || (err instanceof Error && err.name === "AbortError")) {
+        return;
+      }
+      // 404/401/403 明确不可重试，立即交给上层处理或降级
+      if (
+        err instanceof PlatformApiError &&
+        (err.status === 401 || err.status === 403 || err.status === 404)
+      ) {
+        callbacks.onError?.(err);
+        return;
+      }
+      if (attempt < maxRetries) {
+        const delay = retryDelaysMs[attempt] ?? 900;
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          void connect(attempt + 1);
+        }, delay);
+        return;
+      }
+      callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+  };
+
+  void connect(0);
+
+  return cleanup;
+}
+
+export function subscribeEvalRunStream(
+  runId: string,
+  callbacks: PlatformSseCallbacks<EvalRunRecord>,
+  opts?: PlatformRequestOptions,
+): () => void {
+  return subscribePlatformSse<EvalRunRecord>(
+    `eval/runs/${encodeURIComponent(runId)}/stream`,
+    callbacks,
+    opts,
+  );
+}
+
+export function subscribeBenchmarkRunStream(
+  runId: string,
+  callbacks: PlatformSseCallbacks<BenchmarkRunDetail>,
+  opts?: PlatformRequestOptions,
+): () => void {
+  return subscribePlatformSse<BenchmarkRunDetail>(
+    `benchmarks/runs/${encodeURIComponent(runId)}/stream`,
+    callbacks,
     opts,
   );
 }
