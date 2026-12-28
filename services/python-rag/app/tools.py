@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable
 import hashlib
 import inspect
 import json
+import re
 from typing import Any, Literal
 from urllib.parse import urljoin, urlparse
 from uuid import UUID
@@ -18,6 +19,7 @@ import httpx
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
 
+from .context import clean_excerpt
 from .document_catalog import DocumentCatalog
 from .evidence import policy_from_settings
 from .models import Citation
@@ -30,85 +32,181 @@ from .retrieval import MultiStrategyRetriever, RetrievalReport
 from .settings import settings
 
 SEARCH_TOOL_NAME = "search_knowledge"
-SEARCH_TOOL_DESCRIPTION = "检索本地知识库文档，返回带 [编号] 的证据。仅在询问文档或内部资料时调用。"
+SEARCH_TOOL_DESCRIPTION = "检索知识库文档，返[编号]证据；复合问题应并行调用多个关键词。"
 LIST_DOCUMENTS_TOOL_NAME = "list_documents"
-LIST_DOCUMENTS_TOOL_DESCRIPTION = "列出当前可用的知识库文档清单。仅在询问有哪些文档时调用。"
+LIST_DOCUMENTS_TOOL_DESCRIPTION = "列可用文档清单。"
 READ_CONTEXT_TOOL_NAME = "read_context"
-READ_CONTEXT_TOOL_DESCRIPTION = (
-    "读取本次已检索命中或已授权文档的相邻分块上下文（before/after），禁止访问未授权文档。"
-)
+READ_CONTEXT_TOOL_DESCRIPTION = "读已命中文档相邻分块(before/after)。"
 CREATE_TICKET_TOOL_NAME = "create_service_ticket"
-CREATE_TICKET_TOOL_DESCRIPTION = (
-    "发起服务工单创建审批申请（进入人工 HITL 审批队列，不会直接修改业务数据），返回带 [W编号] 的审批单号与幂等键。"
+CREATE_TICKET_TOOL_DESCRIPTION = "提交工单审批申请(HITL)，返[W*]单号。"
+
+_BIZ_JSON_LINE_RE = re.compile(r"^(\[D\d+\])\s+(\{.*\})$")
+_READABLE_ENTITIES_RE = re.compile(r"当前角色可读实体：([^。]+)")
+_ALL_BIZ_ENTITIES = (
+    "products/customers/orders/inventory/shipments/"
+    "after_sales/promotions/reviews/service_tickets"
 )
+_COMPACT_BIZ_QUERY_DESC = (
+    f"查租户业务台账({_ALL_BIZ_ENTITIES})，支持search/filters/aggregate，返[D*]脱敏证据。"
+)
+_COMPACT_BIZ_QUERY_PARAMS: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "entity": {"type": "string", "description": f"实体:{_ALL_BIZ_ENTITIES}"},
+        "search": {"type": "string", "description": "关键词模糊查(商品名/SKU/订单号/客户名)"},
+        "filters": {
+            "description": "过滤:[{field,op(eq/ne/gt/gte/lt/lte/contains/field_lt),value}]或{字段:值}",
+        },
+        "aggregate": {
+            "type": "object",
+            "description": "聚合:{fn,field}",
+            "properties": {
+                "fn": {"type": "string", "enum": ["count", "sum", "avg", "min", "max"]},
+                "field": {"type": "string"},
+            },
+            "required": ["fn"],
+        },
+        "group_by": {"type": "string", "description": "分组字段"},
+        "sort": {
+            "type": "object",
+            "description": "排序:{field,order}",
+            "properties": {
+                "field": {"type": "string"},
+                "order": {"type": "string", "enum": ["asc", "desc"]},
+            },
+            "required": ["field"],
+        },
+        "limit": {"type": "integer", "description": "条数上限(<=50)", "default": 20},
+    },
+    "required": ["entity"],
+}
 
 
 class SearchKnowledgeArgs(BaseModel):
-    query: str = Field(description="检索关键词")
+    query: str = Field(description="检索词")
 
 
 class ListDocumentsArgs(BaseModel):
-    keyword: str = Field(default="", description="可选文件名过滤词")
+    keyword: str = Field(default="", description="文件名过滤")
 
 
 class ReadContextArgs(BaseModel):
-    document_id: str = Field(description="已检索命中的文档 ID")
-    chunk_index: int = Field(ge=0, description="基准分块序号（从 0 开始）")
-    direction: Literal["before", "after"] = Field(
-        default="after",
-        description="读取方向：before（前序分块）或 after（后续分块）",
-    )
-    count: int = Field(default=1, ge=1, le=3, description="读取相邻分块数量（1-3）")
+    document_id: str = Field(description="文档ID")
+    chunk_index: int = Field(ge=0, description="分块号")
+    direction: Literal["before", "after"] = Field(default="after", description="before/after")
+    count: int = Field(default=1, ge=1, le=3, description="块数(1-3)")
 
 
 class CreateTicketArgs(BaseModel):
-    title: str = Field(description="工单标题")
-    category: str = Field(description="工单分类，例如售后退款、物流异常、产品故障")
-    description: str = Field(description="问题描述与处理诉求")
-    order_id: str = Field(default="", description="可选关联订单号")
-    priority: str = Field(default="中", description="工单优先级：低 / 中 / 高 / 紧急")
-    amount: float | None = Field(default=None, description="可选涉及金额")
-    idempotency_key: str = Field(default="", description="可选幂等键，防止重复提交审批")
+    title: str = Field(description="标题")
+    category: str = Field(description="分类")
+    description: str = Field(description="问题描述")
+    order_id: str = Field(default="", description="订单号")
+    priority: str = Field(default="中", description="低/中/高/紧急")
+    amount: float | None = Field(default=None, description="金额")
+    idempotency_key: str = Field(default="", description="幂等键")
 
 
 class CallApiArgs(BaseModel):
-    method: str = Field(default="GET", description="HTTP 方法：GET / POST / PUT / PATCH / DELETE")
-    url: str = Field(description="完整 URL，域名必须在 AGENT_API_ALLOWLIST 中")
-    body: dict[str, Any] | None = Field(default=None, description="JSON 请求体")
-    headers: dict[str, str] | None = Field(default=None, description="额外请求头")
+    method: str = Field(default="GET", description="HTTP方法")
+    url: str = Field(description="白名单URL")
+    body: dict[str, Any] | None = Field(default=None, description="JSON体")
+    headers: dict[str, str] | None = Field(default=None, description="请求头")
 
 
 class WriteReportArgs(BaseModel):
-    kind: str = Field(description="daily（日报）或 weekly（周报）")
-    date: str = Field(default="", description="日报日期，例如 2026-11-20")
-    week: str = Field(default="", description="周报周次，例如 2026-W47")
-    done: list[str] = Field(default_factory=list, description="已完成事项")
-    progress: str = Field(default="", description="进展与数据（日报）")
-    planned: list[str] = Field(default_factory=list, description="明日计划（日报）")
-    highlights: str = Field(default="", description="关键结果与数据（周报）")
-    next_week: list[str] = Field(default_factory=list, description="下周计划（周报）")
-    blockers: list[str] = Field(default_factory=list, description="风险与阻塞")
-    support: str = Field(default="", description="需要的支持（周报）")
-    notes: str = Field(default="", description="备注（日报）")
+    kind: str = Field(description="daily/weekly")
+    date: str = Field(default="", description="日期")
+    week: str = Field(default="", description="周次")
+    done: list[str] = Field(default_factory=list, description="已完成")
+    progress: str = Field(default="", description="进展")
+    planned: list[str] = Field(default_factory=list, description="明日计划")
+    highlights: str = Field(default="", description="关键结果")
+    next_week: list[str] = Field(default_factory=list, description="下周计划")
+    blockers: list[str] = Field(default_factory=list, description="阻塞风险")
+    support: str = Field(default="", description="需支持")
+    notes: str = Field(default="", description="备注")
 
 
 class PlatformArgs(BaseModel):
-    path: str = Field(description="项目平台接口路径，例如 /api/tasks")
-    method: str = Field(default="GET", description="HTTP 方法")
-    body: dict[str, Any] | None = Field(default=None, description="JSON 请求体")
+    path: str = Field(description="接口路径")
+    method: str = Field(default="GET", description="HTTP方法")
+    body: dict[str, Any] | None = Field(default=None, description="JSON体")
 
 
 def _compact_schema(node: Any) -> Any:
-    """Strip redundant Pydantic metadata (like `title`) to keep tool prompts small."""
+    """Strip redundant Pydantic metadata (`title`, nullable `anyOf`, null defaults) to keep tool prompts small."""
     if isinstance(node, dict):
-        return {
-            key: _compact_schema(value)
-            for key, value in node.items()
-            if key != "title"
-        }
+        result: dict[str, Any] = {}
+        for key, value in node.items():
+            if key == "title":
+                continue
+            if key == "default" and value is None:
+                continue
+            if key == "anyOf" and isinstance(value, list):
+                non_null = [item for item in value if not (isinstance(item, dict) and item.get("type") == "null")]
+                if len(non_null) == 1 and isinstance(non_null[0], dict):
+                    for sub_k, sub_v in _compact_schema(non_null[0]).items():
+                        result.setdefault(sub_k, sub_v)
+                    continue
+            result[key] = _compact_schema(value)
+        return result
     if isinstance(node, list):
         return [_compact_schema(item) for item in node]
     return node
+
+
+def _format_compact_business_row(obj: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for key, value in obj.items():
+        if value is None or value == "" or value == [] or value == {}:
+            continue
+        if isinstance(value, (dict, list)):
+            rendered = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        else:
+            rendered = str(value)
+        parts.append(f"{key}={rendered}")
+    return " | ".join(parts)
+
+
+def format_compact_business_output(text: str) -> str:
+    """Convert `[D1] {...}` JSON rows to compact `key=val | ...` lines omitting empty fields."""
+    if not text or "[D" not in text:
+        return text
+    out_lines: list[str] = []
+    for line in text.splitlines():
+        match = _BIZ_JSON_LINE_RE.match(line)
+        if match:
+            tag, payload = match.group(1), match.group(2)
+            try:
+                parsed = json.loads(payload)
+            except ValueError:
+                out_lines.append(line)
+                continue
+            if isinstance(parsed, dict):
+                compact = _format_compact_business_row(parsed)
+                out_lines.append(f"{tag} {compact}" if compact else f"{tag} {{}}")
+                continue
+        out_lines.append(line)
+    return "\n".join(out_lines)
+
+
+def _wrap_compact_business_tool(tool: StructuredTool) -> StructuredTool:
+    orig_coroutine = tool.coroutine
+
+    async def _compact_run(**kwargs: Any) -> str:
+        if orig_coroutine is not None:
+            raw = await orig_coroutine(**kwargs)
+        else:
+            raw = await tool.ainvoke(kwargs)
+        return format_compact_business_output(raw) if isinstance(raw, str) else str(raw)
+
+    return StructuredTool.from_function(
+        coroutine=_compact_run,
+        name=tool.name,
+        description=tool.description,
+        args_schema=tool.args_schema,
+    )
 
 
 def tool_spec(tool: StructuredTool) -> dict:
@@ -117,6 +215,21 @@ def tool_spec(tool: StructuredTool) -> dict:
     `StructuredTool.args` is only the properties mapping; Ollama needs the full
     JSON schema with `type: object` and `properties`.
     """
+    if tool.name == "query_business_data":
+        desc = _COMPACT_BIZ_QUERY_DESC
+        readable_match = _READABLE_ENTITIES_RE.search(tool.description or "")
+        if readable_match:
+            readable = readable_match.group(1).strip()
+            if readable and len([item for item in readable.split(",") if item.strip()]) < 9:
+                desc = f"{desc}可读:{readable}。"
+        return {
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": desc,
+                "parameters": _COMPACT_BIZ_QUERY_PARAMS,
+            },
+        }
     schema = tool.args_schema
     parameters = (
         _compact_schema(schema.model_json_schema())
@@ -367,19 +480,19 @@ def build_tools() -> list[StructuredTool]:
         StructuredTool.from_function(
             coroutine=call_api,
             name="call_api",
-            description="调用允许列表中的 HTTP 接口。url 必须是完整地址且域名已在 AGENT_API_ALLOWLIST 中。",
+            description="调白名单HTTP接口。",
             args_schema=CallApiArgs,
         ),
         StructuredTool.from_function(
             coroutine=write_report,
             name="write_report",
-            description="把整理好的字段按固定格式渲染成日报或周报 Markdown。",
+            description="按模板生成日报/周报。",
             args_schema=WriteReportArgs,
         ),
         StructuredTool.from_function(
             coroutine=project_platform,
             name="project_platform",
-            description="调用已配置的项目平台接口，传入相对于平台根路径的 path。",
+            description="调项目平台接口。",
             args_schema=PlatformArgs,
         ),
     ]
@@ -407,7 +520,15 @@ class KnowledgeSearchTool:
         # Screening against the sub-query instead of the full question is what keeps
         # comparison answers above threshold; the full question dilutes every part.
         citations = policy_from_settings().filter(candidates, question=query).citations
-        return citations, report
+        cleaned: list[Citation] = []
+        for item in citations:
+            if item.excerpt and item.excerpt.lstrip("\ufeff \t\r\n").startswith("---"):
+                stripped = clean_excerpt(item.excerpt)
+                if stripped:
+                    cleaned.append(item.model_copy(update={"excerpt": stripped}))
+                    continue
+            cleaned.append(item)
+        return cleaned, report
 
     async def search(
         self,
@@ -568,7 +689,7 @@ class ToolRegistry:
                 c_index = getattr(chunk, "index", args.chunk_index)
                 c_page = getattr(chunk, "page", None)
                 c_section = getattr(chunk, "section", None)
-                c_text = " ".join(str(getattr(chunk, "text", "")).split())
+                c_text = clean_excerpt(str(getattr(chunk, "text", "")))
                 header_parts = [f"文档 {doc_id}", f"分块 #{c_index}"]
                 if c_page is not None:
                     header_parts.append(f"第 {c_page} 页")
@@ -742,6 +863,7 @@ class ToolRegistry:
         knowledge_base_ids: list[str] | None = None,
         *,
         include_search: bool = True,
+        include_list_documents: bool = True,
         include_report: bool = True,
         tenant_context: Any | None = None,
         agent_profile: Any | None = None,
@@ -785,7 +907,7 @@ class ToolRegistry:
 
                 tools.append(make_search_tool(_search))
 
-        if allow_list_documents:
+        if include_list_documents and allow_list_documents:
             tools.append(self._bound_list_documents(owner_id, document_ids, knowledge_base_ids))
 
         if include_search and allow_read_context and (
@@ -814,14 +936,13 @@ class ToolRegistry:
             agent_id_str = str(raw_profile_id) if raw_profile_id is not None else None
 
             if tenant_id_str and data_query_tool is not None and allow_business_query:
-                tools.append(
-                    data_query_tool.as_structured_tool(
-                        tenant_id_str,
-                        role_str,
-                        dept_codes,
-                        evidence_pool=pool,
-                    )
+                raw_biz_tool = data_query_tool.as_structured_tool(
+                    tenant_id_str,
+                    role_str,
+                    dept_codes,
+                    evidence_pool=pool,
                 )
+                tools.append(_wrap_compact_business_tool(raw_biz_tool))
 
             if tenant_id_str and approval_service is not None and allow_create_ticket:
                 tools.append(

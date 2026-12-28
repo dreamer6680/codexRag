@@ -15,7 +15,7 @@ from uuid import UUID
 
 from langgraph.graph import END, START, StateGraph
 
-from .context import ContextBuilder
+from .context import ContextBuilder, clean_excerpt, has_near_duplicate_in_doc
 from .evidence import policy_from_settings
 from .models import AgentStep, Citation, QueryResponse, TokenUsage, ToolInvocation
 from .ollama import OllamaClient
@@ -37,28 +37,39 @@ from .tools import (
 )
 
 MAX_TOOL_RESULT_TRACE_CHARS = 4000
+MAX_RENDER_EXCERPT_CHARS = 650
+OLD_TOOL_MESSAGE_MAX_CHARS = 500
+DUPLICATE_QUERY_NOTE = "该查询已执行过，请直接基于已有证据汇总作答。"
 
 SYSTEM_PROMPT = """你是通用 AI 助手，按需调用工具。
-- 闲聊、问候、通用常识、翻译写作、编程推理：直接回答，不要调用 search_knowledge。
-- 涉及本地知识库/上传文档或用户要求查资料：调用 search_knowledge，严格依据返回证据作答并标 [编号]，不编造。
-- 询问有哪些文档时调用 list_documents。"""
+- 闲聊/常识/写作/编程：直接回答，不调 search_knowledge。
+- 查文档/制度/SOP：调 search_knowledge，严格依证据作答并标 [编号]，不编造。
+- 复合/多条件问题（如同时问时效、赔付、VIP系数、券额度）：第1轮必须一次性并行调用 2–4 个不同关键词的 search_knowledge/query_business_data，严禁一轮只查一个词！
+- 证据充分时立即给出简洁结构化结论并标 [1]/[D1]，不再重复调工具。问文档清单调 list_documents。"""
 
-EMPTY_KB_SYSTEM_PROMPT = """你是通用 AI 助手。当前未挂载可用知识库文档：日常对话与通用问题直接回答；若询问本地文档内容请提醒先上传或选择知识库。"""
+EMPTY_KB_SYSTEM_PROMPT = """通用 AI 助手。当前无可用知识库文档：通用问题直接答；问本地文档时提醒先上传或选择知识库。"""
 
-EMPTY_KB_PLATFORM_SYSTEM_PROMPT = """你是通用 AI 助手。当前未挂载可用知识库文档，但已连接租户业务台账与平台工具：
-- 涉及商品价格、库存、订单、客户、物流、售后单、促销、评价、协作工单等结构化台账查询时，必须优先调用 query_business_data 获取真实数据并作答，严禁直接回复没有证据或要求上传文档。
-- 日常对话与通用问题直接回答；仅在用户询问本地上传文档/制度原文时提醒先上传或选择知识库。"""
+EMPTY_KB_PLATFORM_SYSTEM_PROMPT = """通用 AI 助手。当前无知识库文档，但已连接业务台账：
+- 查商品/价格/库存/订单/客户/物流/售后/促销/评价/工单：必须调 query_business_data 获取真实数据作答并标 [D*]，勿说无证据。
+- 通用问题直接答；仅问本地文档原文时提醒上传。"""
 
-PLATFORM_GROUNDING_RULES = """证据与安全约束：
-- 涉及商品价格、库存、订单、客户、物流、售后单、促销、评价、协作工单等结构化台账查询时，必须优先调用 query_business_data，严禁只查知识库就说「没有证据」；严格保留 [D*] 引用编号，不得猜测已脱敏的敏感字段。
-- 涉及公司制度、SOP、规范、上传文档时调用 search_knowledge（需要相邻上下文时仅可对已命中文档调用 read_context），严格依据证据作答并保留引用编号，不编造。
-- 跨源问题（如订单/商品数据 + 售后/合规政策）应同时调用 query_business_data 和 search_knowledge。
-- 涉及创建服务工单或写入类动作时调用 create_service_ticket 提交人工审批，向用户说明 [W*] 审批单号，绝不声称已直接修改数据。"""
+PLATFORM_GROUNDING_RULES = """证据与安全规则：
+- 查具体业务记录（订单号/SKU价格/库存/客户明细/物流单/促销列表）调 query_business_data，保留 [D*]，不猜脱敏字段。
+- 查通用规则/政策/标准/SOP（报损时效/赔付比例/VIP上浮系数/无门槛券额度/审批红线等）全部调 search_knowledge，不要误调 query_business_data；相邻上下文可调 read_context；保留 [编号]，不编造。
+- 复合/多条件问题第1轮必须按每个子条件一次性并行发出 2–4 个不同关键词的 search_knowledge（跨源问题可同时并行调 query_business_data）；证据充分即刻给出完整简洁结论并标 [1]/[D1]，不再重复查。
+- 建工单/写入类动作调 create_service_ticket 提交审批并说明 [W*] 单号，不声称已直接修改。"""
 
 _REPORT_HINTS = ("日报", "周报", "报告", "汇报", "weekly", "daily", "report")
 
-FINAL_PROMPT = "检索结束。只依据以上资料直接作答并标 [编号]，不再调工具。"
-FINAL_GENERAL_PROMPT = "工具调用结束。基于以上结果直接给出最终回答，不再调工具。"
+FINAL_PROMPT = "检索结束。只依据以上证据给出简洁结构化结论并标 [编号]，不再调工具。"
+FINAL_GENERAL_PROMPT = "工具调用结束。基于以上结果直接给出简洁回答，不再调工具。"
+
+
+class _DuplicateQueryHit:
+    """Sentinel returned when a search query was already executed in this turn."""
+
+
+_DUPLICATE_QUERY_SENTINEL = _DuplicateQueryHit()
 
 
 def _raw_arguments(call: dict) -> dict[str, Any]:
@@ -112,13 +123,72 @@ def _truncate_trace(text: str, limit: int = MAX_TOOL_RESULT_TRACE_CHARS) -> str:
     return text[: max(0, limit - 1)] + "…"
 
 
-def _render(index: int, citation: Citation) -> str:
-    location = [citation.document_name]
-    if citation.page is not None:
-        location.append(f"第 {citation.page} 页")
+def _normalize_query(query: str) -> str:
+    return " ".join(query.strip().lower().split())
+
+
+def _render(index: int, citation: Citation, *, max_excerpt_chars: int = MAX_RENDER_EXCERPT_CHARS) -> str:
+    meta: list[str] = []
     if citation.section:
-        location.append(citation.section)
-    return f"[{index}] {' · '.join(location)}\n{' '.join(citation.excerpt.split())}"
+        meta.append(citation.section)
+    if citation.page is not None:
+        meta.append(f"P{citation.page}")
+    header = f"{citation.document_name} ({'/'.join(meta)})" if meta else citation.document_name
+    body = clean_excerpt(citation.excerpt)
+    if max_excerpt_chars > 1 and len(body) > max_excerpt_chars:
+        body = body[: max_excerpt_chars - 1] + "…"
+    return f"[{index}] {header}: {body}"
+
+
+def _compact_old_tool_content(content: str, limit: int = OLD_TOOL_MESSAGE_MAX_CHARS) -> str:
+    if len(content) <= limit:
+        return content
+    raw_blocks = [b.strip() for b in content.split("\n\n") if b.strip()]
+    blocks = [b for b in raw_blocks if not (b.startswith("（累计证据") and b.endswith("）"))]
+    if not blocks:
+        return content[: max(0, limit - 1)] + "…"
+    if len(blocks) == 1 and "\n" in blocks[0]:
+        lines = [ln.strip() for ln in blocks[0].splitlines() if ln.strip()]
+        if len(lines) > 1:
+            per_line = max(60, (limit - len(lines)) // len(lines))
+            compacted_lines = [
+                ln if len(ln) <= per_line else ln[: per_line - 1] + "…"
+                for ln in lines
+            ]
+            joined = "\n".join(compacted_lines)
+            return joined if len(joined) <= limit else joined[: max(0, limit - 1)] + "…"
+    per_block = max(72, (limit - 2 * len(blocks)) // len(blocks))
+    compacted_blocks = [
+        b if len(b) <= per_block else b[: per_block - 1] + "…"
+        for b in blocks
+    ]
+    joined = "\n\n".join(compacted_blocks)
+    return joined if len(joined) <= limit else joined[: max(0, limit - 1)] + "…"
+
+
+def _compact_messages_for_llm(
+    messages: list[dict],
+    *,
+    max_old_tool_chars: int = OLD_TOOL_MESSAGE_MAX_CHARS,
+) -> list[dict]:
+    """Keep the most recent tool-call round intact while compacting earlier tool outputs."""
+    tool_assistant_indices = [
+        idx
+        for idx, msg in enumerate(messages)
+        if msg.get("role") == "assistant" and msg.get("tool_calls")
+    ]
+    if len(tool_assistant_indices) < 2:
+        return messages
+    cutoff = tool_assistant_indices[-1]
+    compacted: list[dict] = []
+    for idx, msg in enumerate(messages):
+        if idx < cutoff and msg.get("role") == "tool":
+            content = str(msg.get("content") or "")
+            if len(content) > max_old_tool_chars:
+                compacted.append({**msg, "content": _compact_old_tool_content(content, max_old_tool_chars)})
+                continue
+        compacted.append(msg)
+    return compacted
 
 
 def _combine_thought(reasoning: str | None, text: str | None) -> str | None:
@@ -163,6 +233,7 @@ class AgentState(TypedDict, total=False):
     content: str
     answer: str
     queries: list[str]
+    executed_search_queries: list[str]
     tool_calls: list[dict]
     last_thinking: str
     last_usage: TokenUsage | None
@@ -369,6 +440,7 @@ class AgentRunner:
             "content": "",
             "answer": "",
             "queries": [],
+            "executed_search_queries": [],
             "tool_calls": [],
             "last_thinking": "",
             "last_usage": None,
@@ -440,11 +512,17 @@ class AgentRunner:
                     "delta": promoted,
                 })
 
+            effective_thinking = True if state.get("thinking") is True else False
+            prompt_messages = (
+                _compact_messages_for_llm(state["messages"])
+                if round_num >= 2
+                else state["messages"]
+            )
             message = await self._invoke_llm(
                 state["model"],
-                state["messages"],
+                prompt_messages,
                 specs if allowed else [],
-                thinking=state.get("thinking"),
+                thinking=effective_thinking,
                 on_delta=_on_delta,
                 on_thinking=_on_thinking,
                 on_promote_thinking=_on_promote_thinking,
@@ -492,6 +570,19 @@ class AgentRunner:
                 "message": status_message,
             })
 
+            prior_queries = set(state.get("executed_search_queries") or [])
+            batch_seen_queries: set[str] = set()
+            dup_search_indices: set[int] = set()
+            search_call_count = 0
+            for idx, call in enumerate(raw_calls):
+                if _parse_tool_name(call) == SEARCH_TOOL_NAME:
+                    search_call_count += 1
+                    norm_q = _normalize_query(_parse_query(call, state["question"]))
+                    if norm_q in prior_queries or norm_q in batch_seen_queries:
+                        dup_search_indices.add(idx)
+                    else:
+                        batch_seen_queries.add(norm_q)
+
             async def _execute_call(index: int, call: dict) -> tuple[str, dict[str, Any], Any, int, RetrievalReport | None]:
                 tool_name = _parse_tool_name(call)
                 call_id = f"call_{round_number}_{index}"
@@ -508,6 +599,8 @@ class AgentRunner:
                         "name": tool_name,
                         "arguments": dict(tool_args),
                     })
+                    if index in dup_search_indices:
+                        return tool_name, tool_args, _DUPLICATE_QUERY_SENTINEL, 0, None
                     try:
                         if hasattr(self.tool, "search_with_report"):
                             outcome, raw_report = await self.tool.search_with_report(
@@ -567,6 +660,14 @@ class AgentRunner:
 
             evidence = dict(state["evidence"])
             order = list(state["order"])
+            selected_by_doc: dict[tuple[str, int], list[tuple[int | None, str | None, str]]] = {}
+            for existing_cit in order:
+                norm_existing = clean_excerpt(existing_cit.excerpt)
+                if norm_existing:
+                    selected_by_doc.setdefault(
+                        (existing_cit.document_id, existing_cit.version), []
+                    ).append((existing_cit.page, existing_cit.section, norm_existing))
+            executed_search_queries = list(state.get("executed_search_queries") or [])
             messages = list(state["messages"])
             tool_messages: list[dict] = []
             invocations: list[ToolInvocation] = []
@@ -575,7 +676,15 @@ class AgentRunner:
             had_search = False
             had_search_success = False
             had_non_search_ok = False
-            result_budget = settings.agent_tool_result_chars
+            active_search_calls = max(1, search_call_count - len(dup_search_indices))
+            if active_search_calls == 1:
+                round_search_budget = settings.agent_tool_result_chars
+            else:
+                round_search_budget = min(
+                    settings.agent_tool_result_chars * active_search_calls,
+                    int(settings.agent_tool_result_chars * 2.2),
+                )
+            remaining_active_searches = active_search_calls
             for index, (tool_name, tool_args, outcome, tool_duration_ms, report) in enumerate(timed_outcomes):
                 raw_call = raw_calls[index] if index < len(raw_calls) else {}
                 call_id = f"call_{round_number}_{index}"
@@ -585,37 +694,62 @@ class AgentRunner:
                     had_search = True
                     lines: list[str] = []
                     found = 0
-                    if is_error:
-                        lines.append("检索失败，请换一个检索角度重试。")
-                    else:
+                    if outcome is _DUPLICATE_QUERY_SENTINEL:
                         had_search_success = True
-                        budget_exhausted = False
-                        for citation in outcome:
-                            key = citation_key(citation)
-                            if key in evidence:
-                                continue
-                            if result_budget <= 0:
-                                budget_exhausted = True
-                                break
-                            line = _render(len(order) + 1, citation)
-                            rendered = line if len(line) <= result_budget else line[:result_budget]
-                            if not rendered:
-                                budget_exhausted = True
-                                break
-                            evidence[key] = citation
-                            order.append(citation)
-                            doc_allowlist.add(citation.document_id)
-                            pool.add("S", citation, dedup_key=str(key))
-                            found += 1
-                            lines.append(rendered)
-                            result_budget -= len(rendered) + 2
-                        if not found:
-                            if budget_exhausted:
-                                lines.append("本次检索已达到结果长度上限，请基于已有证据作答。")
-                            else:
-                                lines.append("本次检索没有新资料，请换一个角度或直接作答。")
-                    new += found
-                    tool_content = "\n\n".join(lines) + f"\n\n（累计证据 {len(order)} 条）"
+                        tool_content = DUPLICATE_QUERY_NOTE
+                    else:
+                        call_budget = max(0, round_search_budget // max(1, remaining_active_searches))
+                        remaining_active_searches = max(1, remaining_active_searches - 1)
+                        chunk_cap = (
+                            MAX_RENDER_EXCERPT_CHARS
+                            if active_search_calls <= 2
+                            else min(MAX_RENDER_EXCERPT_CHARS, max(320, call_budget // 2))
+                        )
+                        if is_error:
+                            lines.append("检索失败，请换一个检索角度重试。")
+                        else:
+                            had_search_success = True
+                            norm_q = _normalize_query(str(tool_args.get("query") or ""))
+                            if norm_q and norm_q not in prior_queries:
+                                prior_queries.add(norm_q)
+                                executed_search_queries.append(norm_q)
+                            budget_exhausted = False
+                            for citation in outcome:
+                                key = citation_key(citation)
+                                if key in evidence:
+                                    continue
+                                norm_excerpt = clean_excerpt(citation.excerpt)
+                                if not norm_excerpt or has_near_duplicate_in_doc(
+                                    citation, norm_excerpt, selected_by_doc
+                                ):
+                                    continue
+                                if call_budget <= 0:
+                                    budget_exhausted = True
+                                    break
+                                line = _render(len(order) + 1, citation, max_excerpt_chars=chunk_cap)
+                                rendered = line if len(line) <= call_budget else line[:call_budget]
+                                if not rendered:
+                                    budget_exhausted = True
+                                    break
+                                evidence[key] = citation
+                                order.append(citation)
+                                selected_by_doc.setdefault(
+                                    (citation.document_id, citation.version), []
+                                ).append((citation.page, citation.section, norm_excerpt))
+                                doc_allowlist.add(citation.document_id)
+                                pool.add("S", citation, dedup_key=str(key))
+                                found += 1
+                                lines.append(rendered)
+                                consumed = len(rendered) + 2
+                                call_budget -= consumed
+                                round_search_budget = max(0, round_search_budget - consumed)
+                            if not found:
+                                if budget_exhausted:
+                                    lines.append("本次检索已达到结果长度上限，请基于已有证据作答。")
+                                else:
+                                    lines.append("本次检索没有新资料，请换一个角度或直接作答。")
+                        new += found
+                        tool_content = "\n\n".join(lines) + f"\n\n（累计证据 {len(order)} 条）"
                     trace_result = tool_content
                     if report is not None and not is_error:
                         tool_args["retrieval"] = {
@@ -716,6 +850,7 @@ class AgentRunner:
                 **state,
                 "evidence": evidence,
                 "order": order,
+                "executed_search_queries": executed_search_queries,
                 "messages": messages,
                 "steps": steps,
                 "empty_streak": empty_streak,
@@ -840,11 +975,13 @@ class AgentRunner:
                     "delta": promoted,
                 })
 
+            effective_thinking = True if thinking is True else False
+            compacted_history = _compact_messages_for_llm(messages)
             message = await self._invoke_llm(
                 model,
-                messages + [{"role": "user", "content": closing_prompt}],
+                compacted_history + [{"role": "user", "content": closing_prompt}],
                 [],
-                thinking=thinking,
+                thinking=effective_thinking,
                 on_delta=lambda delta: emit_stream_event({"type": "delta", "delta": delta}),
                 on_thinking=lambda delta: emit_stream_event({
                     "type": "thinking_delta",
