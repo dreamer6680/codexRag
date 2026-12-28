@@ -34,6 +34,7 @@ class AgentProfile(BaseModel):
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     max_tool_calls: int = Field(default=6, ge=1, le=20)
     is_default: bool = False
+    mode: str | None = None
     status: AgentStatus = "active"
     created_by: str | None = None
     created_at: datetime = Field(default_factory=_utc_now)

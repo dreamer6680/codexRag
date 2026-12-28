@@ -59,6 +59,7 @@ class QueryRequest(BaseModel):
     strategy: Literal["vector", "keyword", "mqe", "hyde", "hybrid"] | None = None
     mode: Literal["pipeline", "agent"] | None = None
     thinking: bool | None = None
+    agent_id: str | None = None
 
 
 class ModelChannel(BaseModel):
@@ -377,10 +378,12 @@ class UpdateConversationRequest(BaseModel):
 class SendMessageRequest(BaseModel):
     question: str = Field(min_length=1, max_length=4000)
     thinking: bool | None = None
+    agent_id: str | None = None
 
 
 class RegenerateMessageRequest(BaseModel):
     thinking: bool | None = None
+    agent_id: str | None = None
 
 
 class SendMessageResponse(BaseModel):

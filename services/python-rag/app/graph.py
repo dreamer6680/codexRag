@@ -1,6 +1,6 @@
 """Evidence-first LangGraph pipeline. Retrieval is intentionally injectable for tests."""
 import time
-from typing import TypedDict
+from typing import Any, TypedDict
 from uuid import UUID
 from langchain_core.prompts import ChatPromptTemplate
 from langgraph.graph import END, START, StateGraph
@@ -340,6 +340,41 @@ async def _run_pipeline(
     )
 
 
+def _resolve_effective_mode(mode: str | None, agent_profile: Any | None) -> str:
+    if mode is not None and str(mode).strip():
+        normalized = str(mode).strip().lower()
+        return "agent" if normalized in {"agent", "agentic", "hybrid"} else normalized
+    if agent_profile is not None:
+        raw_mode = (
+            agent_profile.get("mode")
+            if isinstance(agent_profile, dict)
+            else getattr(agent_profile, "mode", None)
+        )
+        if raw_mode is not None and str(raw_mode).strip():
+            normalized = str(raw_mode).strip().lower()
+            if normalized == "pipeline":
+                return "pipeline"
+            if normalized in {"agent", "agentic", "hybrid"}:
+                return "agent"
+        raw_tools = (
+            agent_profile.get("tools")
+            if isinstance(agent_profile, dict)
+            else getattr(agent_profile, "tools", None)
+        )
+        if raw_tools is None:
+            raw_tools = (
+                agent_profile.get("enabled_capabilities")
+                if isinstance(agent_profile, dict)
+                else getattr(agent_profile, "enabled_capabilities", None)
+            )
+        if raw_tools is not None:
+            caps = {str(item).strip().lower() for item in raw_tools if str(item).strip()}
+            if caps and caps <= {"rag", "knowledge_search", "search_knowledge"}:
+                return "pipeline"
+        return "agent"
+    return (settings.rag_default_mode or "pipeline").strip().lower()
+
+
 async def run_query(
     question: str,
     owner_id: UUID,
@@ -351,6 +386,13 @@ async def run_query(
     knowledge_base_ids: list[str] | None = None,
     on_event: StreamEventCallback | None = None,
     thinking: bool | None = None,
+    *,
+    tenant_context: Any | None = None,
+    agent_profile: Any | None = None,
+    data_query_tool: Any | None = None,
+    approval_service: Any | None = None,
+    connector_service: Any | None = None,
+    memory_service: Any | None = None,
 ) -> QueryResponse:
     """Dispatch to the agentic loop or the fixed pipeline.
 
@@ -359,7 +401,8 @@ async def run_query(
     """
     token = set_stream_callback(on_event) if on_event is not None else None
     try:
-        if (mode or settings.rag_default_mode or "pipeline").lower() != "agent":
+        effective_mode = _resolve_effective_mode(mode, agent_profile)
+        if effective_mode != "agent":
             # Fixed pipeline answers directly from retrieved evidence without reasoning mode.
             return await _run_pipeline(
                 question,
@@ -379,6 +422,12 @@ async def run_query(
                 prompt_history or "",
                 knowledge_base_ids,
                 thinking=thinking,
+                tenant_context=tenant_context,
+                agent_profile=agent_profile,
+                data_query_tool=data_query_tool,
+                approval_service=approval_service,
+                connector_service=connector_service,
+                memory_service=memory_service,
             )
         except CatalogUnavailableError:
             return QueryResponse(

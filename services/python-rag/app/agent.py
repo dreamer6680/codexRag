@@ -45,9 +45,14 @@ SYSTEM_PROMPT = """你是通用 AI 助手，按需调用工具。
 
 EMPTY_KB_SYSTEM_PROMPT = """你是通用 AI 助手。当前未挂载可用知识库文档：日常对话与通用问题直接回答；若询问本地文档内容请提醒先上传或选择知识库。"""
 
+EMPTY_KB_PLATFORM_SYSTEM_PROMPT = """你是通用 AI 助手。当前未挂载可用知识库文档，但已连接租户业务台账与平台工具：
+- 涉及商品价格、库存、订单、客户、物流、售后单、促销、评价、协作工单等结构化台账查询时，必须优先调用 query_business_data 获取真实数据并作答，严禁直接回复没有证据或要求上传文档。
+- 日常对话与通用问题直接回答；仅在用户询问本地上传文档/制度原文时提醒先上传或选择知识库。"""
+
 PLATFORM_GROUNDING_RULES = """证据与安全约束：
-- 涉及知识库文档请调用 search_knowledge（需要相邻上下文时仅可对已命中文档调用 read_context），严格依据证据作答并保留引用编号，不编造。
-- 涉及结构化业务数据时调用 query_business_data，严格保留 [D*] 引用编号，不得猜测已脱敏的敏感字段。
+- 涉及商品价格、库存、订单、客户、物流、售后单、促销、评价、协作工单等结构化台账查询时，必须优先调用 query_business_data，严禁只查知识库就说「没有证据」；严格保留 [D*] 引用编号，不得猜测已脱敏的敏感字段。
+- 涉及公司制度、SOP、规范、上传文档时调用 search_knowledge（需要相邻上下文时仅可对已命中文档调用 read_context），严格依据证据作答并保留引用编号，不编造。
+- 跨源问题（如订单/商品数据 + 售后/合规政策）应同时调用 query_business_data 和 search_knowledge。
 - 涉及创建服务工单或写入类动作时调用 create_service_ticket 提交人工审批，向用户说明 [W*] 审批单号，绝不声称已直接修改数据。"""
 
 _REPORT_HINTS = ("日报", "周报", "报告", "汇报", "weekly", "daily", "report")
@@ -292,7 +297,13 @@ class AgentRunner:
 
         # Keep the system message static so local runners (Ollama/MLX) can reuse
         # the KV prefix cache across turns instead of re-prefilling tool schemas.
-        base_system = EMPTY_KB_SYSTEM_PROMPT if has_documents is False else SYSTEM_PROMPT
+        has_data_query_tool = "query_business_data" in tools_by_name
+        if has_documents is False:
+            base_system = (
+                EMPTY_KB_PLATFORM_SYSTEM_PROMPT if has_data_query_tool else EMPTY_KB_SYSTEM_PROMPT
+            )
+        else:
+            base_system = SYSTEM_PROMPT
         custom_prompt = str(_profile_attr(agent_profile, "system_prompt", "") or "").strip()
         has_platform_services = any(
             svc is not None

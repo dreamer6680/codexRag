@@ -484,3 +484,351 @@ def test_agent_profile_allowlist_max_tool_calls_and_memory_injection():
     assert "search_knowledge" not in sent_names_2
     assert "list_documents" not in sent_names_2
     assert "read_context" not in sent_names_2
+
+
+def test_data_query_search_and_dict_filters_for_seeded_xinghai_and_tenant_isolation():
+    from app.routers.platform import (
+        PlatformRuntime,
+        _load_seed_sandbox_module,
+        _seed_tenant_business_rows,
+    )
+
+    runtime = PlatformRuntime.create(use_memory=True)
+    seed_data = _load_seed_sandbox_module().build_sandbox_seed_data()
+    _seed_tenant_business_rows(runtime, "tenant_xinghai", seed_data["data"]["tenant_xinghai"])
+    _seed_tenant_business_rows(runtime, "tenant_lingyun", seed_data["data"]["tenant_lingyun"])
+
+    # 1. Product search by Chinese name returns ¥599 row with [D1], scoped to tenant_xinghai
+    xh_tool = runtime.data_query.as_structured_tool("tenant_xinghai", "member", ("dept_cs",))
+    prod_out = asyncio.run(
+        xh_tool.ainvoke({"entity": "products", "search": "星海Pro无线降噪耳机"})
+    )
+    assert "[D1]" in prod_out
+    assert "XH-3C-001" in prod_out
+    assert "599.0" in prod_out
+    assert "凌云医用血氧仪" not in prod_out
+    assert "18000" not in prod_out
+
+    # 2. Order lookup via dict shorthand filters={"order_id": "A1024"} returns Xinghai's ¥599 order only
+    order_out = asyncio.run(
+        xh_tool.ainvoke({"entity": "orders", "filters": {"order_id": "A1024"}})
+    )
+    assert "[D2]" in order_out
+    assert "A1024" in order_out
+    assert "599.0" in order_out
+    assert "星海Pro无线降噪耳机" in order_out
+    assert "凌云医用血氧仪" not in order_out
+    assert "18000" not in order_out
+
+    # 3. Tool schema clearly advertises all 9 entities and search/filters without leaking tenant fields
+    from app.tools import tool_spec
+
+    spec = tool_spec(xh_tool)
+    desc = spec["function"]["description"]
+    for entity in (
+        "products",
+        "customers",
+        "orders",
+        "inventory",
+        "shipments",
+        "after_sales",
+        "promotions",
+        "reviews",
+        "service_tickets",
+    ):
+        assert entity in desc
+    props = spec["function"]["parameters"]["properties"]
+    assert "search" in props
+    assert "filters" in props
+    assert _collect_schema_keys(spec["function"]["parameters"]).isdisjoint(FORBIDDEN_SCHEMA_KEYS)
+
+
+def test_empty_kb_agent_still_answers_business_ledger_query_via_data_query_tool():
+    from app.routers.platform import (
+        PlatformRuntime,
+        _load_seed_sandbox_module,
+        _seed_tenant_business_rows,
+    )
+
+    runtime = PlatformRuntime.create(use_memory=True)
+    seed_data = _load_seed_sandbox_module().build_sandbox_seed_data()
+    _seed_tenant_business_rows(runtime, str(TENANT_A_ID), seed_data["data"]["tenant_xinghai"])
+
+    class EmptyCatalog:
+        def ready_document_scopes(self, _owner_id, _doc_ids=None, _kb_ids=None):
+            return []
+
+    class EmptyRetriever:
+        catalog = EmptyCatalog()
+
+    class EmptySearchTool(FakeSearchTool):
+        retriever = EmptyRetriever()
+
+    client = FakeClient([
+        {
+            "role": "assistant",
+            "content": "优先查询业务台账商品价格。",
+            "tool_calls": [
+                {
+                    "id": "biz-price-1",
+                    "function": {
+                        "name": "query_business_data",
+                        "arguments": {"entity": "products", "search": "星海Pro无线降噪耳机"},
+                    },
+                }
+            ],
+        },
+        {"content": "星海Pro无线降噪耳机（SKU: XH-3C-001）的售价为 ¥599.0 [D1]。"},
+    ])
+
+    alias_profile = SimpleNamespace(
+        id="prof-alias",
+        name="台账分析助手",
+        system_prompt="",
+        tools=["rag", "data_query", "approval", "memory_recall"],
+        max_tool_calls=4,
+    )
+
+    result = asyncio.run(
+        AgentRunner(client=client, tool=EmptySearchTool([])).run(
+            "查询 星海Pro无线降噪耳机价格",
+            USER_A_ID,
+            tenant_context=_tenant_ctx(role="tenant_admin"),
+            agent_profile=alias_profile,
+            data_query_tool=runtime.data_query,
+            approval_service=runtime.approval_service,
+        )
+    )
+
+    assert result.status == "answered"
+    assert "599" in result.answer
+    sent_names = {spec["function"]["name"] for spec in client.requests[0]["tools"]}
+    assert "query_business_data" in sent_names
+    assert "create_service_ticket" in sent_names
+    assert "search_knowledge" not in sent_names
+    sys_msg = client.requests[0]["messages"][0]["content"]
+    assert "query_business_data" in sys_msg
+
+
+def test_chat_messages_endpoint_wires_tenant_agent_id_and_rejects_cross_tenant_agent(monkeypatch):
+    from datetime import datetime, timezone
+    from uuid import uuid4
+
+    from fastapi.testclient import TestClient
+
+    from app.auth import AuthenticatedUser, require_user
+    from app.main import app
+    from app.models import (
+        ChatMessage,
+        ConversationDetail,
+        ConversationSummary,
+        QueryResponse,
+    )
+    from app.routers.platform import (
+        PlatformRuntime,
+        _load_seed_sandbox_module,
+        _seed_tenant_business_rows,
+    )
+
+    runtime = PlatformRuntime.create(use_memory=True)
+    user = AuthenticatedUser(id=USER_A_ID, email="alice@example.com", display_name="Alice")
+    other_user = AuthenticatedUser(id=USER_B_ID, email="bob@example.com", display_name="Bob")
+
+    xh_tenant = runtime.tenant_catalog.create_tenant(
+        slug="tenant_xinghai", name="星海商贸", owner=user
+    )
+    ly_tenant = runtime.tenant_catalog.create_tenant(
+        slug="tenant_lingyun", name="凌云医疗科技", owner=other_user
+    )
+    xh_tid = str(xh_tenant["id"])
+    ly_tid = str(ly_tenant["id"])
+
+    seed_data = _load_seed_sandbox_module().build_sandbox_seed_data()
+    _seed_tenant_business_rows(runtime, xh_tid, seed_data["data"]["tenant_xinghai"])
+    _seed_tenant_business_rows(runtime, ly_tid, seed_data["data"]["tenant_lingyun"])
+
+    xh_agents = runtime.agent_service.ensure_defaults(xh_tid)
+    ly_agents = runtime.agent_service.ensure_defaults(ly_tid)
+    analyst = next(a for a in xh_agents if a.slug == "biz-analyst")
+    lingyun_agent = ly_agents[0]
+
+    conv_id = UUID("33333333-3333-3333-3333-333333333333")
+    now = datetime.now(timezone.utc)
+    conv_summary = ConversationSummary(
+        id=conv_id, title="业务问答", created_at=now, updated_at=now
+    )
+
+    class StubChatCatalog:
+        def get_conversation(self, cid, owner_id):
+            if cid != conv_id or owner_id != USER_A_ID:
+                return None
+            return ConversationDetail(
+                **conv_summary.model_dump(),
+                summary="",
+                messages=[],
+                selected_document_ids=[],
+                knowledge_base_ids=[],
+            )
+
+        def start_turn(self, cid, owner_id, question):
+            return (
+                conv_summary,
+                ChatMessage(
+                    id=uuid4(),
+                    conversation_id=cid,
+                    role="user",
+                    content=question,
+                    status="completed",
+                    created_at=now,
+                ),
+                ChatMessage(
+                    id=uuid4(),
+                    conversation_id=cid,
+                    role="assistant",
+                    content="",
+                    status="pending",
+                    created_at=now,
+                ),
+            )
+
+        def finish_turn(self, assistant_id, owner_id, content, citations, confidence="none", trace=None):
+            return ChatMessage(
+                id=assistant_id,
+                conversation_id=conv_id,
+                role="assistant",
+                content=content,
+                status="completed",
+                citations=citations,
+                confidence=confidence,
+                created_at=now,
+            )
+
+        def fail_turn(self, assistant_id, owner_id, error):
+            return ChatMessage(
+                id=assistant_id,
+                conversation_id=conv_id,
+                role="assistant",
+                content="",
+                status="failed",
+                error=error,
+                created_at=now,
+            )
+
+    captured: dict[str, object] = {}
+
+    async def fake_run_query(question, owner_id, document_ids=None, *args, **kwargs):
+        captured["question"] = question
+        captured["owner_id"] = owner_id
+        captured.update(kwargs)
+        return QueryResponse(
+            status="answered",
+            answer="星海Pro无线降噪耳机售价 ¥599.0 [D1]。",
+            citations=[],
+            confidence="high",
+            mode="agent",
+        )
+
+    monkeypatch.setattr("app.main.chat_catalog", StubChatCatalog())
+    monkeypatch.setattr("app.main.get_platform_runtime", lambda: runtime)
+    monkeypatch.setattr("app.main.run_query", fake_run_query)
+    app.dependency_overrides[require_user] = lambda: user
+    try:
+        client = TestClient(app)
+
+        # 1. Valid X-Tenant-Id + agent_id forwards full platform bindings to run_query
+        resp = client.post(
+            f"/rag/conversations/{conv_id}/messages",
+            headers={"X-Tenant-Id": "tenant_xinghai"},
+            json={"question": "查询 星海Pro无线降噪耳机价格", "agent_id": analyst.id},
+        )
+        assert resp.status_code == 200
+        assert captured["tenant_context"] is not None
+        assert str(captured["tenant_context"].tenant_id) == xh_tid
+        assert captured["agent_profile"] is not None
+        assert captured["agent_profile"].id == analyst.id
+        assert captured["agent_profile"].slug == "biz-analyst"
+        assert captured["agent_profile"].mode == "agentic"
+        assert captured["data_query_tool"] is runtime.data_query
+        assert captured["approval_service"] is runtime.approval_service
+        assert captured["connector_service"] is runtime.connector_service
+        assert captured["memory_service"] is runtime.memory_service
+
+        # 2. Selecting an agent_id belonging to another tenant returns 404
+        cross_agent = client.post(
+            f"/rag/conversations/{conv_id}/messages",
+            headers={"X-Tenant-Id": "tenant_xinghai"},
+            json={"question": "跨租户智能体测试", "agent_id": lingyun_agent.id},
+        )
+        assert cross_agent.status_code == 404
+
+        # 3. Requesting an unauthorized X-Tenant-Id returns 403
+        cross_tenant = client.post(
+            f"/rag/conversations/{conv_id}/messages",
+            headers={"X-Tenant-Id": "tenant_lingyun"},
+            json={"question": "跨租户访问测试"},
+        )
+        assert cross_tenant.status_code == 403
+    finally:
+        app.dependency_overrides.pop(require_user, None)
+
+
+def test_run_query_dispatches_mode_from_agent_profile_and_forwards_platform_params(monkeypatch):
+    from app.graph import run_query
+    from app.models import QueryResponse
+
+    captured: dict[str, object] = {}
+
+    async def fake_agent_run(self, question, owner_id, *args, **kwargs):
+        captured["path"] = "agent"
+        captured["kwargs"] = kwargs
+        return QueryResponse(status="answered", answer="agent ok", mode="agent")
+
+    async def fake_pipeline(*args, **kwargs):
+        captured["path"] = "pipeline"
+        return QueryResponse(status="answered", answer="pipeline ok", mode="pipeline")
+
+    monkeypatch.setattr("app.graph.AgentRunner.run", fake_agent_run)
+    monkeypatch.setattr("app.graph._run_pipeline", fake_pipeline)
+
+    ctx = _tenant_ctx(role="tenant_admin")
+    biz = DataQueryTool(BusinessDataService(use_memory=True))
+    approvals = ActionApprovalService(use_memory=True)
+    connectors = TenantConnectorService(use_memory=True, block_private_ips=False)
+    memories = MemoryService(use_memory=True)
+
+    # 1. agent_profile.mode == "agentic" dispatches to AgentRunner with all platform params
+    agentic_profile = SimpleNamespace(id="ag-1", mode="agentic", tools=["rag", "biz_query"])
+    res1 = asyncio.run(
+        run_query(
+            "查价格",
+            USER_A_ID,
+            tenant_context=ctx,
+            agent_profile=agentic_profile,
+            data_query_tool=biz,
+            approval_service=approvals,
+            connector_service=connectors,
+            memory_service=memories,
+        )
+    )
+    assert res1.mode == "agent"
+    assert captured["path"] == "agent"
+    assert captured["kwargs"]["tenant_context"] is ctx
+    assert captured["kwargs"]["agent_profile"] is agentic_profile
+    assert captured["kwargs"]["data_query_tool"] is biz
+    assert captured["kwargs"]["approval_service"] is approvals
+    assert captured["kwargs"]["connector_service"] is connectors
+    assert captured["kwargs"]["memory_service"] is memories
+
+    # 2. agent_profile.mode == "pipeline" dispatches to fixed pipeline
+    captured.clear()
+    pipeline_profile = SimpleNamespace(id="ag-2", mode="pipeline", tools=["rag"])
+    res2 = asyncio.run(
+        run_query(
+            "查规范",
+            USER_A_ID,
+            tenant_context=ctx,
+            agent_profile=pipeline_profile,
+        )
+    )
+    assert res2.mode == "pipeline"
+    assert captured["path"] == "pipeline"

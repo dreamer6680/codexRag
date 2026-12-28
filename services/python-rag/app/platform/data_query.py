@@ -76,6 +76,35 @@ _DEFAULT_NUMERIC_FIELD: dict[str, str] = {
     "service_tickets": "amount",
 }
 
+_ENTITY_FIELD_ALIASES: dict[str, dict[str, str]] = {
+    "products": {"product_id": "id", "product_name": "name"},
+    "customers": {"customer_id": "id", "tier": "level", "city": "region"},
+    "orders": {
+        "order_id": "id",
+        "sku": "product_id",
+        "qty": "quantity",
+        "order_date": "ordered_at",
+    },
+    "inventory": {"sku": "product_id", "available_qty": "quantity"},
+    "shipments": {"shipment_id": "id"},
+    "after_sales": {"case_id": "id", "case_type": "type"},
+    "promotions": {"promo_id": "id", "rule": "rules"},
+    "reviews": {"review_id": "id", "sku": "product_id", "comment": "content"},
+    "service_tickets": {
+        "ticket_id": "id",
+        "subject": "title",
+        "summary": "title",
+        "resolution": "description",
+    },
+}
+
+_ENTITY_EXTRA_SAFE_FIELDS: dict[str, frozenset[str]] = {
+    "orders": frozenset({"product_name", "warehouse"}),
+    "inventory": frozenset({"alert_level"}),
+    "shipments": frozenset({"warehouse"}),
+    "service_tickets": frozenset({"department"}),
+}
+
 
 class FilterSpec(BaseModel):
     field: str = Field(description="字段名（不可为敏感字段）")
@@ -103,13 +132,23 @@ class QueryBusinessDataArgs(BaseModel):
 
     entity: str = Field(
         description=(
-            "业务实体名，可选：products, customers, orders, inventory, shipments, "
-            "after_sales, promotions, reviews, service_tickets"
+            "业务实体名，支持 9 类台账：products(商品/价格/SKU), customers(客户), "
+            "orders(订单), inventory(库存), shipments(物流), after_sales(售后单), "
+            "promotions(促销), reviews(评价), service_tickets(服务工单)"
         )
     )
-    filters: list[FilterSpec] = Field(
+    search: str | None = Field(
+        default=None,
+        description=(
+            "可选关键词模糊搜索（自动匹配非敏感文本/编码字段，如商品名 '星海Pro无线降噪耳机'、SKU 'XH-3C-001'、订单号 'A1024'、客户名）"
+        ),
+    )
+    filters: list[FilterSpec] | dict[str, Any] = Field(
         default_factory=list,
-        description="过滤条件列表，每项包含 field, op, value",
+        description=(
+            "可选过滤条件：支持列表 [{\"field\": \"name\", \"op\": \"contains\", \"value\": \"星海Pro\"}] "
+            "或键值简写 {\"order_id\": \"A1024\"} / {\"sku\": \"XH-3C-001\"}"
+        ),
     )
     aggregate: AggregateSpec | None = Field(
         default=None,
@@ -252,37 +291,55 @@ class DataQueryTool:
 
         schema = DATA_TYPES[entity]
         fields_spec: dict[str, dict[str, Any]] = schema["fields"]
-        valid_fields = {"id", *fields_spec.keys()}
+        aliases = _ENTITY_FIELD_ALIASES.get(entity, {})
+        extra_safe = _ENTITY_EXTRA_SAFE_FIELDS.get(entity, frozenset())
+        valid_fields = {"id", *fields_spec.keys(), *extra_safe}
         sensitive = sensitive_fields_for(entity)
         queryable_fields = sorted(valid_fields - sensitive)
 
-        def _check_field(fname: str, context: str) -> str | None:
-            if fname in sensitive:
-                return (
-                    f"{context}不允许使用敏感字段 {fname!r}（已禁止对脱敏/PII 字段做过滤、分组、排序或聚合）。"
+        def _resolve_field(raw_name: str, context: str) -> tuple[str | None, str | None]:
+            fname = aliases.get(raw_name, raw_name)
+            if fname in sensitive or raw_name in sensitive:
+                return None, (
+                    f"{context}不允许使用敏感字段 {raw_name!r}（已禁止对脱敏/PII 字段做过滤、分组、排序或聚合）。"
                     f"可用字段：{', '.join(queryable_fields)}。"
                 )
             if fname not in valid_fields:
-                return (
-                    f"{context}包含未知字段 {fname!r}。"
+                return None, (
+                    f"{context}包含未知字段 {raw_name!r}。"
                     f"实体 {entity} 可用字段：{', '.join(queryable_fields)}。"
                 )
-            return None
+            return fname, None
 
-        raw_filters = plan.get("filters") or []
-        if not isinstance(raw_filters, list):
-            return None, "filters 必须是条件列表，例如 [{\"field\": \"status\", \"op\": \"eq\", \"value\": \"待发货\"}]。"
+        raw_search = plan.get("search")
+        search_val = str(raw_search).strip() if raw_search is not None else ""
+        search_clean = search_val or None
+
+        raw_filters = plan.get("filters")
+        if raw_filters is None:
+            raw_filters_list: list[Any] = []
+        elif isinstance(raw_filters, dict):
+            raw_filters_list = []
+            for key, val in raw_filters.items():
+                if isinstance(val, dict) and "op" in val and "value" in val:
+                    raw_filters_list.append({"field": key, "op": val["op"], "value": val["value"]})
+                else:
+                    raw_filters_list.append({"field": key, "op": "eq", "value": val})
+        elif isinstance(raw_filters, list):
+            raw_filters_list = raw_filters
+        else:
+            return None, "filters 必须是条件列表或键值对象，例如 [{\"field\": \"status\", \"op\": \"eq\", \"value\": \"待发货\"}] 或 {\"order_id\": \"A1024\"}。"
 
         normalized_filters: list[dict[str, Any]] = []
-        for idx, flt in enumerate(raw_filters):
+        for idx, flt in enumerate(raw_filters_list):
             if not isinstance(flt, dict):
                 return None, f"filters[{idx}] 必须是包含 field/op/value 的对象。"
-            fname = str(flt.get("field") or "").strip()
+            raw_fname = str(flt.get("field") or "").strip()
             op = str(flt.get("op") or "").strip()
-            if not fname:
+            if not raw_fname:
                 return None, f"filters[{idx}] 缺少 field。"
-            err = _check_field(fname, f"filters[{idx}]")
-            if err:
+            fname, err = _resolve_field(raw_fname, f"filters[{idx}]")
+            if err or fname is None:
                 return None, err
             if op not in ALLOWED_OPS:
                 return None, (
@@ -293,9 +350,9 @@ class DataQueryTool:
                 return None, f"filters[{idx}] 缺少 value。"
             val = flt["value"]
             if op == "field_lt":
-                other_field = str(val or "").strip()
-                err2 = _check_field(other_field, f"filters[{idx}].value (field_lt 目标字段)")
-                if err2:
+                raw_other = str(val or "").strip()
+                other_field, err2 = _resolve_field(raw_other, f"filters[{idx}].value (field_lt 目标字段)")
+                if err2 or other_field is None:
                     return None, err2
                 val = other_field
             normalized_filters.append({"field": fname, "op": op, "value": val})
@@ -315,14 +372,14 @@ class DataQueryTool:
                 agg_field = str(agg_field).strip() or None
             if fn == "count":
                 if agg_field and agg_field != "*":
-                    err = _check_field(agg_field, "aggregate.field")
+                    agg_field, err = _resolve_field(agg_field, "aggregate.field")
                     if err:
                         return None, err
             else:
                 if not agg_field or agg_field == "*":
                     return None, f"聚合函数 {fn} 必须指定具体的数值字段。"
-                err = _check_field(agg_field, "aggregate.field")
-                if err:
+                agg_field, err = _resolve_field(agg_field, "aggregate.field")
+                if err or agg_field is None:
                     return None, err
                 if fn in {"sum", "avg"}:
                     ftype = fields_spec.get(agg_field, {}).get("type")
@@ -334,7 +391,7 @@ class DataQueryTool:
         if group_by is not None:
             group_by = str(group_by).strip() or None
             if group_by:
-                err = _check_field(group_by, "group_by")
+                group_by, err = _resolve_field(group_by, "group_by")
                 if err:
                     return None, err
 
@@ -343,10 +400,10 @@ class DataQueryTool:
         if raw_sort is not None:
             if not isinstance(raw_sort, dict):
                 return None, "sort 必须是对象 {field, order}。"
-            s_field = str(raw_sort.get("field") or "").strip()
+            raw_s_field = str(raw_sort.get("field") or "").strip()
             s_order = str(raw_sort.get("order") or "desc").strip().lower()
-            err = _check_field(s_field, "sort.field")
-            if err:
+            s_field, err = _resolve_field(raw_s_field, "sort.field")
+            if err or s_field is None:
                 return None, err
             if s_order not in ALLOWED_SORT_ORDERS:
                 return None, "sort.order 必须为 asc 或 desc。"
@@ -361,6 +418,7 @@ class DataQueryTool:
 
         return {
             "entity": entity,
+            "search": search_clean,
             "filters": normalized_filters,
             "aggregate": normalized_agg,
             "group_by": group_by,
@@ -409,10 +467,29 @@ class DataQueryTool:
             for row in all_rows
         ]
 
+        sensitive_set = set(masked) | {"cost_price"}
+        search_term = clean_plan.get("search")
+
+        def _matches_search(row: dict[str, Any], term: str) -> bool:
+            needle = term.lower()
+            haystack = [
+                str(val).lower()
+                for key, val in row.items()
+                if key not in sensitive_set and val is not None and str(val).strip()
+            ]
+            if any(needle in item for item in haystack):
+                return True
+            tokens = [tok for tok in needle.split() if tok]
+            if len(tokens) > 1:
+                combined = " ".join(haystack)
+                return all(tok in combined for tok in tokens)
+            return False
+
         matched = [
             row
             for row in cleaned_rows
             if all(_match_filter(row, flt) for flt in clean_plan["filters"])
+            and (not search_term or _matches_search(row, search_term))
         ]
         total_matched = len(matched)
 
@@ -658,18 +735,24 @@ class DataQueryTool:
 
         async def _run_query(
             entity: str,
-            filters: list[dict[str, Any]] | list[FilterSpec] | None = None,
+            search: str | None = None,
+            filters: list[dict[str, Any]] | list[FilterSpec] | dict[str, Any] | None = None,
             aggregate: dict[str, Any] | AggregateSpec | None = None,
             group_by: str | None = None,
             sort: dict[str, Any] | SortSpec | None = None,
             limit: int = DEFAULT_LIMIT,
         ) -> str:
-            plan: dict[str, Any] = {
-                "entity": entity,
-                "filters": [
+            if isinstance(filters, dict):
+                raw_filters: Any = filters
+            else:
+                raw_filters = [
                     f.model_dump() if isinstance(f, BaseModel) else f
                     for f in (filters or [])
-                ],
+                ]
+            plan: dict[str, Any] = {
+                "entity": entity,
+                "search": search,
+                "filters": raw_filters,
                 "aggregate": (
                     aggregate.model_dump()
                     if isinstance(aggregate, BaseModel)
@@ -744,8 +827,11 @@ class DataQueryTool:
             return "\n".join(lines)
 
         description = (
-            "结构化查询当前租户的业务数据（禁止 SQL，仅支持白名单实体与字段过滤、聚合、分组与排序），"
-            "返回带 [D编号] 的脱敏证据。"
+            "结构化查询当前租户的 9 类业务台账数据（products 商品、customers 客户、orders 订单、"
+            "inventory 库存、shipments 物流、after_sales 售后单、promotions 促销、reviews 评价、"
+            "service_tickets 服务工单）。禁止 SQL；支持关键词 search（如商品名/SKU/订单号/客户名）"
+            "以及白名单字段 filters（列表或键值对象）、aggregate、group_by、sort，返回带 [D编号] 的脱敏证据。"
+            "查询商品价格、库存、订单、客户、物流、售后、促销、评价、工单时必须优先调用此工具。"
             f"当前角色可读实体：{', '.join(allowed) or '无'}。"
         )
         return StructuredTool.from_function(

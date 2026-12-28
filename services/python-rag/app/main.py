@@ -1,7 +1,9 @@
 import asyncio
+import inspect
 import json
 import re
 import sys
+from typing import Any
 from uuid import uuid4
 from uuid import UUID
 from pathlib import Path
@@ -23,7 +25,7 @@ def _sanitize_filename(raw: str | None) -> str:
 
 import httpx
 import uvicorn
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import Response, StreamingResponse
 
 # Support both `python main.py` from this folder and `uvicorn app.main:app`
@@ -48,7 +50,8 @@ if __package__ in (None, ""):
     from app.workflow import ReportWorkflow
     from app.knowledge_base_catalog import KnowledgeBaseCatalog, KnowledgeBaseInUse, KnowledgeBaseNotFound
     from app.model_catalog import ModelCatalog
-    from app.routers.platform import router as platform_router
+    from app.platform.data_query import DataQueryTool
+    from app.routers.platform import get_platform_runtime, router as platform_router
 else:
     from .graph import run_query
     from .document_processor import DocumentProcessor
@@ -68,7 +71,8 @@ else:
     from .workflow import ReportWorkflow
     from .knowledge_base_catalog import KnowledgeBaseCatalog, KnowledgeBaseInUse, KnowledgeBaseNotFound
     from .model_catalog import ModelCatalog
-    from .routers.platform import router as platform_router
+    from .platform.data_query import DataQueryTool
+    from .routers.platform import get_platform_runtime, router as platform_router
 
 app = FastAPI(title="Local RAG AI service", version="0.1.0")
 app.include_router(platform_router)
@@ -102,6 +106,82 @@ def _granted_knowledge_bases(owner_id: UUID, requested: list[str]) -> list[str]:
     return [str(item) for item in knowledge_base_catalog.ensure_owned(owner_id, requested)]
 
 
+def _filter_supported_kwargs(fn: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Pass only kwargs accepted by ``fn`` (keeps legacy monkeypatched test stubs compatible)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return kwargs
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return kwargs
+    return {key: value for key, value in kwargs.items() if key in params}
+
+
+def _resolve_chat_platform_bindings(
+    user: AuthenticatedUser,
+    x_tenant_id: str | None,
+    agent_id: str | None,
+) -> dict[str, Any]:
+    """Resolve active tenant context, selected agent profile, and platform services for chat."""
+    requested_tenant = x_tenant_id.strip() if x_tenant_id and x_tenant_id.strip() else None
+    requested_agent = agent_id.strip() if agent_id and agent_id.strip() else None
+    explicit_request = requested_tenant is not None or requested_agent is not None
+
+    try:
+        runtime = get_platform_runtime()
+        tenant_context = runtime.tenant_catalog.resolve_context(user, requested_tenant)
+    except HTTPException:
+        if explicit_request:
+            raise
+        return {}
+    except Exception:
+        if explicit_request:
+            raise HTTPException(503, "平台租户服务当前不可用")
+        return {}
+
+    tenant_id_str = str(tenant_context.tenant_id)
+    try:
+        profiles = runtime.agent_service.list_profiles(tenant_id_str)
+        if not profiles:
+            profiles = runtime.agent_service.ensure_defaults(tenant_id_str)
+    except Exception:
+        if explicit_request:
+            raise HTTPException(503, "智能体配置服务当前不可用")
+        return {}
+
+    agent_profile = None
+    if requested_agent is not None:
+        agent_profile = runtime.agent_service.get_profile(tenant_id_str, requested_agent)
+        if agent_profile is None or agent_profile.status != "active":
+            raise HTTPException(404, "指定的智能体不存在或不属于当前租户")
+    else:
+        active_profiles = [profile for profile in profiles if profile.status == "active"]
+        agent_profile = next((profile for profile in active_profiles if profile.is_default), None)
+        if agent_profile is None and active_profiles:
+            agent_profile = active_profiles[0]
+
+    if agent_profile is not None:
+        resolved_mode = runtime.agent_modes.get(agent_profile.id)
+        if resolved_mode is None:
+            caps = {
+                str(cap).strip().lower()
+                for cap in agent_profile.enabled_capabilities
+                if str(cap).strip()
+            }
+            resolved_mode = "pipeline" if (caps and caps <= {"rag"}) else "agentic"
+        agent_profile = agent_profile.model_copy(update={"mode": resolved_mode})
+
+    data_query_tool = runtime.data_query or DataQueryTool(runtime.business_service)
+    return {
+        "tenant_context": tenant_context,
+        "agent_profile": agent_profile,
+        "data_query_tool": data_query_tool,
+        "approval_service": runtime.approval_service,
+        "connector_service": runtime.connector_service,
+        "memory_service": runtime.memory_service,
+    }
+
+
 def _display_name(relative_path: str | None, fallback: str) -> str:
     """Readable name for a folder upload, with traversal segments removed."""
     if not relative_path:
@@ -132,7 +212,11 @@ async def health():
 
 
 @app.post("/rag/query", response_model=QueryResponse)
-async def query(payload: QueryRequest, user: AuthenticatedUser = Depends(require_user)):
+async def query(
+    payload: QueryRequest,
+    user: AuthenticatedUser = Depends(require_user),
+    x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
+):
     question = payload.question.strip()
     if not question:
         raise HTTPException(400, "问题不能为空")
@@ -156,13 +240,27 @@ async def query(payload: QueryRequest, user: AuthenticatedUser = Depends(require
         )
     if missing_document:
         raise HTTPException(404, "Document not found")
-    query_kwargs = {"thinking": payload.thinking} if payload.thinking is not None else {}
+    platform_bindings = _resolve_chat_platform_bindings(user, x_tenant_id, payload.agent_id)
+    explicit_platform = bool(
+        (x_tenant_id and x_tenant_id.strip()) or (payload.agent_id and payload.agent_id.strip())
+    )
+    effective_mode = payload.mode
+    if (
+        effective_mode is None
+        and not explicit_platform
+        and (settings.rag_default_mode or "").strip().lower() == "pipeline"
+    ):
+        effective_mode = "pipeline"
+    query_kwargs: dict[str, Any] = dict(platform_bindings)
+    if payload.thinking is not None:
+        query_kwargs["thinking"] = payload.thinking
+    query_kwargs = _filter_supported_kwargs(run_query, query_kwargs)
     return await run_query(
         question,
         user.id,
         payload.document_ids,
         payload.strategy,
-        mode=payload.mode,
+        mode=effective_mode,
         knowledge_base_ids=knowledge_base_ids,
         **query_kwargs,
     )
@@ -643,6 +741,7 @@ async def send_message(
     conversation_id: UUID,
     payload: SendMessageRequest,
     user: AuthenticatedUser = Depends(require_user),
+    x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
 ):
     before = chat_catalog.get_conversation(conversation_id, user.id)
     if not before:
@@ -650,6 +749,10 @@ async def send_message(
     question = payload.question.strip()
     if not question:
         raise HTTPException(400, "问题不能为空")
+    platform_bindings = _resolve_chat_platform_bindings(user, x_tenant_id, payload.agent_id)
+    explicit_platform = bool(
+        (x_tenant_id and x_tenant_id.strip()) or (payload.agent_id and payload.agent_id.strip())
+    )
     should_generate_title = before.title == "新聊天"
     context = ChatContextBuilder(max_chars=max(1000, settings.context_max_chars // 5)).build(
         before.summary,
@@ -661,7 +764,12 @@ async def send_message(
     if not started:
         raise HTTPException(404, "Conversation not found")
     conversation, user_message, pending_assistant = started
-    query_kwargs = {"thinking": payload.thinking} if payload.thinking is not None else {}
+    query_kwargs: dict[str, Any] = dict(platform_bindings)
+    if payload.thinking is not None:
+        query_kwargs["thinking"] = payload.thinking
+    if not explicit_platform and (settings.rag_default_mode or "").strip().lower() == "pipeline":
+        query_kwargs["mode"] = "pipeline"
+    query_kwargs = _filter_supported_kwargs(run_query, query_kwargs)
     try:
         result = await run_query(
             payload.question.strip(),
@@ -787,6 +895,8 @@ def _stream_conversation_turn(
     pending_assistant,
     should_generate_title: bool,
     thinking: bool | None = None,
+    platform_bindings: dict[str, Any] | None = None,
+    explicit_platform: bool = False,
 ) -> StreamingResponse:
     context = ChatContextBuilder(max_chars=max(1000, settings.context_max_chars // 5)).build(
         before.summary,
@@ -810,7 +920,12 @@ def _stream_conversation_turn(
         async def run_turn() -> None:
             nonlocal conversation
             try:
-                query_kwargs = {"thinking": thinking} if thinking is not None else {}
+                query_kwargs: dict[str, Any] = dict(platform_bindings or {})
+                if thinking is not None:
+                    query_kwargs["thinking"] = thinking
+                if not explicit_platform and (settings.rag_default_mode or "").strip().lower() == "pipeline":
+                    query_kwargs["mode"] = "pipeline"
+                query_kwargs = _filter_supported_kwargs(run_query, query_kwargs)
                 result = await run_query(
                     question,
                     user.id,
@@ -934,6 +1049,7 @@ async def stream_message(
     conversation_id: UUID,
     payload: SendMessageRequest,
     user: AuthenticatedUser = Depends(require_user),
+    x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
 ):
     before = chat_catalog.get_conversation(conversation_id, user.id)
     if not before:
@@ -941,6 +1057,10 @@ async def stream_message(
     question = payload.question.strip()
     if not question:
         raise HTTPException(400, "问题不能为空")
+    platform_bindings = _resolve_chat_platform_bindings(user, x_tenant_id, payload.agent_id)
+    explicit_platform = bool(
+        (x_tenant_id and x_tenant_id.strip()) or (payload.agent_id and payload.agent_id.strip())
+    )
     should_generate_title = before.title == "新聊天"
     started = chat_catalog.start_turn(conversation_id, user.id, question)
     if not started:
@@ -956,6 +1076,8 @@ async def stream_message(
         pending_assistant=pending_assistant,
         should_generate_title=should_generate_title,
         thinking=payload.thinking,
+        platform_bindings=platform_bindings,
+        explicit_platform=explicit_platform,
     )
 
 
@@ -965,7 +1087,13 @@ async def regenerate_message(
     message_id: UUID,
     payload: RegenerateMessageRequest | None = None,
     user: AuthenticatedUser = Depends(require_user),
+    x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
 ):
+    agent_id = payload.agent_id if payload is not None else None
+    platform_bindings = _resolve_chat_platform_bindings(user, x_tenant_id, agent_id)
+    explicit_platform = bool(
+        (x_tenant_id and x_tenant_id.strip()) or (agent_id and agent_id.strip())
+    )
     try:
         prepared = chat_catalog.prepare_regenerate(conversation_id, message_id, user.id)
     except ValueError as exc:
@@ -988,6 +1116,8 @@ async def regenerate_message(
         pending_assistant=pending_assistant,
         should_generate_title=should_generate_title,
         thinking=payload.thinking if payload is not None else None,
+        platform_bindings=platform_bindings,
+        explicit_platform=explicit_platform,
     )
 
 

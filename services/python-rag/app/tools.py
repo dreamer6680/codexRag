@@ -199,6 +199,21 @@ def _profile_attr(profile: Any, name: str, default: Any = None) -> Any:
     return getattr(profile, name, default)
 
 
+_RAG_GROUP_ALIASES: frozenset[str] = frozenset({"rag", "knowledge_search"})
+_RAG_TOOL_ALIASES: frozenset[str] = frozenset({"rag", "knowledge_search", SEARCH_TOOL_NAME})
+_BIZ_QUERY_TOOL_ALIASES: frozenset[str] = frozenset(
+    {"biz_query", "business_query", "query_business_data", "data_query"}
+)
+_WORKFLOW_GROUP_ALIASES: frozenset[str] = frozenset(
+    {"workflow", "workflow_action", "approval", "hitl"}
+)
+_WORKFLOW_TOOL_ALIASES: frozenset[str] = _WORKFLOW_GROUP_ALIASES | {CREATE_TICKET_TOOL_NAME}
+_CONNECTOR_TOOL_ALIASES: frozenset[str] = frozenset(
+    {"connector", "external_connector", "connectors", "mcp"}
+)
+_MEMORY_TOOL_ALIASES: frozenset[str] = frozenset({"memory", "memory_recall"})
+
+
 def _resolve_profile_allowlist(agent_profile: Any | None) -> set[str] | None:
     if agent_profile is None:
         return None
@@ -747,19 +762,15 @@ class ToolRegistry:
             allow_connectors = True
             explicit_tokens: set[str] = set()
         else:
-            allow_knowledge_group = bool(tokens & {"knowledge_search", "rag"})
-            allow_search_knowledge = allow_knowledge_group or (SEARCH_TOOL_NAME in tokens)
+            allow_knowledge_group = bool(tokens & _RAG_GROUP_ALIASES)
+            allow_search_knowledge = bool(tokens & _RAG_TOOL_ALIASES)
             allow_list_documents = allow_knowledge_group or (LIST_DOCUMENTS_TOOL_NAME in tokens)
             allow_read_context = allow_knowledge_group or (READ_CONTEXT_TOOL_NAME in tokens)
-            allow_business_query = bool(
-                tokens & {"business_query", "biz_query", "query_business_data"}
-            )
-            allow_workflow_group = bool(tokens & {"workflow_action", "workflow", "hitl"})
-            allow_create_ticket = allow_workflow_group or (CREATE_TICKET_TOOL_NAME in tokens)
+            allow_business_query = bool(tokens & _BIZ_QUERY_TOOL_ALIASES)
+            allow_workflow_group = bool(tokens & _WORKFLOW_GROUP_ALIASES)
+            allow_create_ticket = bool(tokens & _WORKFLOW_TOOL_ALIASES)
             allow_write_report = allow_workflow_group or ("write_report" in tokens)
-            allow_connectors = bool(
-                tokens & {"external_connector", "connector", "connectors", "mcp"}
-            )
+            allow_connectors = bool(tokens & _CONNECTOR_TOOL_ALIASES)
             explicit_tokens = tokens
 
         pool = evidence_pool if evidence_pool is not None else EvidencePool()
