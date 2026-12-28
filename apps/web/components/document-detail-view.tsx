@@ -62,7 +62,7 @@ export function DocumentDetailView({
   }
 
   const selectedChunk = detail.chunks[selectedPosition];
-  const isPdf = detail.content_type?.toLowerCase().includes("pdf") ?? false;
+  const isPdf = detail.content_type?.split(";")[0].trim().toLowerCase() === "application/pdf";
   const pageHash = selectedChunk?.page ? `#page=${selectedChunk.page}` : "";
   const sourceUrl = detail.original_url ? `${detail.original_url}${pageHash}` : "";
   const sourceType = detail.pdf_type ? pdfTypeLabel(detail.pdf_type) : fileType(detail.document_name);

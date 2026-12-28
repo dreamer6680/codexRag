@@ -13,13 +13,16 @@ describe("authenticated RAG gateway", () => {
   });
 
   it("overwrites client authorization with the verified session token", async () => {
-    const fetcher = vi.fn(async () => new Response("{}", { status: 200 }));
+    const fetcher = vi.fn(async (_input: string | URL | Request, _init?: RequestInit) =>
+      new Response("{}", { status: 200 }),
+    );
     const gateway = createRagGateway(async () => "verified-token", fetcher, "http://rag");
 
     await gateway("/rag/documents", { headers: { authorization: "forged-token", "x-test": "kept" } });
 
-    const [, init] = fetcher.mock.calls[0];
-    const headers = new Headers(init.headers);
+    const call = fetcher.mock.calls[0];
+    expect(call).toBeDefined();
+    const headers = new Headers(call[1]?.headers);
     expect(headers.get("authorization")).toBe("Bearer verified-token");
     expect(headers.get("x-test")).toBe("kept");
   });
@@ -39,4 +42,20 @@ describe("authenticated RAG gateway", () => {
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
   });
 
+  it("supports per-request timeoutMs overrides and disabling timeout with 0", async () => {
+    const fetcher = vi.fn(async (_input: string | URL | Request, _init?: RequestInit) =>
+      new Response("{}", { status: 200 }),
+    );
+    const gateway = createRagGateway(async () => "verified-token", fetcher, "http://rag");
+
+    await gateway("/rag/stream", { timeoutMs: 0 });
+    const streamInit = fetcher.mock.calls[0]?.[1];
+    expect(streamInit?.signal).toBeUndefined();
+    expect("timeoutMs" in (streamInit ?? {})).toBe(false);
+
+    await gateway("/rag/upload", { timeoutMs: 900_000 });
+    const uploadInit = fetcher.mock.calls[1]?.[1];
+    expect(uploadInit?.signal).toBeInstanceOf(AbortSignal);
+    expect("timeoutMs" in (uploadInit ?? {})).toBe(false);
+  });
 });

@@ -31,6 +31,19 @@ describe("DocumentMarkdown", () => {
     expect(html).not.toContain("javascript:");
   });
 
+  it("rejects backslash and control-character protocol-relative link bypasses", () => {
+    const html = renderToStaticMarkup(
+      <DocumentMarkdown
+        markdown={"[A](/\\evil.com) · [B](/\t/evil.com) · [C](/docs/ok)"}
+      />,
+    );
+
+    expect(html).toContain("A");
+    expect(html).toContain("B");
+    expect(html).not.toContain("evil.com");
+    expect(html).toContain('href="/docs/ok"');
+  });
+
   it("keeps soft line breaks inside one paragraph", () => {
     const html = renderToStaticMarkup(<DocumentMarkdown markdown={"第一行\n第二行"} />);
 
@@ -47,5 +60,31 @@ describe("DocumentMarkdown", () => {
 
     expect(html).toContain("&lt;img");
     expect(html).not.toContain("<img");
+  });
+
+  it("supports h5/h6 headings and merges consecutive blockquotes", () => {
+    const html = renderToStaticMarkup(
+      <DocumentMarkdown markdown={"##### 五级\n\n###### 六级\n\n> 第一行\n> 第二行"} />,
+    );
+
+    expect(html).toContain("<h5");
+    expect(html).toContain("<h6");
+    expect(html.match(/<blockquote/g)).toHaveLength(1);
+    expect(html).toContain("第一行");
+    expect(html).toContain("第二行");
+    expect(html).toContain("<br/>");
+    expect(html).not.toContain("amber-");
+  });
+
+  it("preserves escaped pipes and pipes inside inline code in table rows", () => {
+    const html = renderToStaticMarkup(
+      <DocumentMarkdown
+        markdown={"| 表达式 | 说明 |\n| --- | --- |\n| `a | b` | x \\| y |"}
+      />,
+    );
+
+    expect(html).toContain(">a | b</code>");
+    expect(html).toContain("x | y");
+    expect(html.match(/<td/g)).toHaveLength(2);
   });
 });

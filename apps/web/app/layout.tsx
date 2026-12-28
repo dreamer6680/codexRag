@@ -20,8 +20,17 @@ export const metadata = {
 
 export default function Layout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="zh-CN" className={`${plexSans.variable} ${plexMono.variable}`}>
-      <body className="font-sans antialiased bg-[var(--ground)] text-[var(--text)]">{children}</body>
+    <html
+      lang="zh-CN"
+      suppressHydrationWarning
+      className={`${plexSans.variable} ${plexMono.variable}`}
+    >
+      <body
+        suppressHydrationWarning
+        className="font-sans antialiased bg-[var(--ground)] text-[var(--text)]"
+      >
+        {children}
+      </body>
     </html>
   );
 }

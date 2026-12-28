@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ActiveModelsCard } from "@/components/models/active-models-card";
 import {
   ChannelEditorCard,
@@ -34,16 +34,22 @@ export function ModelsView({ onNotice }: { onNotice: (message: string | null) =>
   const [channels, setChannels] = useState<ModelChannel[]>([]);
   const [models, setModels] = useState<CatalogModel[]>([]);
   const [settings, setSettings] = useState<ModelSettings | null>(null);
+  const [savedSettings, setSavedSettings] = useState<ModelSettings | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [savingSettings, setSavingSettings] = useState(false);
   const [editingChannelId, setEditingChannelId] = useState<string | null>(null);
   const [channelProbes, setChannelProbes] = useState<Record<string, ChannelProbeState>>({});
   const [modelProbes, setModelProbes] = useState<Record<string, ChannelProbeState>>({});
   const [busy, setBusy] = useState(false);
+  const settingsSeqRef = useRef(0);
 
   const editingChannel = editingChannelId
     ? channels.find(channel => channel.id === editingChannelId) ?? null
     : null;
 
   async function load() {
+    setLoadError(null);
     const [channelPayload, modelPayload, settingsPayload] = await Promise.all([
       jsonRequest<{ channels: ModelChannel[] }>("/api/model-channels"),
       jsonRequest<{ models: CatalogModel[] }>("/api/models"),
@@ -52,11 +58,30 @@ export function ModelsView({ onNotice }: { onNotice: (message: string | null) =>
     setChannels(channelPayload.channels || []);
     setModels(modelPayload.models || []);
     setSettings(settingsPayload);
+    setSavedSettings(settingsPayload);
   }
 
   useEffect(() => {
-    void load().catch(error => onNotice(error instanceof Error ? error.message : "无法加载模型配置"));
+    setLoading(true);
+    void load()
+      .catch(error => {
+        const message = error instanceof Error ? error.message : "无法加载模型配置";
+        setLoadError(message);
+        onNotice(message);
+      })
+      .finally(() => setLoading(false));
   }, []);
+
+  function retryLoad() {
+    setLoading(true);
+    void load()
+      .catch(error => {
+        const message = error instanceof Error ? error.message : "无法加载模型配置";
+        setLoadError(message);
+        onNotice(message);
+      })
+      .finally(() => setLoading(false));
+  }
 
   async function act(task: () => Promise<unknown>, done?: string): Promise<boolean> {
     setBusy(true);
@@ -79,7 +104,6 @@ export function ModelsView({ onNotice }: { onNotice: (message: string | null) =>
     fallbackError: string,
     request: () => Promise<ChannelDiscoveryResult>,
   ): Promise<ChannelProbeState> {
-    setBusy(true);
     try {
       const probe = toProbeState(await request());
       onNotice(formatProbeNotice(label, probe));
@@ -94,8 +118,6 @@ export function ModelsView({ onNotice }: { onNotice: (message: string | null) =>
       };
       onNotice(formatProbeNotice(label, probe));
       return probe;
-    } finally {
-      setBusy(false);
     }
   }
 
@@ -189,28 +211,178 @@ export function ModelsView({ onNotice }: { onNotice: (message: string | null) =>
   }
 
   function deleteChannel(channel: ModelChannel) {
-    void act(async () => {
-      await jsonRequest(`/api/model-channels/${channel.id}`, { method: "DELETE" });
-      if (editingChannelId === channel.id) setEditingChannelId(null);
-      setChannelProbes(({ [channel.id]: _, ...rest }) => rest);
-    });
+    setBusy(true);
+    void (async () => {
+      try {
+        await jsonRequest(`/api/model-channels/${channel.id}`, { method: "DELETE" });
+        const removedModelIds = new Set(
+          models.filter(model => model.channel_id === channel.id).map(model => model.id),
+        );
+        setChannels(current => current.filter(item => item.id !== channel.id));
+        setModels(current => current.filter(model => model.channel_id !== channel.id));
+        if (editingChannelId === channel.id) setEditingChannelId(null);
+        setChannelProbes(({ [channel.id]: _, ...rest }) => rest);
+        if (removedModelIds.size > 0) {
+          setModelProbes(current =>
+            Object.fromEntries(Object.entries(current).filter(([id]) => !removedModelIds.has(id))),
+          );
+          const touchesSettings =
+            settings &&
+            [
+              settings.chat_model_id,
+              settings.fallback_chat_model_id,
+              settings.embedding_model_id,
+              settings.rerank_model_id,
+            ].some(id => id && removedModelIds.has(id));
+          if (touchesSettings) {
+            const refreshed = await jsonRequest<ModelSettings>("/api/model-settings");
+            setSettings(refreshed);
+            setSavedSettings(refreshed);
+          }
+        }
+        onNotice(`已删除渠道「${channel.name}」`);
+      } catch (error) {
+        onNotice(error instanceof Error ? error.message : "删除渠道失败");
+      } finally {
+        setBusy(false);
+      }
+    })();
   }
 
-  function saveModelSettings() {
+  function toggleChannelEnabled(channel: ModelChannel) {
+    setBusy(true);
+    void (async () => {
+      try {
+        const nextEnabled = !channel.enabled;
+        await jsonRequest(`/api/model-channels/${channel.id}`, jsonInit("PATCH", { enabled: nextEnabled }));
+        setChannels(current =>
+          current.map(item => (item.id === channel.id ? { ...item, enabled: nextEnabled } : item)),
+        );
+        setModels(current =>
+          current.map(model =>
+            model.channel_id === channel.id ? { ...model, channel_enabled: nextEnabled } : model,
+          ),
+        );
+      } catch (error) {
+        onNotice(error instanceof Error ? error.message : "更新渠道状态失败");
+      } finally {
+        setBusy(false);
+      }
+    })();
+  }
+
+  function toggleModelCapability(model: CatalogModel, capability: ModelCapability, enabled: boolean) {
+    const nextCaps = {
+      chat: model.chat,
+      embedding: model.embedding,
+      rerank: model.rerank,
+      [capability]: enabled,
+    };
+    if (!nextCaps.chat && !nextCaps.embedding && !nextCaps.rerank) {
+      onNotice("模型至少需要保留一项用途");
+      return;
+    }
+    setBusy(true);
+    void (async () => {
+      try {
+        await jsonRequest(`/api/models/${model.id}`, jsonInit("PATCH", { [capability]: enabled }));
+        setModels(current =>
+          current.map(item => (item.id === model.id ? { ...item, [capability]: enabled } : item)),
+        );
+      } catch (error) {
+        onNotice(error instanceof Error ? error.message : "更新模型用途失败");
+      } finally {
+        setBusy(false);
+      }
+    })();
+  }
+
+  function deleteModel(model: CatalogModel) {
+    setBusy(true);
+    void (async () => {
+      try {
+        await jsonRequest(`/api/models/${model.id}`, { method: "DELETE" });
+        setModels(current => current.filter(item => item.id !== model.id));
+        setModelProbes(({ [model.id]: _, ...rest }) => rest);
+        const touchesSettings =
+          settings &&
+          [
+            settings.chat_model_id,
+            settings.fallback_chat_model_id,
+            settings.embedding_model_id,
+            settings.rerank_model_id,
+          ].includes(model.id);
+        if (touchesSettings) {
+          const refreshed = await jsonRequest<ModelSettings>("/api/model-settings");
+          setSettings(refreshed);
+          setSavedSettings(refreshed);
+        }
+        onNotice(`已删除模型「${model.display_name || model.model_id}」`);
+      } catch (error) {
+        onNotice(error instanceof Error ? error.message : "删除模型失败");
+      } finally {
+        setBusy(false);
+      }
+    })();
+  }
+
+  function persistModelSettings(next: ModelSettings, doneMessage = "模型选择已保存") {
+    const seq = settingsSeqRef.current + 1;
+    settingsSeqRef.current = seq;
+    const previousSaved = savedSettings;
+    setSettings(next);
+    setSavingSettings(true);
+    void (async () => {
+      try {
+        const saved = await jsonRequest<ModelSettings>(
+          "/api/model-settings",
+          jsonInit("PATCH", {
+            chat_model_id: next.chat_model_id,
+            fallback_chat_model_id: next.fallback_chat_model_id,
+            embedding_model_id: next.embedding_model_id,
+            rerank_model_id: next.rerank_model_id,
+          }),
+        );
+        if (settingsSeqRef.current !== seq) return;
+        setSettings(saved);
+        setSavedSettings(saved);
+        onNotice(doneMessage);
+      } catch (error) {
+        if (settingsSeqRef.current !== seq) return;
+        setSettings(previousSaved);
+        onNotice(error instanceof Error ? error.message : "保存模型选择失败");
+      } finally {
+        if (settingsSeqRef.current === seq) {
+          setSavingSettings(false);
+        }
+      }
+    })();
+  }
+
+  function updateModelSettings(patch: Partial<ModelSettings>) {
     if (!settings) return;
-    void act(
-      () =>
-        jsonRequest("/api/model-settings", jsonInit("PATCH", {
-          chat_model_id: settings.chat_model_id,
-          fallback_chat_model_id: settings.fallback_chat_model_id,
-          embedding_model_id: settings.embedding_model_id,
-          rerank_model_id: settings.rerank_model_id,
-        })),
-      "模型选择已保存",
-    );
+    persistModelSettings({ ...settings, ...patch }, "模型选择已自动保存");
   }
 
   if (!settings) {
+    if (!loading && loadError) {
+      return (
+        <div
+          role="alert"
+          className="rounded-xl border border-[#f0cfd1] bg-[#fdf2f2] px-6 py-10 text-center text-sm text-[#c4363c]"
+        >
+          <p>无法加载模型配置：{loadError}</p>
+          <Button
+            type="button"
+            variant="outline"
+            className="mt-4 h-8 rounded-lg border-[#e5b3b6] bg-white px-4 text-xs text-[#c4363c] hover:bg-[#fff7f7]"
+            onClick={retryLoad}
+          >
+            重试
+          </Button>
+        </div>
+      );
+    }
     return <div className="py-16 text-center text-sm text-[#5b6e6a]">正在加载模型配置…</div>;
   }
 
@@ -243,9 +415,9 @@ export function ModelsView({ onNotice }: { onNotice: (message: string | null) =>
       <ActiveModelsCard
         settings={settings}
         models={models}
-        busy={busy}
-        onChange={patch => setSettings(current => (current ? { ...current, ...patch } : current))}
-        onSave={saveModelSettings}
+        busy={busy || savingSettings}
+        saving={savingSettings}
+        onChange={updateModelSettings}
       />
 
       <ChannelListCard
@@ -256,11 +428,7 @@ export function ModelsView({ onNotice }: { onNotice: (message: string | null) =>
         onProbe={channel => void probeSavedChannel(channel)}
         onSync={syncChannel}
         onEdit={channel => setEditingChannelId(channel.id)}
-        onToggleEnabled={channel =>
-          void act(() =>
-            jsonRequest(`/api/model-channels/${channel.id}`, jsonInit("PATCH", { enabled: !channel.enabled })),
-          )
-        }
+        onToggleEnabled={toggleChannelEnabled}
         onDelete={deleteChannel}
         onAddDiscoveredModel={addDiscoveredModel}
         onDismissProbe={channelId =>
@@ -282,16 +450,9 @@ export function ModelsView({ onNotice }: { onNotice: (message: string | null) =>
         models={models}
         modelProbes={modelProbes}
         busy={busy}
-        onToggleCapability={(model, capability: ModelCapability, enabled) =>
-          void act(() => jsonRequest(`/api/models/${model.id}`, jsonInit("PATCH", { [capability]: enabled })))
-        }
+        onToggleCapability={toggleModelCapability}
         onTestModel={model => void testCatalogModel(model)}
-        onDeleteModel={model =>
-          void act(async () => {
-            await jsonRequest(`/api/models/${model.id}`, { method: "DELETE" });
-            setModelProbes(({ [model.id]: _, ...rest }) => rest);
-          })
-        }
+        onDeleteModel={deleteModel}
         onCreateModel={(payload: ModelFormState) =>
           act(
             () => jsonRequest("/api/models", jsonInit("POST", payload)),

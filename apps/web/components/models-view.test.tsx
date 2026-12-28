@@ -288,7 +288,7 @@ describe("ModelsView", () => {
     act(() => root.unmount());
   });
 
-  it("enables saving active model selection immediately when selecting a model in env mode", async () => {
+  it("auto-saves active model selection in env mode and shows 已自动保存 status", async () => {
     const fetchMock = mockApi("env", (url, init) => {
       if (url === "/api/model-settings" && init?.method === "PATCH") {
         return new Response(
@@ -314,8 +314,8 @@ describe("ModelsView", () => {
       root.render(<ModelsView onNotice={() => undefined} />);
     });
 
-    const saveButton = findButton(container, "保存选择");
-    expect(saveButton.disabled).toBe(true);
+    expect(Array.from(container.querySelectorAll("button")).find(b => b.textContent?.trim() === "保存选择")).toBeUndefined();
+    expect(container.querySelector('[role="status"]')?.textContent).toBe("已自动保存");
 
     const chatTrigger = container.querySelector('button[role="combobox"][aria-label="问答模型"]') as HTMLButtonElement;
     await act(async () => {
@@ -330,12 +330,6 @@ describe("ModelsView", () => {
       option.click();
     });
 
-    expect(saveButton.disabled).toBe(false);
-
-    await act(async () => {
-      saveButton.click();
-    });
-
     const patchSettingsCall = fetchMock.mock.calls.find(
       ([url, init]) => url === "/api/model-settings" && init?.method === "PATCH",
     );
@@ -346,6 +340,7 @@ describe("ModelsView", () => {
       embedding_model_id: null,
       rerank_model_id: null,
     });
+    expect(container.querySelector('[role="status"]')?.textContent).toBe("已自动保存");
     act(() => root.unmount());
   });
 
@@ -460,6 +455,123 @@ describe("ModelsView", () => {
     });
     expect(container.textContent).toContain("已连通 · 112 ms");
     expect(container.textContent).toContain("deepseek-chat");
+    act(() => root.unmount());
+  });
+
+  it("shows an error state with retry button when initial load fails", async () => {
+    let shouldFail = true;
+    mockApi("database", () => {
+      if (shouldFail) {
+        return new Response(JSON.stringify({ detail: "后端不可达" }), { status: 503 });
+      }
+      return null;
+    });
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<ModelsView onNotice={() => undefined} />);
+    });
+
+    const alert = container.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain("后端不可达");
+
+    shouldFail = false;
+    await act(async () => {
+      findButton(container, "重试").click();
+    });
+
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.textContent).toContain("数据库配置生效中");
+    act(() => root.unmount());
+  });
+
+  it("requires inline confirmation before deleting a channel and masks API key input", async () => {
+    const fetchMock = mockApi("database", (url, init) => {
+      if (url === "/api/model-channels/ch-1" && init?.method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      return null;
+    });
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<ModelsView onNotice={() => undefined} />);
+    });
+
+    const apiKeyInput = container.querySelector<HTMLInputElement>('input[aria-label="API 密钥"]');
+    expect(apiKeyInput?.type).toBe("password");
+    expect(apiKeyInput?.autocomplete).toBe("new-password");
+
+    const channelTbody = container.querySelectorAll("tbody")[0];
+    await act(async () => {
+      findButton(channelTbody, "删除").click();
+    });
+    expect(
+      fetchMock.mock.calls.filter(([url, init]) => url === "/api/model-channels/ch-1" && init?.method === "DELETE"),
+    ).toHaveLength(0);
+
+    await act(async () => {
+      findButton(channelTbody, "确认删除").click();
+    });
+    expect(
+      fetchMock.mock.calls.filter(([url, init]) => url === "/api/model-channels/ch-1" && init?.method === "DELETE"),
+    ).toHaveLength(1);
+    act(() => root.unmount());
+  });
+
+  it("clears api_key on origin change and omits channel_id when testing a changed origin", async () => {
+    const fetchMock = mockApi("database", (url, init) => {
+      if (url === "/api/model-channels/test" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            reachable: true,
+            latency_ms: 10,
+            endpoint: "https://localhost:11434/api/tags",
+            models: [],
+            detail: "ok",
+          }),
+          { status: 200 },
+        );
+      }
+      return null;
+    });
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(<ModelsView onNotice={() => undefined} />);
+    });
+
+    const tableBody = container.querySelector("tbody")!;
+    await act(async () => {
+      findButton(tableBody, "编辑").click();
+    });
+
+    const channelForm = container.querySelectorAll("form")[0];
+    const urlInput = channelForm.querySelector('input[aria-label="接口地址"]') as HTMLInputElement;
+    const keyInput = channelForm.querySelector('input[aria-label="API 密钥"]') as HTMLInputElement;
+
+    await act(async () => {
+      setNativeInputValue(keyInput, "secret-token");
+    });
+    expect(keyInput.value).toBe("secret-token");
+
+    // Scheme change alone (same host) must clear key and omit channel_id on test
+    await act(async () => {
+      setNativeInputValue(urlInput, "https://localhost:11434");
+    });
+    expect(keyInput.value).toBe("");
+
+    await act(async () => {
+      findButton(channelForm, "测试连通性").click();
+    });
+
+    const testCall = fetchMock.mock.calls.find(([url]) => url === "/api/model-channels/test");
+    expect(JSON.parse(String(testCall?.[1]?.body))).toEqual({
+      provider: "ollama",
+      base_url: "https://localhost:11434",
+      api_key: "",
+      channel_id: null,
+    });
     act(() => root.unmount());
   });
 });

@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, type FormEvent, useState } from "react";
+import { Fragment, type FormEvent, useEffect, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -76,11 +76,24 @@ export function ModelCatalogCard({
   onCreateModel,
 }: ModelCatalogCardProps) {
   const [form, setForm] = useState<ModelFormState>(INITIAL_MODEL_FORM);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const cancelDeleteRef = useRef<HTMLButtonElement | null>(null);
   const selectedChannelId = resolveSelectedChannelId(form.channel_id, channels);
+  const hasAnyFormCapability = form.chat || form.embedding || form.rerank;
+
+  useEffect(() => {
+    if (confirmDeleteId) cancelDeleteRef.current?.focus();
+  }, [confirmDeleteId]);
+
+  useEffect(() => {
+    if (form.channel_id !== selectedChannelId) {
+      setForm(current => ({ ...current, channel_id: selectedChannelId }));
+    }
+  }, [form.channel_id, selectedChannelId]);
 
   async function handleSubmit(event: FormEvent) {
     event.preventDefault();
-    if (!selectedChannelId || !form.model_id.trim()) return;
+    if (!selectedChannelId || !form.model_id.trim() || !hasAnyFormCapability) return;
     const created = await onCreateModel({ ...form, channel_id: selectedChannelId });
     if (created) {
       setForm({ ...INITIAL_MODEL_FORM, channel_id: selectedChannelId });
@@ -132,25 +145,31 @@ export function ModelCatalogCard({
                         <div className="flex flex-wrap gap-2">
                           {CAPABILITIES.map(({ key, label }) => {
                             const active = model[key];
+                            const enabledCount = [model.chat, model.embedding, model.rerank].filter(
+                              Boolean,
+                            ).length;
+                            const isLastEnabled = active && enabledCount <= 1;
                             return (
                               <label
                                 key={key}
+                                title={isLastEnabled ? "至少保留一项用途" : undefined}
                                 className={cn(
                                   "inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors",
                                   active
                                     ? "border-[#b9ddd4] bg-[#e6f4f1] font-medium text-[#135c53]"
                                     : "border-[#e2ece9] bg-white text-[#60736f] hover:border-[#c7dcd6] hover:text-[#162422]",
-                                  busy && "cursor-not-allowed opacity-60",
+                                  (busy || isLastEnabled) && "cursor-not-allowed opacity-60",
                                 )}
                               >
                                 <input
                                   type="checkbox"
                                   className="h-3.5 w-3.5 accent-[#187a6e]"
                                   checked={active}
-                                  disabled={busy}
-                                  onChange={event =>
-                                    onToggleCapability(model, key, event.target.checked)
-                                  }
+                                  disabled={busy || isLastEnabled}
+                                  onChange={event => {
+                                    if (!event.target.checked && isLastEnabled) return;
+                                    onToggleCapability(model, key, event.target.checked);
+                                  }}
                                 />
                                 {label}
                               </label>
@@ -159,24 +178,55 @@ export function ModelCatalogCard({
                         </div>
                       </td>
                       <td className="px-4 py-3.5 text-right">
-                        <div className="flex justify-end gap-0.5">
-                          <Button
-                            variant="ghost"
-                            className="h-7 rounded-md px-2 text-xs font-normal text-[#465b57] hover:bg-[#edf5f2] hover:text-[#162422]"
-                            disabled={busy || probe?.status === "testing"}
-                            onClick={() => onTestModel(model)}
+                        {confirmDeleteId === model.id ? (
+                          <div
+                            className="inline-flex items-center justify-end gap-1.5"
+                            onKeyDown={event => {
+                              if (event.key === "Escape") setConfirmDeleteId(null);
+                            }}
                           >
-                            测试
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            className="h-7 rounded-md px-2 text-xs font-normal text-[#5b6e6a] hover:bg-[#fdf1f1] hover:text-[#b42c33]"
-                            disabled={busy}
-                            onClick={() => onDeleteModel(model)}
-                          >
-                            删除
-                          </Button>
-                        </div>
+                            <span className="text-xs font-medium text-[#b42c33]">确认删除？</span>
+                            <Button
+                              variant="ghost"
+                              className="h-7 rounded-md bg-[#c4363c] px-2 text-xs font-medium text-white hover:bg-[#a92a30] hover:text-white"
+                              disabled={busy}
+                              onClick={() => {
+                                setConfirmDeleteId(null);
+                                onDeleteModel(model);
+                              }}
+                            >
+                              确认删除
+                            </Button>
+                            <Button
+                              ref={cancelDeleteRef}
+                              variant="ghost"
+                              className="h-7 rounded-md px-2 text-xs font-normal text-[#465b57] hover:bg-[#edf5f2] hover:text-[#162422]"
+                              disabled={busy}
+                              onClick={() => setConfirmDeleteId(null)}
+                            >
+                              取消
+                            </Button>
+                          </div>
+                        ) : (
+                          <div className="flex justify-end gap-0.5">
+                            <Button
+                              variant="ghost"
+                              className="h-7 rounded-md px-2 text-xs font-normal text-[#465b57] hover:bg-[#edf5f2] hover:text-[#162422]"
+                              disabled={busy || probe?.status === "testing"}
+                              onClick={() => onTestModel(model)}
+                            >
+                              测试
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              className="h-7 rounded-md px-2 text-xs font-normal text-[#5b6e6a] hover:bg-[#fdf1f1] hover:text-[#b42c33]"
+                              disabled={busy}
+                              onClick={() => setConfirmDeleteId(model.id)}
+                            >
+                              删除
+                            </Button>
+                          </div>
+                        )}
                       </td>
                     </tr>
 
@@ -218,7 +268,7 @@ export function ModelCatalogCard({
         >
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-[1.1fr,1.4fr,1.1fr,auto]">
             <Select
-              value={selectedChannelId || undefined}
+              value={selectedChannelId}
               disabled={!channels.length}
               onValueChange={next => setForm(current => ({ ...current, channel_id: next }))}
             >
@@ -235,12 +285,14 @@ export function ModelCatalogCard({
             </Select>
             <Input
               value={form.model_id}
+              aria-label="模型 ID"
               onChange={event => setForm(current => ({ ...current, model_id: event.target.value }))}
               placeholder="模型 ID，例如 qwen3:4b、bge-m3 或 deepseek-chat"
               className={cn(FIELD_CLASS, "font-mono text-xs")}
             />
             <Input
               value={form.display_name}
+              aria-label="显示名"
               onChange={event =>
                 setForm(current => ({ ...current, display_name: event.target.value }))
               }
@@ -250,7 +302,7 @@ export function ModelCatalogCard({
             <Button
               type="submit"
               className="h-9 rounded-lg bg-[#187a6e] px-4 text-sm font-medium text-white hover:bg-[#13665c] focus-visible:ring-[#187a6e]/30"
-              disabled={busy || !selectedChannelId || !form.model_id.trim()}
+              disabled={busy || !selectedChannelId || !form.model_id.trim() || !hasAnyFormCapability}
             >
               添加模型
             </Button>
@@ -288,6 +340,9 @@ export function ModelCatalogCard({
               />
               同时作为重排模型
             </label>
+            {!hasAnyFormCapability && (
+              <span className="text-[#b42c33]">请至少选择一项模型用途</span>
+            )}
           </div>
         </form>
       </div>

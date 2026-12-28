@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -62,14 +62,29 @@ export function TraceDrawer({
   message: ChatMessage | null;
   onClose: () => void;
 }) {
+  const isOpen = Boolean(message);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+
   useEffect(() => {
-    if (!message) return;
+    if (!isOpen) return;
+    const previousFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    closeButtonRef.current?.focus();
+
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") onCloseRef.current();
     };
     window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [message, onClose]);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      document.body.style.overflow = previousOverflow;
+      previousFocus?.focus();
+    };
+  }, [isOpen]);
 
   if (!message) return null;
 
@@ -116,6 +131,7 @@ export function TraceDrawer({
           </div>
 
           <button
+            ref={closeButtonRef}
             type="button"
             onClick={onClose}
             aria-label="关闭执行过程详情"
@@ -200,7 +216,9 @@ export function TraceDrawer({
                       <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#e4f0ec]">
                         <div
                           className="h-full rounded-full bg-[#187a6e]"
-                          style={{ width: `${Math.min(100, Math.max(item.percent, 2))}%` }}
+                          style={{
+                            width: `${item.percent > 0 ? Math.min(100, Math.max(item.percent, 2)) : 0}%`,
+                          }}
                         />
                       </div>
                     </li>

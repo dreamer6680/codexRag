@@ -9,18 +9,18 @@ export function evidenceBanner(confidence: ConfidenceLevel, count: number): Evid
   if (count <= 0 || confidence === "none") return null;
   if (confidence === "high") {
     return {
-      className: "border-emerald-500 bg-emerald-50 text-emerald-800",
+      className: "border-[#c6e3dc] bg-[#edf7f4] text-[#14554d]",
       label: `检索到 ${count} 条高相关证据`,
     };
   }
   if (confidence === "medium") {
     return {
-      className: "border-blue-500 bg-blue-50 text-blue-800",
+      className: "border-[#b9dcd4] bg-[#e6f4f1] text-[#187a6e]",
       label: `检索到 ${count} 条中等相关证据，请结合原文核验`,
     };
   }
   return {
-    className: "border-amber-500 bg-amber-50 text-amber-800",
+    className: "border-[#edd9bd] bg-[#fdf7ef] text-[#9a5b13]",
     label: `检索到 ${count} 条相关性较弱的证据，请结合原文核验`,
   };
 }

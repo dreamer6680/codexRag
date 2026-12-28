@@ -50,6 +50,23 @@ type ChannelEditorCardProps = {
 const FIELD_CLASS =
   "h-9 rounded-lg border-[#d7e5e0] bg-white text-sm text-[#162422] placeholder:text-[#8fa39f] focus-visible:border-[#187a6e] focus-visible:ring-[#187a6e]/20";
 
+function urlOriginChanged(prevUrl: string, nextUrl: string): boolean {
+  const prevTrimmed = prevUrl.trim();
+  const nextTrimmed = nextUrl.trim();
+  if (prevTrimmed === nextTrimmed) return false;
+  if (!prevTrimmed || !nextTrimmed) return true;
+  try {
+    const prevOrigin = new URL(prevTrimmed).origin;
+    const nextOrigin = new URL(nextTrimmed).origin;
+    if (prevOrigin === "null" || nextOrigin === "null") {
+      return prevTrimmed !== nextTrimmed;
+    }
+    return prevOrigin !== nextOrigin;
+  } catch {
+    return true;
+  }
+}
+
 function initialFormFor(channel: ModelChannel | null): ChannelFormState {
   if (!channel) return INITIAL_CHANNEL_FORM;
   return {
@@ -69,7 +86,16 @@ export function ChannelEditorCard({
   onSave,
 }: ChannelEditorCardProps) {
   const [form, setForm] = useState<ChannelFormState>(() => initialFormFor(editingChannel));
-  const [selectedPresetId, setSelectedPresetId] = useState<ChannelPreset["id"]>("ollama");
+  const [selectedPresetId, setSelectedPresetId] = useState<ChannelPreset["id"]>(() => {
+    if (!editingChannel) return "ollama";
+    return (
+      CHANNEL_PRESETS.find(
+        preset =>
+          preset.provider === editingChannel.provider &&
+          preset.base_url === editingChannel.base_url,
+      )?.id ?? "custom"
+    );
+  });
   const [draftProbe, setDraftProbe] = useState<ChannelProbeState>(IDLE_PROBE);
 
   function updateForm(patch: Partial<ChannelFormState>) {
@@ -79,13 +105,17 @@ export function ChannelEditorCard({
 
   function applyPreset(preset: ChannelPreset) {
     setSelectedPresetId(preset.id);
-    setForm(current => ({
-      name: editingChannel ? current.name || preset.name : preset.name,
-      provider: preset.provider,
-      base_url: preset.base_url,
-      api_key: editingChannel ? current.api_key : "",
-      test_model_id: "",
-    }));
+    setForm(current => {
+      const originChanged = urlOriginChanged(current.base_url, preset.base_url);
+      const providerChanged = current.provider !== preset.provider;
+      return {
+        name: editingChannel ? current.name || preset.name : preset.name,
+        provider: preset.provider,
+        base_url: preset.base_url,
+        api_key: originChanged || providerChanged ? "" : current.api_key,
+        test_model_id: "",
+      };
+    });
     setDraftProbe(IDLE_PROBE);
   }
 
@@ -93,11 +123,15 @@ export function ChannelEditorCard({
     const baseUrl = form.base_url.trim();
     if (!baseUrl) return;
     const testModelId = form.test_model_id?.trim() || "";
+    const canReuseChannelKey =
+      editingChannel !== null &&
+      form.provider === editingChannel.provider &&
+      !urlOriginChanged(editingChannel.base_url, baseUrl);
     const payload: ChannelTestPayload = {
       provider: form.provider,
       base_url: baseUrl,
       api_key: form.api_key,
-      channel_id: editingChannel?.id ?? null,
+      channel_id: canReuseChannelKey ? editingChannel.id : null,
       ...(testModelId ? { model_id: testModelId } : {}),
     };
     setDraftProbe({ status: "testing" });
@@ -158,6 +192,7 @@ export function ChannelEditorCard({
                   <button
                     key={preset.id}
                     type="button"
+                    aria-pressed={active}
                     disabled={busy}
                     onClick={() => applyPreset(preset)}
                     className={cn(
@@ -177,17 +212,26 @@ export function ChannelEditorCard({
 
         {editingChannel && (
           <div className="flex flex-wrap items-center gap-1.5">
-            {CHANNEL_PRESETS.map(preset => (
-              <button
-                key={preset.id}
-                type="button"
-                disabled={busy}
-                onClick={() => applyPreset(preset)}
-                className="rounded-full border border-[#d7e5e0] bg-white px-2.5 py-1 text-xs text-[#526662] transition-colors hover:border-[#b7d6cc] hover:text-[#162422] disabled:pointer-events-none disabled:opacity-50"
-              >
-                {preset.label}
-              </button>
-            ))}
+            {CHANNEL_PRESETS.map(preset => {
+              const active = selectedPresetId === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  aria-pressed={active}
+                  disabled={busy}
+                  onClick={() => applyPreset(preset)}
+                  className={cn(
+                    "rounded-full border px-2.5 py-1 text-xs transition-colors disabled:pointer-events-none disabled:opacity-50",
+                    active
+                      ? "border-[#187a6e] bg-[#e6f4f1] font-medium text-[#135c53]"
+                      : "border-[#d7e5e0] bg-white text-[#526662] hover:border-[#b7d6cc] hover:text-[#162422]",
+                  )}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
           </div>
         )}
       </div>
@@ -196,6 +240,7 @@ export function ChannelEditorCard({
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <Input
             value={form.name}
+            aria-label="渠道名称"
             onChange={event => updateForm({ name: event.target.value })}
             placeholder="渠道名称"
             maxLength={80}
@@ -205,13 +250,18 @@ export function ChannelEditorCard({
             value={form.provider}
             onValueChange={next => {
               const provider = next as ChannelProvider;
+              setSelectedPresetId(provider === "ollama" ? "ollama" : "openai");
+              const nextBaseUrl = editingChannel
+                ? form.base_url
+                : provider === "ollama"
+                  ? "http://localhost:11434"
+                  : "https://api.openai.com/v1";
+              const shouldClearKey =
+                provider !== form.provider || urlOriginChanged(form.base_url, nextBaseUrl);
               updateForm({
                 provider,
-                base_url: editingChannel
-                  ? form.base_url
-                  : provider === "ollama"
-                    ? "http://localhost:11434"
-                    : "https://api.openai.com/v1",
+                base_url: nextBaseUrl,
+                api_key: shouldClearKey ? "" : form.api_key,
               });
             }}
           >
@@ -225,12 +275,23 @@ export function ChannelEditorCard({
           </Select>
           <Input
             value={form.base_url}
-            onChange={event => updateForm({ base_url: event.target.value })}
+            aria-label="接口地址"
+            onChange={event => {
+              const nextBaseUrl = event.target.value;
+              const originChanged = urlOriginChanged(form.base_url, nextBaseUrl);
+              updateForm({
+                base_url: nextBaseUrl,
+                ...(originChanged ? { api_key: "" } : {}),
+              });
+            }}
             placeholder="http://localhost:11434 或 https://…/v1"
             className={cn(FIELD_CLASS, "font-mono text-xs")}
           />
           <Input
+            type="password"
+            autoComplete="new-password"
             value={form.api_key}
+            aria-label="API 密钥"
             onChange={event => updateForm({ api_key: event.target.value })}
             placeholder={apiKeyPlaceholder}
             className={cn(FIELD_CLASS, "font-mono text-xs")}

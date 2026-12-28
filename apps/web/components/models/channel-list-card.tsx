@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -66,6 +66,13 @@ export function ChannelListCard({
   onAddDiscoveredModel,
   onDismissProbe,
 }: ChannelListCardProps) {
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const cancelDeleteRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (confirmDeleteId) cancelDeleteRef.current?.focus();
+  }, [confirmDeleteId]);
+
   return (
     <section className="space-y-3">
       <div className="flex items-center justify-between gap-3">
@@ -124,48 +131,79 @@ export function ChannelListCard({
                         {channel.api_key || "—"}
                       </td>
                       <td className="px-4 py-3.5 text-right">
-                        <div className="flex justify-end gap-0.5">
-                          <Button
-                            variant="ghost"
-                            className={ACTION_BTN_CLASS}
-                            disabled={busy}
-                            onClick={() => onProbe(channel)}
+                        {confirmDeleteId === channel.id ? (
+                          <div
+                            className="inline-flex items-center justify-end gap-1.5"
+                            onKeyDown={event => {
+                              if (event.key === "Escape") setConfirmDeleteId(null);
+                            }}
                           >
-                            测试连通性
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            className={ACTION_BTN_CLASS}
-                            disabled={busy}
-                            onClick={() => onSync(channel)}
-                          >
-                            同步模型
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            className={ACTION_BTN_CLASS}
-                            disabled={busy}
-                            onClick={() => onEdit(channel)}
-                          >
-                            编辑
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            className={ACTION_BTN_CLASS}
-                            disabled={busy}
-                            onClick={() => onToggleEnabled(channel)}
-                          >
-                            {channel.enabled ? "停用" : "启用"}
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            className="h-7 rounded-md px-2 text-xs font-normal text-[#5b6e6a] hover:bg-[#fdf1f1] hover:text-[#b42c33]"
-                            disabled={busy}
-                            onClick={() => onDelete(channel)}
-                          >
-                            删除
-                          </Button>
-                        </div>
+                            <span className="text-xs font-medium text-[#b42c33]">确认删除？</span>
+                            <Button
+                              variant="ghost"
+                              className="h-7 rounded-md bg-[#c4363c] px-2 text-xs font-medium text-white hover:bg-[#a92a30] hover:text-white"
+                              disabled={busy}
+                              onClick={() => {
+                                setConfirmDeleteId(null);
+                                onDelete(channel);
+                              }}
+                            >
+                              确认删除
+                            </Button>
+                            <Button
+                              ref={cancelDeleteRef}
+                              variant="ghost"
+                              className={ACTION_BTN_CLASS}
+                              disabled={busy}
+                              onClick={() => setConfirmDeleteId(null)}
+                            >
+                              取消
+                            </Button>
+                          </div>
+                        ) : (
+                          <div className="flex justify-end gap-0.5">
+                            <Button
+                              variant="ghost"
+                              className={ACTION_BTN_CLASS}
+                              disabled={busy || probe?.status === "testing"}
+                              onClick={() => onProbe(channel)}
+                            >
+                              测试连通性
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              className={ACTION_BTN_CLASS}
+                              disabled={busy}
+                              onClick={() => onSync(channel)}
+                            >
+                              同步模型
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              className={ACTION_BTN_CLASS}
+                              disabled={busy}
+                              onClick={() => onEdit(channel)}
+                            >
+                              编辑
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              className={ACTION_BTN_CLASS}
+                              disabled={busy}
+                              onClick={() => onToggleEnabled(channel)}
+                            >
+                              {channel.enabled ? "停用" : "启用"}
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              className="h-7 rounded-md px-2 text-xs font-normal text-[#5b6e6a] hover:bg-[#fdf1f1] hover:text-[#b42c33]"
+                              disabled={busy}
+                              onClick={() => setConfirmDeleteId(channel.id)}
+                            >
+                              删除
+                            </Button>
+                          </div>
+                        )}
                       </td>
                     </tr>
 

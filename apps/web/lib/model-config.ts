@@ -21,6 +21,7 @@ export type CatalogModel = {
   embedding: boolean;
   rerank: boolean;
   enabled: boolean;
+  channel_enabled?: boolean;
   priority: number;
 };
 

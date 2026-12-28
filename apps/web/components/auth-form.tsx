@@ -14,34 +14,50 @@ export function AuthForm() {
   const state = mode === "sign-in" ? signInState : signUpState;
   const pending = mode === "sign-in" ? signInPending : signUpPending;
 
+  const isSignIn = mode === "sign-in";
+
   return (
     <div>
-      <div className="mb-6 grid grid-cols-2 rounded-xl bg-[#f2f7f5] p-1 text-sm">
+      <h1 className="text-[22px] font-semibold tracking-tight text-[var(--text)]">
+        {isSignIn ? "欢迎回到知见" : "创建知见账号"}
+      </h1>
+      <p className="mt-1.5 text-sm leading-6 text-[var(--muted)]">
+        {isSignIn ? "登录你的私人知识库，随时查阅资料与对话。" : "注册后即可构建你的私人知识库。"}
+      </p>
+      <div
+        role="tablist"
+        aria-label="登录或注册"
+        className="mt-6 mb-6 grid grid-cols-2 rounded-xl bg-[var(--ground)] p-1 text-sm"
+      >
         <button
           type="button"
+          role="tab"
+          aria-selected={isSignIn}
           onClick={() => setMode("sign-in")}
           className={`rounded-lg border px-3 py-1.5 transition-colors ${
-            mode === "sign-in"
-              ? "border-[#dfeae6] bg-white font-medium text-[#162422]"
-              : "border-transparent text-[#5b6e6a] hover:text-[#162422]"
+            isSignIn
+              ? "border-[var(--border)] bg-[var(--surface)] font-medium text-[var(--text)]"
+              : "border-transparent text-[var(--muted)] hover:text-[var(--text)]"
           }`}
         >
           登录
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={!isSignIn}
           onClick={() => setMode("sign-up")}
           className={`rounded-lg border px-3 py-1.5 transition-colors ${
-            mode === "sign-up"
-              ? "border-[#dfeae6] bg-white font-medium text-[#162422]"
-              : "border-transparent text-[#5b6e6a] hover:text-[#162422]"
+            !isSignIn
+              ? "border-[var(--border)] bg-[var(--surface)] font-medium text-[var(--text)]"
+              : "border-transparent text-[var(--muted)] hover:text-[var(--text)]"
           }`}
         >
           注册
         </button>
       </div>
-      <form action={mode === "sign-in" ? signInAction : signUpAction} className="space-y-4">
-        <label className="block text-sm font-medium text-[#162422]">
+      <form action={isSignIn ? signInAction : signUpAction} className="space-y-4">
+        <label className="block text-sm font-medium text-[var(--text)]">
           邮箱
           <Input
             name="email"
@@ -52,12 +68,12 @@ export function AuthForm() {
             placeholder="输入你的邮箱"
           />
         </label>
-        <label className="block text-sm font-medium text-[#162422]">
+        <label className="block text-sm font-medium text-[var(--text)]">
           密码
           <Input
             name="password"
             type="password"
-            autoComplete={mode === "sign-in" ? "current-password" : "new-password"}
+            autoComplete={isSignIn ? "current-password" : "new-password"}
             minLength={6}
             required
             className="mt-1.5 h-10"
@@ -67,7 +83,7 @@ export function AuthForm() {
         {state.error && (
           <p
             role="alert"
-            className="rounded-lg border border-[#f0cfd1] bg-[#fdf2f2] px-3 py-2 text-sm text-[#c4363c]"
+            className="rounded-lg border border-[#f0cfd1] bg-[#fdf2f2] px-3 py-2 text-sm text-[var(--negative)]"
           >
             {state.error}
           </p>
@@ -78,7 +94,7 @@ export function AuthForm() {
           </p>
         )}
         <Button className="h-10 w-full" disabled={pending}>
-          {pending ? "处理中…" : mode === "sign-in" ? "进入知识库" : "创建账户"}
+          {pending ? "处理中…" : isSignIn ? "进入知识库" : "创建账户"}
         </Button>
       </form>
     </div>

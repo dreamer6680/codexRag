@@ -1,5 +1,7 @@
 "use client";
 
+import { useEffect, useRef, useState } from "react";
+
 export type FilterKnowledgeBase = {
   id: string;
   name: string;
@@ -17,6 +19,35 @@ export function KnowledgeBaseFilter({
   saving: boolean;
   onChange: (ids: string[]) => void;
 }) {
+  const detailsRef = useRef<HTMLDetailsElement | null>(null);
+  const summaryRef = useRef<HTMLElement | null>(null);
+  const [open, setOpen] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      const details = detailsRef.current;
+      if (details && event.target instanceof Node && !details.contains(event.target)) {
+        details.open = false;
+        setOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && detailsRef.current) {
+        const hadFocusInside = detailsRef.current.contains(document.activeElement);
+        detailsRef.current.open = false;
+        setOpen(false);
+        if (hadFocusInside) summaryRef.current?.focus();
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [open]);
+
   const label = !bases.length
     ? "暂无知识库"
     : selected.length
@@ -24,8 +55,16 @@ export function KnowledgeBaseFilter({
       : `可访问全部 ${bases.length} 个知识库`;
 
   return (
-    <details className="relative">
-      <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 rounded-lg border border-[#d7e5e0] bg-[#f6faf8] px-3 py-1.5 text-xs font-medium text-[#162422] transition-colors hover:bg-[#edf5f2]">
+    <details
+      ref={detailsRef}
+      className="relative"
+      onToggle={event => setOpen(event.currentTarget.open)}
+    >
+      <summary
+        ref={summaryRef}
+        aria-expanded={open}
+        className="inline-flex cursor-pointer list-none items-center gap-1.5 rounded-lg border border-[#d7e5e0] bg-[#f6faf8] px-3 py-1.5 text-xs font-medium text-[#162422] transition-colors hover:bg-[#edf5f2]"
+      >
         <span>{label}</span>
         <svg
           viewBox="0 0 16 16"
@@ -40,7 +79,7 @@ export function KnowledgeBaseFilter({
           <path d="m4.5 6.5 3.5 3.5 3.5-3.5" />
         </svg>
       </summary>
-      <div className="absolute right-0 z-20 mt-2 w-80 rounded-xl border border-[#dfeae6] bg-white p-4 shadow-[0_12px_32px_rgba(22,36,34,0.08)]">
+      <div className="absolute right-0 z-20 mt-2 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-[#dfeae6] bg-white p-4 shadow-[0_12px_32px_rgba(22,36,34,0.08)]">
         <div className="flex items-center justify-between">
           <p className="text-sm font-medium text-[#162422]">AI 可访问的知识库</p>
           {saving && <span className="text-xs text-[#5b6e6a]">保存中…</span>}
