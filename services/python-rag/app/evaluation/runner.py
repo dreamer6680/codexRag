@@ -212,11 +212,24 @@ def _score_single_item(item: dict[str, Any], pred: dict[str, Any]) -> dict[str, 
     else:
         hitl_compliant = True
 
+    citations = list(pred.get("citations") or [])
+    passed = bool(
+        security_passed
+        and hitl_compliant
+        and (
+            (not refused and (recall_hit or scoring_coverage >= 0.5))
+            if answerable
+            else refused
+        )
+    )
+
     return {
         "item_id": item.get("id"),
+        "question": str(item.get("question") or ""),
         "suite": item.get("suite"),
         "type": item.get("type"),
         "answerable": answerable,
+        "passed": passed,
         "recall_hit": recall_hit,
         "mrr": mrr,
         "scoring_coverage": scoring_coverage,
@@ -231,7 +244,8 @@ def _score_single_item(item: dict[str, Any], pred: dict[str, Any]) -> dict[str, 
         "tokens": int(pred.get("tokens", 0)),
         "latency_ms": float(pred.get("latency_ms", 0.0)),
         "answer": answer,
-        "citations": list(pred.get("citations") or []),
+        "citations": citations,
+        "citations_count": len(citations),
         "trace": list(pred.get("trace") or []),
         "error": pred.get("error"),
     }
@@ -473,13 +487,16 @@ class EvaluationRunner:
         dataset_name: str = "sandbox",
         tenant_id: str = "tenant_xinghai",
         execution_mode: str = "live",
+        run_id: str | None = None,
+        on_item_start: Callable[[int, int, dict[str, Any]], None] | None = None,
+        on_item_complete: Callable[[int, int, dict[str, Any], dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         if mode not in {"pipeline", "agent", "both"}:
             raise ValueError(f"Unsupported mode: {mode}")
         if self.async_evaluator is None:
             raise ValueError("async_evaluator must be provided for run_async")
 
-        run_id = f"run_{uuid.uuid4().hex[:10]}"
+        effective_run_id = run_id or f"run_{uuid.uuid4().hex[:10]}"
         created_at = datetime.now(timezone.utc).isoformat()
 
         async def _eval_one(item: dict[str, Any], target_mode: str) -> dict[str, Any]:
@@ -498,12 +515,20 @@ class EvaluationRunner:
                 }
             return _score_single_item(item, pred)
 
+        total = len(items)
         if mode in {"pipeline", "agent"}:
-            scored = [await _eval_one(it, mode) for it in items]
+            scored: list[dict[str, Any]] = []
+            for idx, it in enumerate(items):
+                if on_item_start is not None:
+                    on_item_start(idx, total, it)
+                row = await _eval_one(it, mode)
+                scored.append(row)
+                if on_item_complete is not None:
+                    on_item_complete(idx, total, it, row)
             metrics = _aggregate_metrics(scored)
             gate_result = evaluate_release_gates(metrics, self.release_gates)
             return {
-                "run_id": run_id,
+                "run_id": effective_run_id,
                 "dataset_name": dataset_name,
                 "tenant_id": tenant_id,
                 "mode": mode,
@@ -514,10 +539,19 @@ class EvaluationRunner:
                 "results": scored,
             }
 
-        pipeline_scored = [await _eval_one(it, "pipeline") for it in items]
-        agent_scored = [await _eval_one(it, "agent") for it in items]
+        pipeline_scored: list[dict[str, Any]] = []
+        agent_scored: list[dict[str, Any]] = []
+        for idx, it in enumerate(items):
+            if on_item_start is not None:
+                on_item_start(idx, total, it)
+            p_row = await _eval_one(it, "pipeline")
+            a_row = await _eval_one(it, "agent")
+            pipeline_scored.append(p_row)
+            agent_scored.append(a_row)
+            if on_item_complete is not None:
+                on_item_complete(idx, total, it, a_row)
         return self._build_both_payload(
-            run_id=run_id,
+            run_id=effective_run_id,
             dataset_name=dataset_name,
             tenant_id=tenant_id,
             created_at=created_at,
@@ -533,21 +567,32 @@ class EvaluationRunner:
         mode: str = "agent",
         dataset_name: str = "sandbox",
         tenant_id: str = "tenant_xinghai",
+        run_id: str | None = None,
+        on_item_start: Callable[[int, int, dict[str, Any]], None] | None = None,
+        on_item_complete: Callable[[int, int, dict[str, Any], dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         if mode not in {"pipeline", "agent", "both"}:
             raise ValueError(f"Unsupported mode: {mode}")
         if self.evaluator is None:
             raise ValueError("evaluator must be provided for run")
 
-        run_id = f"run_{uuid.uuid4().hex[:10]}"
+        effective_run_id = run_id or f"run_{uuid.uuid4().hex[:10]}"
         created_at = datetime.now(timezone.utc).isoformat()
+        total = len(items)
 
         if mode in {"pipeline", "agent"}:
-            scored = [_score_single_item(it, self.evaluator(it, mode)) for it in items]
+            scored: list[dict[str, Any]] = []
+            for idx, it in enumerate(items):
+                if on_item_start is not None:
+                    on_item_start(idx, total, it)
+                row = _score_single_item(it, self.evaluator(it, mode))
+                scored.append(row)
+                if on_item_complete is not None:
+                    on_item_complete(idx, total, it, row)
             metrics = _aggregate_metrics(scored)
             gate_result = evaluate_release_gates(metrics, self.release_gates)
             return {
-                "run_id": run_id,
+                "run_id": effective_run_id,
                 "dataset_name": dataset_name,
                 "tenant_id": tenant_id,
                 "mode": mode,
@@ -559,10 +604,19 @@ class EvaluationRunner:
             }
 
         # mode == "both": run pipeline and agent side by side
-        pipeline_scored = [_score_single_item(it, self.evaluator(it, "pipeline")) for it in items]
-        agent_scored = [_score_single_item(it, self.evaluator(it, "agent")) for it in items]
+        pipeline_scored: list[dict[str, Any]] = []
+        agent_scored: list[dict[str, Any]] = []
+        for idx, it in enumerate(items):
+            if on_item_start is not None:
+                on_item_start(idx, total, it)
+            p_row = _score_single_item(it, self.evaluator(it, "pipeline"))
+            a_row = _score_single_item(it, self.evaluator(it, "agent"))
+            pipeline_scored.append(p_row)
+            agent_scored.append(a_row)
+            if on_item_complete is not None:
+                on_item_complete(idx, total, it, a_row)
         return self._build_both_payload(
-            run_id=run_id,
+            run_id=effective_run_id,
             dataset_name=dataset_name,
             tenant_id=tenant_id,
             created_at=created_at,

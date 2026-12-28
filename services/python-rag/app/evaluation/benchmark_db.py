@@ -1719,8 +1719,12 @@ class BenchmarkRunner:
         dataset_id: str | None = None,
         max_items: int | None = None,
         tenant_id: str | None = None,
+        run_id: str | None = None,
+        on_item_start: Callable[[int, int, dict[str, Any]], None] | None = None,
+        on_item_complete: Callable[[int, int, dict[str, Any], dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         """Run benchmark suite, aggregate all metrics, and persist to `self.store` if set."""
+        run_t0 = time.perf_counter()
         effective_max = max_items
         if effective_max is None:
             effective_max = 30 if mode == "retrieval_only" else 10
@@ -1737,6 +1741,7 @@ class BenchmarkRunner:
             or "tenant_xinghai"
         )
 
+        total = len(items)
         cases: list[dict[str, Any]] = []
         if mode == "retrieval_only":
             if self.retriever is not None:
@@ -1745,10 +1750,13 @@ class BenchmarkRunner:
                 from app.retrieval import MultiStrategyRetriever
 
                 retriever = MultiStrategyRetriever()
-            for item in items:
-                cases.append(
-                    await self._run_retrieval_case(retriever, item, tenant_id=eff_tenant)
-                )
+            for idx, item in enumerate(items):
+                if on_item_start is not None:
+                    on_item_start(idx, total, item)
+                case = await self._run_retrieval_case(retriever, item, tenant_id=eff_tenant)
+                cases.append(case)
+                if on_item_complete is not None:
+                    on_item_complete(idx, total, item, case)
         else:
             if self.query_fn is not None:
                 query_fn = self.query_fn
@@ -1756,22 +1764,28 @@ class BenchmarkRunner:
                 from app.graph import run_query
 
                 query_fn = run_query
-            for item in items:
-                cases.append(
-                    await self._run_query_case(
-                        query_fn,
-                        item,
-                        mode=mode,
-                        tenant_id=eff_tenant,
-                    )
+            for idx, item in enumerate(items):
+                if on_item_start is not None:
+                    on_item_start(idx, total, item)
+                case = await self._run_query_case(
+                    query_fn,
+                    item,
+                    mode=mode,
+                    tenant_id=eff_tenant,
                 )
+                cases.append(case)
+                if on_item_complete is not None:
+                    on_item_complete(idx, total, item, case)
 
+        elapsed_ms = round((time.perf_counter() - run_t0) * 1000.0, 1)
         run_record = aggregate_benchmark_cases(
             cases,
             tenant_id=eff_tenant,
             run_tag=run_tag,
             mode=mode,
             dataset_id=resolved_ds,
+            run_id=run_id,
+            elapsed_ms=elapsed_ms,
         )
 
         if self.store is not None:
@@ -1788,6 +1802,8 @@ def aggregate_benchmark_cases(
     dataset_id: str,
     git_sha: str | None = None,
     config_snapshot: dict[str, Any] | None = None,
+    run_id: str | None = None,
+    elapsed_ms: float | None = None,
 ) -> dict[str, Any]:
     """Aggregate per-case results into a `BenchmarkRunRecord` dict."""
     retrieval_times = [float(c["retrieval_ms"]) for c in cases]
@@ -1821,10 +1837,12 @@ def aggregate_benchmark_cases(
     snapshot["tokens_estimated_cases"] = sum(
         1 for c in cases if bool((c.get("metadata") or {}).get("tokens_estimated"))
     )
+    if elapsed_ms is not None:
+        snapshot["elapsed_ms"] = round(float(elapsed_ms), 1)
 
     return _normalize_run_record(
         {
-            "id": str(uuid.uuid4()),
+            "id": run_id or str(uuid.uuid4()),
             "tenant_id": tenant_id,
             "run_tag": run_tag,
             "mode": mode,

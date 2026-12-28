@@ -478,3 +478,156 @@ def test_eval_run_live_mode_scoring_max_items_and_zero_leak_gate(
     assert "pipeline_metrics" in both_body
     assert "agent_metrics" in both_body
     assert "agent_vs_pipeline" in both_body
+
+
+def test_eval_run_async_live_progress_and_item_results(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import asyncio
+    import time
+
+    seed = client.post("/api/v1/sandbox/seed")
+    assert seed.status_code == 200
+
+    async def fake_slow_query(question: str, owner_id: UUID, **kwargs):
+        await asyncio.sleep(0.02)
+        excerpt = "常规标品支持7天无理由退货，自物流签收次日零时起算满168小时。"
+        return QueryResponse(
+            status="answered",
+            answer=excerpt,
+            citations=[
+                Citation(
+                    document_id="doc-sop-v2",
+                    document_name="售后与退换货SOP_v2",
+                    version=2,
+                    section="XH-002",
+                    excerpt=excerpt,
+                    confidence=0.92,
+                )
+            ],
+            confidence="high",
+            mode=kwargs.get("mode") or "agent",
+            trace=[
+                AgentStep(
+                    round=1,
+                    kind="agent_round",
+                    usage=TokenUsage(input_tokens=80, output_tokens=40, total_tokens=120),
+                )
+            ],
+        )
+
+    monkeypatch.setattr(graph_module, "run_query", fake_slow_query)
+
+    start_res = client.post(
+        "/api/v1/eval/runs",
+        headers={"X-Tenant-Id": "tenant_xinghai"},
+        json={
+            "dataset_id": "track_a_tuning_50",
+            "mode": "agentic",
+            "execution_mode": "live",
+            "max_items": 3,
+            "split": "dev",
+            "async_run": True,
+        },
+    )
+    assert start_res.status_code == 200
+    initial = start_res.json()
+    run_id = initial["id"]
+    assert initial["status"] == "running"
+    assert initial["total_items"] == 3
+    assert initial["completed_items"] == 0
+    assert initial["progress_pct"] == 0
+    assert initial["elapsed_ms"] == 0
+    assert initial["current_item_id"] is not None
+    assert initial["current_question"]
+    assert initial["results"] == []
+
+    # Poll until completed
+    final = None
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        poll = client.get(
+            f"/api/v1/eval/runs/{run_id}",
+            headers={"X-Tenant-Id": "tenant_xinghai"},
+        )
+        assert poll.status_code == 200
+        body = poll.json()
+        assert body["status"] != "failed", f"Async eval failed: {body.get('error')}"
+        if body["status"] == "completed":
+            final = body
+            break
+        time.sleep(0.01)
+
+    assert final is not None, "Async eval run did not complete in time"
+    assert final["id"] == run_id
+    assert final["status"] == "completed"
+    assert final["total_items"] == 3
+    assert final["completed_items"] == 3
+    assert final["progress_pct"] == 100
+    assert final["current_item_id"] is None
+    assert final["current_question"] is None
+    assert final["error"] is None
+    assert final["elapsed_ms"] >= 0
+    assert "accuracy" in final and "leak_count" in final and "safety_gate_passed" in final
+    assert len(final["results"]) == 3
+    first_row = final["results"][0]
+    for field_name in (
+        "item_id",
+        "question",
+        "answerable",
+        "passed",
+        "scoring_coverage",
+        "recall_hit",
+        "refused",
+        "security_passed",
+        "leaked_terms",
+        "latency_ms",
+        "tokens",
+        "answer",
+        "citations_count",
+        "error",
+    ):
+        assert field_name in first_row
+    assert first_row["question"]
+    assert first_row["citations_count"] == 1
+
+    # Listing eval runs deduplicates completed run (no duplicate active + persisted)
+    runs_list = client.get("/api/v1/eval/runs", headers={"X-Tenant-Id": "tenant_xinghai"})
+    assert runs_list.status_code == 200
+    matching = [r for r in runs_list.json() if r["id"] == run_id]
+    assert len(matching) == 1
+    assert matching[0]["status"] == "completed"
+    assert matching[0]["progress_pct"] == 100
+
+    # Simulated async_run also works cleanly
+    sim_res = client.post(
+        "/api/v1/eval/runs",
+        headers={"X-Tenant-Id": "tenant_xinghai"},
+        json={
+            "dataset_id": "track_a_tuning_50",
+            "mode": "pipeline",
+            "execution_mode": "simulated",
+            "max_items": 4,
+            "async_run": True,
+        },
+    )
+    assert sim_res.status_code == 200
+    sim_init = sim_res.json()
+    assert sim_init["status"] == "running"
+    sim_id = sim_init["id"]
+    sim_final = None
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        poll = client.get(
+            f"/api/v1/eval/runs/{sim_id}",
+            headers={"X-Tenant-Id": "tenant_xinghai"},
+        )
+        assert poll.status_code == 200
+        if poll.json()["status"] == "completed":
+            sim_final = poll.json()
+            break
+        time.sleep(0.01)
+    assert sim_final is not None
+    assert sim_final["progress_pct"] == 100
+    assert len(sim_final["results"]) == 4

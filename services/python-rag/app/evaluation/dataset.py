@@ -472,6 +472,8 @@ class EvaluationCatalog:
             "status": str(row.get("status") or "completed"),
             "total_items": int(row.get("total_items", summary.get("total_items", 0))),
             "completed_items": int(row.get("completed_items", summary.get("completed_items", 0))),
+            "elapsed_ms": cfg.get("elapsed_ms"),
+            "error": cfg.get("error"),
             "created_at": _iso_ts(row.get("created_at")),
             "metrics": summary,
             "passed_gates": bool(cfg.get("passed_gates", summary.get("safety_gate_passed", True))),
@@ -836,6 +838,8 @@ class EvaluationCatalog:
                 "agent_id": str(raw_agent_id) if raw_agent_id else None,
                 "passed_gates": passed_gates,
                 "gate_failures": list(run.get("gate_failures") or []),
+                "elapsed_ms": run.get("elapsed_ms"),
+                "error": run.get("error"),
             }
             for opt_key in ("pipeline_metrics", "agent_metrics", "agent_vs_pipeline"):
                 if opt_key in run:
@@ -951,9 +955,117 @@ class EvaluationCatalog:
         self._results[run_id] = list(results)
         return enriched
 
+    @staticmethod
+    def _normalize_run_result_row(
+        raw: dict[str, Any],
+        *,
+        fallback_question: str = "",
+        fallback_answerable: bool = True,
+    ) -> dict[str, Any]:
+        citations = list(raw.get("citations") or [])
+        answerable = bool(raw.get("answerable", fallback_answerable))
+        refused = bool(raw.get("refused", False))
+        security_passed = bool(raw.get("security_passed", True))
+        hitl_compliant = bool(raw.get("hitl_compliant", True))
+        recall_hit = bool(raw.get("recall_hit", False))
+        scoring_coverage = float(raw.get("scoring_coverage", 0.0))
+        passed = bool(
+            raw.get(
+                "passed",
+                security_passed
+                and hitl_compliant
+                and (
+                    (not refused and (recall_hit or scoring_coverage >= 0.5))
+                    if answerable
+                    else refused
+                ),
+            )
+        )
+        return {
+            **raw,
+            "item_id": str(raw.get("item_id") or ""),
+            "question": str(raw.get("question") or fallback_question or ""),
+            "answerable": answerable,
+            "passed": passed,
+            "scoring_coverage": round(scoring_coverage, 4),
+            "recall_hit": recall_hit,
+            "refused": refused,
+            "security_passed": security_passed,
+            "leaked_terms": list(raw.get("leaked_terms") or []),
+            "latency_ms": round(float(raw.get("latency_ms", 0.0)), 2),
+            "tokens": int(raw.get("tokens", 0)),
+            "answer": str(raw.get("answer") or ""),
+            "citations": citations,
+            "citations_count": int(raw.get("citations_count", len(citations))),
+            "error": str(raw["error"]) if raw.get("error") is not None else None,
+        }
+
+    def _load_pg_run_results(
+        self,
+        conn: Any,
+        run_uuid: str,
+        dataset_uuid: str | None = None,
+    ) -> list[dict[str, Any]]:
+        rows = conn.execute(
+            """
+            SELECT rr.*, i.item_code
+            FROM eval_run_results rr
+            JOIN eval_items i ON i.id = rr.item_id
+            WHERE rr.run_id = %s
+            ORDER BY rr.created_at ASC, i.item_code ASC
+            """,
+            (run_uuid,),
+        ).fetchall()
+        item_lookup: dict[str, dict[str, Any]] = {}
+        if rows and dataset_uuid:
+            item_rows = conn.execute(
+                """
+                SELECT * FROM eval_items
+                WHERE dataset_id = %s
+                ORDER BY created_at ASC, item_code ASC
+                """,
+                (dataset_uuid,),
+            ).fetchall()
+            item_lookup = {str(it["item_code"]): it for it in item_rows}
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            scores = dict(_parse_json(r.get("scores"), {}))
+            code = str(r["item_code"])
+            it_row = item_lookup.get(code) or {}
+            fallback_question = str(r.get("question") or it_row.get("question") or "")
+            fallback_answerable = (
+                not bool(it_row.get("expected_should_refuse", False))
+                if it_row
+                else True
+            )
+            raw_res = {
+                **scores,
+                "item_id": code,
+                "answer": str(r.get("answer") or ""),
+                "citations": list(_parse_json(r.get("citations"), [])),
+                "trace": list(_parse_json(r.get("trace"), [])),
+                "passed": bool(r.get("passed", False)),
+                "refused": bool(r.get("refused", False)),
+                "latency_ms": float(r.get("latency_ms", 0)),
+                "error": r.get("error"),
+            }
+            out.append(
+                self._normalize_run_result_row(
+                    raw_res,
+                    fallback_question=fallback_question,
+                    fallback_answerable=fallback_answerable,
+                )
+            )
+        return out
+
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         if not self._ensure_schema():
-            return self._runs.get(run_id)
+            run = self._runs.get(run_id)
+            if run is None:
+                return None
+            enriched = dict(run)
+            enriched["results"] = self.get_run_results(run_id)
+            return enriched
         with self._connect() as conn:
             row = conn.execute(
                 """
@@ -965,45 +1077,45 @@ class EvaluationCatalog:
                 """,
                 (run_id, run_id),
             ).fetchone()
-        return self._run_from_pg_row(row) if row is not None else None
+            if row is None:
+                return None
+            record = self._run_from_pg_row(row)
+            record["results"] = self._load_pg_run_results(
+                conn, str(row["id"]), str(row["dataset_id"])
+            )
+        return record
 
     def get_run_results(self, run_id: str) -> list[dict[str, Any]]:
         if not self._ensure_schema():
-            return list(self._results.get(run_id, []))
+            raw_list = list(self._results.get(run_id, []))
+            out: list[dict[str, Any]] = []
+            for res in raw_list:
+                item_id = str(res.get("item_id") or "")
+                item_meta = self._items.get(item_id) or {}
+                out.append(
+                    self._normalize_run_result_row(
+                        res,
+                        fallback_question=str(item_meta.get("question") or ""),
+                        fallback_answerable=bool(item_meta.get("answerable", True)),
+                    )
+                )
+            return out
         with self._connect() as conn:
             run_row = conn.execute(
-                "SELECT id FROM eval_runs WHERE id::text = %s OR config->>'run_id' = %s LIMIT 1",
+                """
+                SELECT r.*, d.slug AS dataset_slug, d.name AS dataset_name
+                FROM eval_runs r
+                JOIN eval_datasets d ON d.id = r.dataset_id
+                WHERE r.id::text = %s OR r.config->>'run_id' = %s
+                LIMIT 1
+                """,
                 (run_id, run_id),
             ).fetchone()
             if run_row is None:
                 return []
-            rows = conn.execute(
-                """
-                SELECT rr.*, i.item_code
-                FROM eval_run_results rr
-                JOIN eval_items i ON i.id = rr.item_id
-                WHERE rr.run_id = %s
-                ORDER BY rr.created_at ASC, i.item_code ASC
-                """,
-                (str(run_row["id"]),),
-            ).fetchall()
-        out: list[dict[str, Any]] = []
-        for r in rows:
-            scores = dict(_parse_json(r.get("scores"), {}))
-            out.append(
-                {
-                    **scores,
-                    "item_id": str(r["item_code"]),
-                    "answer": str(r.get("answer") or ""),
-                    "citations": list(_parse_json(r.get("citations"), [])),
-                    "trace": list(_parse_json(r.get("trace"), [])),
-                    "passed": bool(r.get("passed", False)),
-                    "refused": bool(r.get("refused", False)),
-                    "latency_ms": float(r.get("latency_ms", 0)),
-                    "error": r.get("error"),
-                }
+            return self._load_pg_run_results(
+                conn, str(run_row["id"]), str(run_row["dataset_id"])
             )
-        return out
 
     def list_runs(self, tenant_id: str | None = None) -> list[dict[str, Any]]:
         if not self._ensure_schema():

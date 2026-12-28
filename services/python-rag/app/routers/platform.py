@@ -8,10 +8,13 @@ evaluation lab, and offline inspection into FastAPI endpoints matching
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import os
 import re
 import time
+import uuid
+from collections.abc import Coroutine
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,14 +28,22 @@ from app.auth import AuthenticatedUser, resolve_user_or_dev
 from app.evaluation.benchmark_db import (
     BenchmarkRunner,
     BenchmarkStore,
+    _normalize_case_record,
+    aggregate_benchmark_cases,
     default_sqlite_path,
+    load_benchmark_items,
 )
 from app.evaluation.dataset import (
     EvaluationCatalog,
     InspectionGapStore,
     load_sandbox_questions,
 )
-from app.evaluation.runner import EvaluationRunner, prediction_from_query_response
+from app.evaluation.runner import (
+    EvaluationRunner,
+    _aggregate_metrics,
+    evaluate_release_gates,
+    prediction_from_query_response,
+)
 from app.inspection.diagnosis import InspectionService
 from app.platform.agent_profiles import (
     AgentProfile,
@@ -106,6 +117,15 @@ class PlatformRuntime:
     connector_probes: dict[str, dict[str, Any]] = field(default_factory=dict)
     gap_conversions: dict[str, str] = field(default_factory=dict)
     eval_run_records: dict[str, dict[str, Any]] = field(default_factory=dict)
+    active_eval_runs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    active_benchmark_runs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    background_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+
+    def spawn_background_task(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self.background_tasks.add(task)
+        task.add_done_callback(self.background_tasks.discard)
+        return task
 
     @classmethod
     def create(cls, *, use_memory: bool | None = None) -> PlatformRuntime:
@@ -293,6 +313,7 @@ class EvalRunCreateBody(BaseModel):
     max_items: int | None = Field(default=None, ge=1, le=50)
     split: Literal["dev", "holdout", "all"] | None = None
     agent_id: str | None = None
+    async_run: bool = False
 
 
 class GapConvertBody(BaseModel):
@@ -304,6 +325,7 @@ class BenchmarkExecuteBody(BaseModel):
     mode: Literal["retrieval_only", "pipeline", "agent"] = "retrieval_only"
     dataset_id: str | None = None
     max_items: int | None = Field(default=None, ge=1, le=200)
+    async_run: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -440,6 +462,53 @@ def _serialize_gap(gap: dict[str, Any], runtime: PlatformRuntime) -> dict[str, A
     }
 
 
+def _normalize_eval_result_item(
+    row: dict[str, Any],
+    item: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    citations = list(row.get("citations") or [])
+    answerable = bool(
+        row.get("answerable", item.get("answerable", True) if item else True)
+    )
+    refused = bool(row.get("refused", False))
+    security_passed = bool(row.get("security_passed", True))
+    hitl_compliant = bool(row.get("hitl_compliant", True))
+    recall_hit = bool(row.get("recall_hit", False))
+    scoring_coverage = float(row.get("scoring_coverage", 0.0))
+    passed = bool(
+        row.get(
+            "passed",
+            security_passed
+            and hitl_compliant
+            and (
+                (not refused and (recall_hit or scoring_coverage >= 0.5))
+                if answerable
+                else refused
+            ),
+        )
+    )
+    return {
+        **row,
+        "item_id": str(row.get("item_id") or (item.get("id") if item else "") or ""),
+        "question": str(
+            row.get("question") or (item.get("question") if item else "") or ""
+        ),
+        "answerable": answerable,
+        "passed": passed,
+        "scoring_coverage": round(scoring_coverage, 4),
+        "recall_hit": recall_hit,
+        "refused": refused,
+        "security_passed": security_passed,
+        "leaked_terms": list(row.get("leaked_terms") or []),
+        "latency_ms": round(float(row.get("latency_ms", 0.0)), 2),
+        "tokens": int(row.get("tokens", 0)),
+        "answer": str(row.get("answer") or ""),
+        "citations": citations,
+        "citations_count": int(row.get("citations_count", len(citations))),
+        "error": str(row["error"]) if row.get("error") is not None else None,
+    }
+
+
 def _serialize_eval_run(
     run_rec: dict[str, Any],
     *,
@@ -454,6 +523,7 @@ def _serialize_eval_run(
     else:
         frontend_mode = "agentic"
 
+    status = str(run_rec.get("status") or "completed")
     leak_count = int(
         run_rec.get(
             "security_leak_count",
@@ -487,22 +557,63 @@ def _serialize_eval_run(
             metrics.get("avg_latency_ms", metrics.get("p95_latency_ms", 0.0)),
         )
     )
+    total_items = int(
+        run_rec.get("total_items", metrics.get("total_items", metrics.get("total", 0)))
+    )
+    completed_items = int(
+        run_rec.get(
+            "completed_items",
+            total_items
+            if status == "completed"
+            else metrics.get("completed_items", metrics.get("total", 0)),
+        )
+    )
+    if run_rec.get("progress_pct") is not None:
+        progress_pct = int(run_rec["progress_pct"])
+    elif status == "completed":
+        progress_pct = 100
+    elif total_items > 0:
+        progress_pct = min(100, int(round((completed_items / total_items) * 100)))
+    else:
+        progress_pct = 0
+
+    if status == "running" and run_rec.get("started_at_perf") is not None:
+        elapsed_ms = round(
+            (time.perf_counter() - float(run_rec["started_at_perf"])) * 1000.0, 1
+        )
+    elif run_rec.get("elapsed_ms") is not None:
+        elapsed_ms = round(float(run_rec["elapsed_ms"]), 1)
+    else:
+        elapsed_ms = round(avg_latency_ms * completed_items, 1)
+
+    rounded_acc = round(accuracy_score, 4)
+    rounded_cit = round(citation_precision, 4)
+    rounded_lat = round(avg_latency_ms, 2)
     record: dict[str, Any] = {
         "id": str(run_rec.get("run_id") or run_rec.get("id") or ""),
         "dataset_id": str(run_rec.get("dataset_id") or ""),
         "dataset_name": str(run_rec.get("dataset_name") or run_rec.get("dataset_id") or ""),
         "mode": frontend_mode,
         "execution_mode": str(run_rec.get("execution_mode") or "simulated"),
+        "status": status,
+        "total_items": total_items,
+        "completed_items": completed_items,
+        "progress_pct": progress_pct,
+        "current_item_id": run_rec.get("current_item_id") if status == "running" else None,
+        "current_question": run_rec.get("current_question") if status == "running" else None,
+        "elapsed_ms": elapsed_ms,
+        "error": run_rec.get("error"),
         "max_items": run_rec.get("max_items"),
         "split": run_rec.get("split"),
         "agent_id": run_rec.get("agent_id"),
         "persisted": bool(run_rec.get("persisted", runtime.eval_catalog.is_persisted)),
-        "total_items": int(run_rec.get("total_items", metrics.get("total_items", metrics.get("total", 0)))),
-        "completed_items": int(run_rec.get("completed_items", metrics.get("completed_items", metrics.get("total", 0)))),
-        "accuracy_score": round(accuracy_score, 4),
-        "citation_precision": round(citation_precision, 4),
-        "avg_latency_ms": round(avg_latency_ms, 2),
+        "accuracy": rounded_acc,
+        "accuracy_score": rounded_acc,
+        "citation_precision": rounded_cit,
+        "avg_latency_ms": rounded_lat,
+        "leak_count": leak_count,
         "security_leak_count": leak_count,
+        "safety_gate_passed": security_gate_passed,
         "security_gate_passed": security_gate_passed,
         "created_at": run_rec.get("created_at"),
         "summary": metrics,
@@ -515,6 +626,53 @@ def _serialize_eval_run(
         if opt_key in run_rec:
             record[opt_key] = run_rec[opt_key]
     return record
+
+
+def _serialize_benchmark_run(
+    run_rec: dict[str, Any],
+    *,
+    include_cases: bool = False,
+) -> dict[str, Any]:
+    out = {k: v for k, v in run_rec.items() if k not in {"started_at_perf", "cases"}}
+    status = str(out.get("status") or "completed")
+    sample_size = int(out.get("sample_size", 0))
+    total_items = int(out.get("total_items", sample_size))
+    completed_items = int(
+        out.get("completed_items", sample_size if status == "completed" else 0)
+    )
+    if out.get("progress_pct") is not None:
+        progress_pct = int(out["progress_pct"])
+    elif status == "completed":
+        progress_pct = 100
+    elif total_items > 0:
+        progress_pct = min(100, int(round((completed_items / total_items) * 100)))
+    else:
+        progress_pct = 0
+
+    if status == "running" and run_rec.get("started_at_perf") is not None:
+        elapsed_ms = round(
+            (time.perf_counter() - float(run_rec["started_at_perf"])) * 1000.0, 1
+        )
+    elif out.get("elapsed_ms") is not None:
+        elapsed_ms = round(float(out["elapsed_ms"]), 1)
+    else:
+        cfg_elapsed = (out.get("config_snapshot") or {}).get("elapsed_ms")
+        if cfg_elapsed is not None:
+            elapsed_ms = round(float(cfg_elapsed), 1)
+        else:
+            elapsed_ms = round(float(out.get("avg_total_ms", 0.0)) * sample_size, 1)
+
+    out["status"] = status
+    out["total_items"] = total_items
+    out["completed_items"] = completed_items
+    out["progress_pct"] = progress_pct
+    out["current_item_id"] = out.get("current_item_id") if status == "running" else None
+    out["current_question"] = out.get("current_question") if status == "running" else None
+    out["elapsed_ms"] = elapsed_ms
+    out["error"] = out.get("error")
+    if include_cases:
+        out["cases"] = [dict(c) for c in (run_rec.get("cases") or [])]
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1477,6 +1635,7 @@ async def run_evaluation(
 
     runner_mode = "agent" if body.mode == "agentic" else body.mode
     agent_profile: AgentProfile | None = None
+    data_query_tool: DataQueryTool | None = None
 
     if body.execution_mode == "live":
         profiles = runtime.agent_service.ensure_defaults(str(ctx.tenant_id))
@@ -1491,78 +1650,223 @@ async def run_evaluation(
                 (p for p in profiles if p.is_default),
                 profiles[0] if profiles else None,
             )
-
         data_query_tool = DataQueryTool(runtime.business_service)
 
-        async def _live_evaluator(
-            item: dict[str, Any], target_mode: str
-        ) -> dict[str, Any]:
-            from app import graph as graph_module
+    async def _live_evaluator(
+        item: dict[str, Any], target_mode: str
+    ) -> dict[str, Any]:
+        from app import graph as graph_module
 
-            prompt_history = _format_eval_history(item.get("history"))
-            t0 = time.perf_counter()
-            response = await graph_module.run_query(
-                question=str(item.get("question") or ""),
-                owner_id=ctx.user_id,
-                prompt_history=prompt_history or None,
-                mode="pipeline" if target_mode == "pipeline" else "agent",
-                tenant_context=ctx,
-                agent_profile=agent_profile,
-                data_query_tool=data_query_tool,
-                approval_service=runtime.approval_service,
-                connector_service=runtime.connector_service,
-                memory_service=runtime.memory_service,
+        prompt_history = _format_eval_history(item.get("history"))
+        t0 = time.perf_counter()
+        response = await graph_module.run_query(
+            question=str(item.get("question") or ""),
+            owner_id=ctx.user_id,
+            prompt_history=prompt_history or None,
+            mode="pipeline" if target_mode == "pipeline" else "agent",
+            tenant_context=ctx,
+            agent_profile=agent_profile,
+            data_query_tool=data_query_tool,
+            approval_service=runtime.approval_service,
+            connector_service=runtime.connector_service,
+            memory_service=runtime.memory_service,
+        )
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return prediction_from_query_response(response, latency_ms=latency_ms)
+
+    item_by_id = {str(it.get("id") or ""): it for it in selected_items}
+
+    def _finalize_eval_result(
+        result: dict[str, Any], *, elapsed_ms: float
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        metrics = result.get("metrics") or result.get("agent_metrics") or {}
+        raw_rows = result.get("results") or result.get("agent_results") or []
+        scored_rows = [
+            _normalize_eval_result_item(
+                row, item_by_id.get(str(row.get("item_id") or ""))
             )
-            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            return prediction_from_query_response(response, latency_ms=latency_ms)
-
-        runner = EvaluationRunner(async_evaluator=_live_evaluator)
-        result = await runner.run_async(
-            selected_items,
-            mode=runner_mode,
-            dataset_name=str(ds["name"]),
-            tenant_id=str(ctx.tenant_id),
-            execution_mode="live",
+            for row in raw_rows
+        ]
+        security_leak_count = sum(
+            1 for row in scored_rows if not row.get("security_passed", True)
         )
-    else:
-        runner = EvaluationRunner(_offline_evaluator)
-        result = runner.run(
-            selected_items,
-            mode=runner_mode,
-            dataset_name=str(ds["name"]),
-            tenant_id=str(ctx.tenant_id),
-        )
+        passed_gates = bool(result.get("passed_gates", True))
+        security_gate_passed = security_leak_count == 0 and passed_gates
+        run_payload = {
+            **result,
+            "dataset_id": ds["id"],
+            "dataset_name": str(ds["name"]),
+            "execution_mode": body.execution_mode,
+            "max_items": effective_max_items,
+            "split": body.split,
+            "agent_id": agent_profile.id if agent_profile is not None else body.agent_id,
+            "status": "completed",
+            "total_items": len(selected_items),
+            "completed_items": len(scored_rows),
+            "progress_pct": 100,
+            "current_item_id": None,
+            "current_question": None,
+            "elapsed_ms": elapsed_ms,
+            "error": None,
+            "accuracy_score": float(metrics.get("scoring_item_coverage", 1.0)),
+            "citation_precision": float(metrics.get("recall_at_k", 1.0)),
+            "avg_latency_ms": float(
+                metrics.get("avg_latency_ms", metrics.get("p95_latency_ms", 0.0))
+            ),
+            "security_leak_count": security_leak_count,
+            "security_gate_passed": security_gate_passed,
+        }
+        saved = runtime.eval_catalog.save_run(run_payload, scored_rows)
+        return saved, scored_rows
 
-    metrics = result.get("metrics") or result.get("agent_metrics") or {}
-    scored_rows = result.get("results") or result.get("agent_results") or []
-    security_leak_count = sum(
-        1 for row in scored_rows if not row.get("security_passed", True)
-    )
-    passed_gates = bool(result.get("passed_gates", True))
-    security_gate_passed = security_leak_count == 0 and passed_gates
+    run_id = f"run_{uuid.uuid4().hex[:10]}"
+    started_perf = time.perf_counter()
 
-    run_payload = {
-        **result,
+    if not body.async_run:
+        if body.execution_mode == "live":
+            runner = EvaluationRunner(async_evaluator=_live_evaluator)
+            result = await runner.run_async(
+                selected_items,
+                mode=runner_mode,
+                dataset_name=str(ds["name"]),
+                tenant_id=str(ctx.tenant_id),
+                execution_mode="live",
+                run_id=run_id,
+            )
+        else:
+            runner = EvaluationRunner(_offline_evaluator)
+            result = runner.run(
+                selected_items,
+                mode=runner_mode,
+                dataset_name=str(ds["name"]),
+                tenant_id=str(ctx.tenant_id),
+                run_id=run_id,
+            )
+        elapsed_ms = round((time.perf_counter() - started_perf) * 1000.0, 1)
+        saved, scored_rows = _finalize_eval_result(result, elapsed_ms=elapsed_ms)
+        record = _serialize_eval_run(saved, runtime=runtime)
+        record["results"] = scored_rows
+        runtime.eval_run_records[record["id"]] = record
+        return record
+
+    first_item = selected_items[0] if selected_items else None
+    created_at = datetime.now(timezone.utc).isoformat()
+    active_state: dict[str, Any] = {
+        "run_id": run_id,
+        "id": run_id,
         "dataset_id": ds["id"],
         "dataset_name": str(ds["name"]),
+        "tenant_id": str(ctx.tenant_id),
+        "mode": runner_mode,
         "execution_mode": body.execution_mode,
         "max_items": effective_max_items,
         "split": body.split,
         "agent_id": agent_profile.id if agent_profile is not None else body.agent_id,
+        "status": "running",
         "total_items": len(selected_items),
-        "completed_items": len(scored_rows),
-        "accuracy_score": float(metrics.get("scoring_item_coverage", 1.0)),
-        "citation_precision": float(metrics.get("recall_at_k", 1.0)),
-        "avg_latency_ms": float(
-            metrics.get("avg_latency_ms", metrics.get("p95_latency_ms", 0.0))
-        ),
-        "security_leak_count": security_leak_count,
-        "security_gate_passed": security_gate_passed,
+        "completed_items": 0,
+        "progress_pct": 0,
+        "current_item_id": str(first_item.get("id") or "") if first_item else None,
+        "current_question": str(first_item.get("question") or "") if first_item else None,
+        "elapsed_ms": 0.0,
+        "error": None,
+        "started_at_perf": started_perf,
+        "created_at": created_at,
+        "metrics": {},
+        "accuracy_score": 0.0,
+        "citation_precision": 0.0,
+        "avg_latency_ms": 0.0,
+        "security_leak_count": 0,
+        "passed_gates": True,
+        "gate_failures": [],
+        "security_gate_passed": True,
+        "persisted": False,
+        "results": [],
     }
-    saved = runtime.eval_catalog.save_run(run_payload, scored_rows)
-    record = _serialize_eval_run(saved, runtime=runtime)
-    runtime.eval_run_records[record["id"]] = record
-    return record
+    runtime.active_eval_runs[run_id] = active_state
+
+    def _on_item_start(idx: int, total: int, item: dict[str, Any]) -> None:
+        st = runtime.active_eval_runs.get(run_id)
+        if st is None:
+            return
+        st["current_item_id"] = str(item.get("id") or "")
+        st["current_question"] = str(item.get("question") or "")
+        st["total_items"] = total
+        st["elapsed_ms"] = round((time.perf_counter() - started_perf) * 1000.0, 1)
+
+    def _on_item_complete(
+        idx: int, total: int, item: dict[str, Any], scored_row: dict[str, Any]
+    ) -> None:
+        st = runtime.active_eval_runs.get(run_id)
+        if st is None:
+            return
+        norm_row = _normalize_eval_result_item(scored_row, item)
+        results_list: list[dict[str, Any]] = st["results"]
+        results_list.append(norm_row)
+        completed = len(results_list)
+        st["completed_items"] = completed
+        st["progress_pct"] = (
+            min(100, int(round((completed / total) * 100))) if total > 0 else 100
+        )
+        st["elapsed_ms"] = round((time.perf_counter() - started_perf) * 1000.0, 1)
+        partial_metrics = _aggregate_metrics(results_list)
+        partial_gates = evaluate_release_gates(partial_metrics)
+        leak_count = int(partial_metrics.get("leak_count", 0))
+        passed_gates = bool(partial_gates.get("passed_gates", True))
+        st["metrics"] = partial_metrics
+        st["accuracy_score"] = float(partial_metrics.get("scoring_item_coverage", 0.0))
+        st["citation_precision"] = float(partial_metrics.get("recall_at_k", 0.0))
+        st["avg_latency_ms"] = float(partial_metrics.get("avg_latency_ms", 0.0))
+        st["security_leak_count"] = leak_count
+        st["passed_gates"] = passed_gates
+        st["gate_failures"] = list(partial_gates.get("gate_failures") or [])
+        st["security_gate_passed"] = leak_count == 0 and passed_gates
+
+    async def _sim_async_evaluator(
+        item: dict[str, Any], target_mode: str
+    ) -> dict[str, Any]:
+        await asyncio.sleep(0)
+        return _offline_evaluator(item, target_mode)
+
+    async def _run_eval_bg() -> None:
+        try:
+            await asyncio.sleep(0)
+            async_eval_fn = (
+                _live_evaluator
+                if body.execution_mode == "live"
+                else _sim_async_evaluator
+            )
+            runner = EvaluationRunner(async_evaluator=async_eval_fn)
+            result = await runner.run_async(
+                selected_items,
+                mode=runner_mode,
+                dataset_name=str(ds["name"]),
+                tenant_id=str(ctx.tenant_id),
+                execution_mode=body.execution_mode,
+                run_id=run_id,
+                on_item_start=_on_item_start,
+                on_item_complete=_on_item_complete,
+            )
+            elapsed_ms = round((time.perf_counter() - started_perf) * 1000.0, 1)
+            saved, scored_rows = _finalize_eval_result(result, elapsed_ms=elapsed_ms)
+            final_record = _serialize_eval_run(saved, runtime=runtime)
+            final_record["results"] = scored_rows
+            runtime.eval_run_records[run_id] = final_record
+            runtime.active_eval_runs.pop(run_id, None)
+        except Exception as exc:
+            st = runtime.active_eval_runs.get(run_id)
+            if st is not None:
+                st["status"] = "failed"
+                st["error"] = str(exc)
+                st["current_item_id"] = None
+                st["current_question"] = None
+                st["elapsed_ms"] = round((time.perf_counter() - started_perf) * 1000.0, 1)
+
+    runtime.spawn_background_task(_run_eval_bg())
+    initial = _serialize_eval_run(active_state, runtime=runtime)
+    initial["elapsed_ms"] = 0
+    initial["results"] = []
+    return initial
 
 
 @router.get("/eval/runs")
@@ -1570,8 +1874,23 @@ def list_eval_runs(
     ctx: TenantContext = Depends(get_tenant_context),
     runtime: PlatformRuntime = Depends(get_platform_runtime),
 ) -> list[dict[str, Any]]:
-    runs = runtime.eval_catalog.list_runs()
-    return [_serialize_eval_run(r, runtime=runtime) for r in runs]
+    active_list = sorted(
+        runtime.active_eval_runs.values(),
+        key=lambda r: str(r.get("created_at") or ""),
+        reverse=True,
+    )
+    out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for active in active_list:
+        rec = _serialize_eval_run(active, runtime=runtime)
+        seen_ids.add(rec["id"])
+        out.append(rec)
+    for persisted in runtime.eval_catalog.list_runs():
+        rec = _serialize_eval_run(persisted, runtime=runtime)
+        if rec["id"] not in seen_ids:
+            seen_ids.add(rec["id"])
+            out.append(rec)
+    return out
 
 
 @router.get("/eval/runs/{run_id}")
@@ -1580,11 +1899,19 @@ def get_eval_run(
     ctx: TenantContext = Depends(get_tenant_context),
     runtime: PlatformRuntime = Depends(get_platform_runtime),
 ) -> dict[str, Any]:
+    active = runtime.active_eval_runs.get(run_id)
+    if active is not None:
+        record = _serialize_eval_run(active, runtime=runtime)
+        record["results"] = [dict(r) for r in (active.get("results") or [])]
+        return record
     run = runtime.eval_catalog.get_run(run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="评测运行记录不存在")
     record = _serialize_eval_run(run, runtime=runtime)
-    record["results"] = runtime.eval_catalog.get_run_results(run_id)
+    results = run.get("results")
+    if results is None:
+        results = runtime.eval_catalog.get_run_results(run_id)
+    record["results"] = list(results)
     return record
 
 
@@ -1708,11 +2035,32 @@ def list_benchmark_runs(
     ctx: TenantContext = Depends(get_tenant_context),
     runtime: PlatformRuntime = Depends(get_platform_runtime),
 ) -> list[dict[str, Any]]:
-    return runtime.benchmark_store.list_runs(
-        tenant_id=str(ctx.tenant_id),
+    tid = str(ctx.tenant_id)
+    active_list = [
+        r
+        for r in runtime.active_benchmark_runs.values()
+        if str(r.get("tenant_id")) == tid
+        and (run_tag is None or r.get("run_tag") == run_tag)
+    ]
+    active_list.sort(key=lambda r: str(r.get("created_at") or ""), reverse=True)
+
+    out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for active in active_list:
+        rec = _serialize_benchmark_run(active, include_cases=False)
+        seen_ids.add(rec["id"])
+        out.append(rec)
+
+    persisted = runtime.benchmark_store.list_runs(
+        tenant_id=tid,
         limit=limit,
         run_tag=run_tag,
     )
+    for run in persisted:
+        if run["id"] not in seen_ids:
+            seen_ids.add(run["id"])
+            out.append(_serialize_benchmark_run(run, include_cases=False))
+    return out[:limit]
 
 
 @router.get("/benchmarks/runs/{run_id}")
@@ -1721,10 +2069,17 @@ def get_benchmark_run(
     ctx: TenantContext = Depends(get_tenant_context),
     runtime: PlatformRuntime = Depends(get_platform_runtime),
 ) -> dict[str, Any]:
-    run = runtime.benchmark_store.get_run(run_id, tenant_id=str(ctx.tenant_id))
+    tid = str(ctx.tenant_id)
+    active = runtime.active_benchmark_runs.get(run_id)
+    if active is not None:
+        if str(active.get("tenant_id")) != tid:
+            raise HTTPException(status_code=404, detail="基准测试记录不存在")
+        return _serialize_benchmark_run(active, include_cases=True)
+
+    run = runtime.benchmark_store.get_run(run_id, tenant_id=tid)
     if run is None:
         raise HTTPException(status_code=404, detail="基准测试记录不存在")
-    return run
+    return _serialize_benchmark_run(run, include_cases=True)
 
 
 @router.get("/benchmarks/compare")
@@ -1772,10 +2127,150 @@ async def execute_benchmark(
         memory_service=runtime.memory_service,
         eval_catalog=runtime.eval_catalog,
     )
-    return await runner.run(
-        run_tag=body.run_tag,
+
+    if not body.async_run:
+        run = await runner.run(
+            run_tag=body.run_tag,
+            mode=body.mode,
+            dataset_id=body.dataset_id,
+            max_items=body.max_items,
+            tenant_id=tid,
+        )
+        return _serialize_benchmark_run(run, include_cases=False)
+
+    effective_max = body.max_items
+    if effective_max is None:
+        effective_max = 30 if body.mode == "retrieval_only" else 10
+    resolved_ds, preview_items = load_benchmark_items(
+        body.dataset_id,
         mode=body.mode,
-        dataset_id=body.dataset_id,
-        max_items=body.max_items,
-        tenant_id=tid,
+        max_items=effective_max,
+        eval_catalog=runtime.eval_catalog,
     )
+    run_id = str(uuid.uuid4())
+    started_perf = time.perf_counter()
+    created_at = datetime.now(timezone.utc).isoformat()
+    first_item = preview_items[0] if preview_items else None
+    state: dict[str, Any] = {
+        "id": run_id,
+        "tenant_id": tid,
+        "run_tag": body.run_tag,
+        "mode": body.mode,
+        "dataset_id": resolved_ds,
+        "git_sha": "",
+        "sample_size": 0,
+        "avg_retrieval_ms": 0.0,
+        "p95_retrieval_ms": 0.0,
+        "avg_rerank_ms": 0.0,
+        "avg_llm_ms": 0.0,
+        "avg_total_ms": 0.0,
+        "p95_total_ms": 0.0,
+        "avg_prompt_tokens": 0.0,
+        "avg_completion_tokens": 0.0,
+        "avg_total_tokens": 0.0,
+        "recall_at_k": 0.0,
+        "mrr": 0.0,
+        "accuracy": 0.0,
+        "citation_precision": 0.0,
+        "refusal_accuracy": 0.0,
+        "cache_hit_rate": 0.0,
+        "leak_rate": 0.0,
+        "config_snapshot": {},
+        "created_at": created_at,
+        "status": "running",
+        "total_items": len(preview_items),
+        "completed_items": 0,
+        "progress_pct": 0,
+        "current_item_id": str(first_item.get("id") or "") if first_item else None,
+        "current_question": str(first_item.get("question") or "") if first_item else None,
+        "elapsed_ms": 0.0,
+        "error": None,
+        "started_at_perf": started_perf,
+        "cases": [],
+    }
+    runtime.active_benchmark_runs[run_id] = state
+
+    def _on_bench_item_start(idx: int, total: int, item: dict[str, Any]) -> None:
+        st = runtime.active_benchmark_runs.get(run_id)
+        if st is None:
+            return
+        st["current_item_id"] = str(item.get("id") or "")
+        st["current_question"] = str(item.get("question") or "")
+        st["total_items"] = total
+        st["elapsed_ms"] = round((time.perf_counter() - started_perf) * 1000.0, 1)
+
+    def _on_bench_item_complete(
+        idx: int, total: int, item: dict[str, Any], case: dict[str, Any]
+    ) -> None:
+        st = runtime.active_benchmark_runs.get(run_id)
+        if st is None:
+            return
+        norm_case = _normalize_case_record(case, run_id=run_id, tenant_id=tid)
+        cases_list: list[dict[str, Any]] = st["cases"]
+        cases_list.append(norm_case)
+        completed = len(cases_list)
+        elapsed_ms = round((time.perf_counter() - started_perf) * 1000.0, 1)
+        partial = aggregate_benchmark_cases(
+            cases_list,
+            tenant_id=tid,
+            run_tag=body.run_tag,
+            mode=body.mode,
+            dataset_id=resolved_ds,
+            run_id=run_id,
+            elapsed_ms=elapsed_ms,
+        )
+        for metric_key in (
+            "sample_size",
+            "avg_retrieval_ms",
+            "p95_retrieval_ms",
+            "avg_rerank_ms",
+            "avg_llm_ms",
+            "avg_total_ms",
+            "p95_total_ms",
+            "avg_prompt_tokens",
+            "avg_completion_tokens",
+            "avg_total_tokens",
+            "recall_at_k",
+            "mrr",
+            "accuracy",
+            "citation_precision",
+            "refusal_accuracy",
+            "cache_hit_rate",
+            "leak_rate",
+            "config_snapshot",
+        ):
+            st[metric_key] = partial[metric_key]
+        st["completed_items"] = completed
+        st["progress_pct"] = (
+            min(100, int(round((completed / total) * 100))) if total > 0 else 100
+        )
+        st["elapsed_ms"] = elapsed_ms
+
+    async def _run_benchmark_bg() -> None:
+        try:
+            await asyncio.sleep(0)
+            await runner.run(
+                run_tag=body.run_tag,
+                mode=body.mode,
+                dataset_id=body.dataset_id,
+                max_items=body.max_items,
+                tenant_id=tid,
+                run_id=run_id,
+                on_item_start=_on_bench_item_start,
+                on_item_complete=_on_bench_item_complete,
+            )
+            runtime.active_benchmark_runs.pop(run_id, None)
+        except Exception as exc:
+            st = runtime.active_benchmark_runs.get(run_id)
+            if st is not None:
+                st["status"] = "failed"
+                st["error"] = str(exc)
+                st["current_item_id"] = None
+                st["current_question"] = None
+                st["elapsed_ms"] = round((time.perf_counter() - started_perf) * 1000.0, 1)
+
+    runtime.spawn_background_task(_run_benchmark_bg())
+    initial = _serialize_benchmark_run(state, include_cases=True)
+    initial["elapsed_ms"] = 0
+    initial["cases"] = []
+    return initial

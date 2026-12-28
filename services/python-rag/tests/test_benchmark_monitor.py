@@ -47,9 +47,9 @@ def client():
         return active_user["user"]
 
     app.dependency_overrides[resolve_user_or_dev] = _override_user
-    test_client = TestClient(app)
-    test_client._active_user = active_user  # type: ignore[attr-defined]
-    yield test_client
+    with TestClient(app) as test_client:
+        test_client._active_user = active_user  # type: ignore[attr-defined]
+        yield test_client
     app.dependency_overrides.clear()
 
 
@@ -732,3 +732,104 @@ def test_benchmarks_fastapi_endpoints(client: TestClient, monkeypatch: pytest.Mo
     assert b_runs.json() == []
     b_detail = client.get(f"/api/v1/benchmarks/runs/{run_1['id']}")
     assert b_detail.status_code == 404
+
+
+def test_benchmarks_async_execute_progress_and_cases(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import time
+    import app.retrieval as retrieval_mod
+
+    started_hooks: list[tuple[int, int, str]] = []
+    completed_hooks: list[tuple[int, int, str]] = []
+
+    class _SlowFakeRetriever(_FakeRetriever):
+        async def retrieve(self, query: str, owner_id: Any, **kwargs: Any) -> list[Citation]:
+            await asyncio.sleep(0.015)
+            return await super().retrieve(query, owner_id, **kwargs)
+
+    # First verify direct BenchmarkRunner progress callbacks
+    store = BenchmarkStore(dsn=None, sqlite_path=None)
+    direct_runner = BenchmarkRunner(
+        store=store,
+        retriever=_SlowFakeRetriever(cache_hit=True, rerank_ms=12),
+    )
+    direct_run = asyncio.run(
+        direct_runner.run(
+            run_tag="hook_test",
+            mode="retrieval_only",
+            dataset_id="track_a_tuning_50",
+            max_items=3,
+            tenant_id="tenant_xinghai",
+            on_item_start=lambda idx, total, item: started_hooks.append(
+                (idx, total, str(item.get("id") or ""))
+            ),
+            on_item_complete=lambda idx, total, item, case: completed_hooks.append(
+                (idx, total, str(case.get("item_id") or ""))
+            ),
+        )
+    )
+    assert direct_run["sample_size"] == 3
+    assert len(started_hooks) == 3
+    assert len(completed_hooks) == 3
+    assert [idx for idx, _, _ in started_hooks] == [0, 1, 2]
+    assert [idx for idx, _, _ in completed_hooks] == [0, 1, 2]
+
+    # Now verify async_run=True via FastAPI endpoint
+    monkeypatch.setattr(retrieval_mod, "MultiStrategyRetriever", _SlowFakeRetriever)
+
+    exec_res = client.post(
+        "/api/v1/benchmarks/execute",
+        json={
+            "run_tag": "async_bench_v1",
+            "mode": "retrieval_only",
+            "dataset_id": "track_a_tuning_50",
+            "max_items": 4,
+            "async_run": True,
+        },
+    )
+    assert exec_res.status_code == 200, exec_res.text
+    initial = exec_res.json()
+    run_id = initial["id"]
+    assert initial["status"] == "running"
+    assert initial["total_items"] == 4
+    assert initial["completed_items"] == 0
+    assert initial["progress_pct"] == 0
+    assert initial["elapsed_ms"] == 0
+    assert initial["current_item_id"] is not None
+    assert initial["current_question"]
+    assert initial["cases"] == []
+
+    # Poll GET /api/v1/benchmarks/runs/{run_id} until completed
+    final = None
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        poll = client.get(f"/api/v1/benchmarks/runs/{run_id}")
+        assert poll.status_code == 200
+        body = poll.json()
+        assert body["status"] != "failed", f"Async benchmark failed: {body.get('error')}"
+        if body["status"] == "completed":
+            final = body
+            break
+        time.sleep(0.01)
+
+    assert final is not None, "Async benchmark run did not complete in time"
+    assert final["id"] == run_id
+    assert final["run_tag"] == "async_bench_v1"
+    assert final["status"] == "completed"
+    assert final["total_items"] == 4
+    assert final["completed_items"] == 4
+    assert final["progress_pct"] == 100
+    assert final["current_item_id"] is None
+    assert final["current_question"] is None
+    assert final["error"] is None
+    assert len(final["cases"]) == 4
+
+    # Listing returns single deduplicated completed entry
+    listed = client.get("/api/v1/benchmarks/runs")
+    assert listed.status_code == 200
+    matches = [r for r in listed.json() if r["id"] == run_id]
+    assert len(matches) == 1
+    assert matches[0]["status"] == "completed"
+    assert matches[0]["progress_pct"] == 100
