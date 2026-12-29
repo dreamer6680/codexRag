@@ -101,3 +101,80 @@ def test_run_query_short_circuits_catalog_unavailable_without_pipeline_fallback(
     assert result.status == "unavailable"
     assert result.reason == "catalog_unavailable"
     assert result.mode == "agent"
+
+
+def test_pipeline_bypasses_retrieval_for_pure_greetings(monkeypatch):
+    from app.graph import run_query
+
+    async def must_not_retrieve(*_args, **_kwargs):
+        raise AssertionError("pure greetings must not trigger MultiStrategyRetriever.retrieve")
+
+    async def fake_choose(self):
+        return "qwen3.5:4b", None
+
+    async def fake_chat_stream(self, model, system, prompt, on_delta=None):
+        if on_delta is not None:
+            await on_delta("您好！有什么我可以帮您的吗？")
+        return "您好！有什么我可以帮您的吗？"
+
+    monkeypatch.setattr("app.graph.MultiStrategyRetriever.retrieve", must_not_retrieve)
+    monkeypatch.setattr("app.graph.OllamaClient.choose_chat_model", fake_choose)
+    monkeypatch.setattr("app.graph.OllamaClient.chat_stream", fake_chat_stream)
+
+    events: list[dict] = []
+
+    async def on_event(ev: dict) -> None:
+        events.append(ev)
+
+    result = asyncio.run(
+        run_query(
+            "你好",
+            OWNER,
+            mode="pipeline",
+            retrieval_query="最近问题：你好\n当前问题：你好",
+            on_event=on_event,
+        )
+    )
+
+    assert result.status == "answered"
+    assert result.mode == "pipeline"
+    assert result.citations == []
+    assert [step.kind for step in result.trace] == ["llm_answer"]
+    assert all(ev.get("type") not in {"tool_start", "tool_end"} for ev in events)
+
+
+def test_agent_fallback_emits_clear_delta_and_status_before_pipeline_runs(monkeypatch):
+    from app.graph import run_query
+
+    async def broken_agent(*_args, **_kwargs):
+        raise RuntimeError("stream interrupted")
+
+    async def fake_choose(self):
+        return "qwen3.5:4b", None
+
+    async def fake_chat_stream(self, model, system, prompt, on_delta=None):
+        if on_delta is not None:
+            await on_delta("您好！")
+        return "您好！"
+
+    async def must_not_retrieve(*_args, **_kwargs):
+        raise AssertionError("fallback on greeting must still bypass rag_retrieve")
+
+    monkeypatch.setattr("app.graph.AgentRunner.run", broken_agent)
+    monkeypatch.setattr("app.graph.MultiStrategyRetriever.retrieve", must_not_retrieve)
+    monkeypatch.setattr("app.graph.OllamaClient.choose_chat_model", fake_choose)
+    monkeypatch.setattr("app.graph.OllamaClient.chat_stream", fake_chat_stream)
+
+    events: list[dict] = []
+
+    async def on_event(ev: dict) -> None:
+        events.append(ev)
+
+    result = asyncio.run(run_query("你好", OWNER, mode="agent", on_event=on_event))
+
+    assert result.status == "answered"
+    assert result.citations == []
+    assert [step.kind for step in result.trace] == ["status", "llm_answer"]
+    assert result.trace[0].note == "pipeline_fallback"
+    event_types = [ev.get("type") for ev in events]
+    assert event_types[:3] == ["clear_delta", "status", "step"]

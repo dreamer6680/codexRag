@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from app.chat_context import ChatContextBuilder
+from app.chat_context import ChatContextBuilder, is_chitchat_utterance
 from app.models import ChatMessage
 
 
@@ -78,3 +78,32 @@ def test_prompt_history_preserves_summary_and_drops_oldest_messages_first():
     assert "最新回答" in context.prompt_history
     assert "最早的一条非常长的消息" not in context.prompt_history
     assert len(context.prompt_history) <= 80
+
+
+def test_chitchat_detection_distinguishes_pure_greetings_from_business_questions():
+    assert is_chitchat_utterance("你好") is True
+    assert is_chitchat_utterance("您好呀！") is True
+    assert is_chitchat_utterance("嗨，你好~") is True
+    assert is_chitchat_utterance("好的，谢谢！") is True
+    assert is_chitchat_utterance("Hello!") is True
+    assert is_chitchat_utterance("你好，请问退货运费谁承担？") is False
+    assert is_chitchat_utterance("订单 A1024 能走极速退款吗") is False
+
+
+def test_retrieval_query_skips_prior_greetings_and_synthetic_labels():
+    messages = [
+        message("user", "你好"),
+        message("assistant", "您好！有什么我可以帮您的吗？"),
+    ]
+
+    repeat_greeting = ChatContextBuilder(max_chars=4000).build("", messages, "你好")
+    assert repeat_greeting.retrieval_query == "你好"
+    assert "最近问题" not in repeat_greeting.retrieval_query
+    assert "当前问题" not in repeat_greeting.retrieval_query
+
+    business_followup = ChatContextBuilder(max_chars=4000).build(
+        "", messages, "VIP会员极速退款限额是多少？"
+    )
+    assert business_followup.retrieval_query == "VIP会员极速退款限额是多少？"
+    assert "你好" not in business_followup.retrieval_query
+    assert "最近问题" not in business_followup.retrieval_query

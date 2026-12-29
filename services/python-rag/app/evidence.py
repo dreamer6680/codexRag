@@ -4,10 +4,15 @@ from dataclasses import dataclass
 import re
 from typing import Literal
 
+from .chat_context import is_chitchat_utterance
 from .models import Citation
 from .settings import settings
 
 ConfidenceLevel = Literal["high", "medium", "low", "none"]
+
+_SYNTHETIC_CONTEXT_LABEL_RE = re.compile(
+    r"(?:^|\n)\s*(?:会话摘要|较早对话摘要|最近问题|当前问题)\s*[：:]\s*"
+)
 
 _DISTINCTIVE_FILLERS: tuple[str, ...] = (
     "是什么",
@@ -387,22 +392,30 @@ class EvidencePolicy:
         """Return True when top citations fail acronym/subject guards or lack lexical & score support."""
         if not question or not citations:
             return False
+        cleaned_question = _SYNTHETIC_CONTEXT_LABEL_RE.sub(" ", question).strip()
+        if not cleaned_question:
+            return False
+        if is_chitchat_utterance(cleaned_question):
+            return True
+
         prefix_pool = context_citations if context_citations is not None else citations
-        shared_prefix = cls._extract_shared_entity_prefix(question, prefix_pool)
+        shared_prefix = cls._extract_shared_entity_prefix(cleaned_question, prefix_pool)
         top_window = citations[:3]
         top_conf = max(item.confidence for item in top_window)
 
         # Check A: Unmatched explicit uppercase acronym (e.g. CEO/IPO) or 4-digit year (e.g. 2027)
-        if top_conf < 0.80 and cls._has_unmatched_explicit_identifier(question, top_window):
+        if top_conf < 0.80 and cls._has_unmatched_explicit_identifier(cleaned_question, top_window):
             return True
 
         # Check B: Unmatched subject qualifier before "的" (e.g. wrong location/business entity)
-        if top_conf < 0.78 and cls._has_unmatched_subject_qualifier(question, shared_prefix, top_window):
+        if top_conf < 0.78 and cls._has_unmatched_subject_qualifier(
+            cleaned_question, shared_prefix, top_window
+        ):
             return True
 
-        tokens = cls._distinctive_tokens(question, shared_prefix)
-        if len(tokens) < 3:
-            return False
+        tokens = cls._distinctive_tokens(cleaned_question, shared_prefix)
+        if not tokens:
+            return top_conf < 0.72
 
         stats = [
             cls._distinctive_match_stats(tokens, item.excerpt, item.document_name)
@@ -411,11 +424,14 @@ class EvidencePolicy:
         best_overlap = max(ratio for ratio, _ in stats)
         best_matched_count = max(count for _, count in stats)
 
+        if len(tokens) < 3:
+            return best_matched_count == 0 and top_conf < 0.66
+
         # Check C: Coordinated entity pair ("X或Y" / "X和Y") with 0 hits on both branches
         if (
             best_overlap <= 0.25
             and top_conf < 0.72
-            and cls._has_unmatched_coordinated_pair(question, shared_prefix, top_window)
+            and cls._has_unmatched_coordinated_pair(cleaned_question, shared_prefix, top_window)
         ):
             return True
 

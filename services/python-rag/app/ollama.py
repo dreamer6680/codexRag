@@ -355,6 +355,8 @@ class OllamaClient:
         system: str,
         prompt: str,
         on_delta: Callable[[str], Awaitable[None]] | None = None,
+        *,
+        thinking: bool | None = None,
     ) -> str:
         messages = ChatPromptTemplate.from_messages(
             [("system", "{system}"), ("human", "{prompt}")]
@@ -362,7 +364,8 @@ class OllamaClient:
         started = time.perf_counter()
         merged: Any = None
         chunks: list[str] = []
-        async for chunk in self.chat_model(model).astream(messages):
+        llm = self.chat_model(model, thinking=thinking) if thinking is not None else self.chat_model(model)
+        async for chunk in llm.astream(messages):
             merged = chunk if merged is None else merged + chunk
             delta = _extract_chunk_text(chunk.content)
             if delta:

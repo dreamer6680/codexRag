@@ -1,9 +1,94 @@
 """Bounded conversational context for retrieval and answer generation."""
 
 from dataclasses import dataclass
+import re
 from uuid import UUID
 
 from .models import ChatMessage
+
+_CHITCHAT_CLAUSE_SPLIT_RE = re.compile(r"[，,。！？?!；;～~…\r\n]+")
+_CHITCHAT_EDGE_PUNCT_RE = re.compile(r"^[\s\W_]+|[\s\W_]+$", flags=re.UNICODE)
+_CHITCHAT_TRAILING_PARTICLES = "呀啊呢哦噢喔哈啦嘛吧呗"
+_PURE_CHITCHAT_PHRASES: frozenset[str] = frozenset({
+    "你好",
+    "您好",
+    "你们好",
+    "大家早上好",
+    "嗨",
+    "哈喽",
+    "早上好",
+    "早安",
+    "早",
+    "上午好",
+    "中午好",
+    "下午好",
+    "晚上好",
+    "晚安",
+    "在吗",
+    "在不在",
+    "有人吗",
+    "有人在吗",
+    "你是谁",
+    "您是谁",
+    "你叫什么",
+    "你叫什么名字",
+    "介绍一下你自己",
+    "自我介绍一下",
+    "你能做什么",
+    "你会做什么",
+    "有什么功能",
+    "谢谢",
+    "谢谢你",
+    "谢谢您",
+    "多谢",
+    "非常感谢",
+    "感谢",
+    "辛苦了",
+    "辛苦啦",
+    "好的谢谢",
+    "好滴谢谢",
+    "明白",
+    "明白了",
+    "收到",
+    "好的",
+    "好滴",
+    "再见",
+    "拜拜",
+    "hi",
+    "hello",
+    "hey",
+    "hi there",
+    "hello there",
+    "good morning",
+    "good afternoon",
+    "good evening",
+    "good night",
+    "thanks",
+    "thank you",
+    "thx",
+    "ty",
+    "bye",
+    "goodbye",
+    "see you",
+})
+
+
+def is_chitchat_utterance(text: str) -> bool:
+    """Return True only when every clause in `text` is a pure greeting or polite chitchat."""
+    raw = (text or "").strip()
+    if not raw or len(raw) > 40:
+        return False
+    clauses = [part for part in _CHITCHAT_CLAUSE_SPLIT_RE.split(raw) if part.strip()]
+    if not clauses or len(clauses) > 3:
+        return False
+    for clause in clauses:
+        normalized = _CHITCHAT_EDGE_PUNCT_RE.sub("", " ".join(clause.split()).lower())
+        if not normalized:
+            return False
+        trimmed = normalized.rstrip(_CHITCHAT_TRAILING_PARTICLES)
+        if normalized not in _PURE_CHITCHAT_PHRASES and trimmed not in _PURE_CHITCHAT_PHRASES:
+            return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -38,13 +123,28 @@ class ChatContextBuilder:
                     break
         older = unsummarized[: -self.recent_message_limit] if len(unsummarized) > self.recent_message_limit else []
 
-        latest_user_messages = [item.content.strip() for item in completed if item.role == "user"][-2:]
-        retrieval_parts = []
-        if summary.strip():
-            retrieval_parts.append(f"会话摘要：{summary.strip()}")
-        retrieval_parts.extend(f"最近问题：{text}" for text in latest_user_messages)
-        retrieval_parts.append(f"当前问题：{question.strip()}")
-        retrieval_query = "\n".join(retrieval_parts)
+        clean_question = question.strip()
+        if is_chitchat_utterance(clean_question):
+            retrieval_query = clean_question
+        else:
+            latest_user_messages: list[str] = []
+            for item in completed:
+                if item.role != "user":
+                    continue
+                text = item.content.strip()
+                if not text or is_chitchat_utterance(text) or text == clean_question:
+                    continue
+                if text not in latest_user_messages:
+                    latest_user_messages.append(text)
+            latest_user_messages = latest_user_messages[-2:]
+
+            retrieval_parts: list[str] = []
+            if summary.strip():
+                retrieval_parts.append(summary.strip())
+            retrieval_parts.extend(latest_user_messages)
+            if clean_question:
+                retrieval_parts.append(clean_question)
+            retrieval_query = "\n".join(retrieval_parts)
 
         summary_text = summary.strip()
         summary_block = f"较早对话摘要：\n{summary_text}" if summary_text else ""

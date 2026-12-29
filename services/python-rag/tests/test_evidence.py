@@ -192,3 +192,26 @@ def test_colloquial_paraphrases_with_real_domain_hits_pass_through():
     )
     assert len(decision_refund.citations) == 3
     assert decision_refund.reason is None
+
+
+def test_out_of_scope_refuses_greetings_and_strips_synthetic_context_labels():
+    policy = EvidencePolicy(min_score=0.52, max_evidence=6)
+    sop_chunk = Citation(
+        document_id="doc-sop",
+        document_name="01_after_sales_sop_v2.md",
+        version=2,
+        excerpt="## [XH-018] 缺货换货替代方案 若换货SKU当前无可用库存，客服须在4小时内联系客户。常规售后问题处理标准。",
+        confidence=0.56,
+    )
+
+    direct = policy.filter([sop_chunk], question="你好")
+    assert direct.citations == []
+    assert direct.reason == "insufficient_evidence"
+
+    labeled = policy.filter([sop_chunk], question="最近问题：你好\n当前问题：你好")
+    assert labeled.citations == []
+    assert labeled.reason == "insufficient_evidence"
+
+    short_irrelevant = policy.filter([sop_chunk], question="天气真好")
+    assert short_irrelevant.citations == []
+    assert short_irrelevant.reason == "insufficient_evidence"

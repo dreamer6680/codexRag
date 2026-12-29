@@ -1,10 +1,13 @@
 """Evidence-first LangGraph pipeline. Retrieval is intentionally injectable for tests."""
+import inspect
+import logging
 import time
 from typing import Any, TypedDict
 from uuid import UUID
 from langchain_core.prompts import ChatPromptTemplate
 from langgraph.graph import END, START, StateGraph
 from .agent import AgentRunner
+from .chat_context import is_chitchat_utterance
 from .models import AgentStep, Citation, QueryResponse, TokenUsage, ToolInvocation
 from .ollama import OllamaClient
 from .context import ContextBuilder
@@ -26,9 +29,20 @@ from .stream_events import (
 
 MAX_TRACE_RESULT_CHARS = 4000
 
+logger = logging.getLogger(__name__)
+
 ANSWER_PROMPT = ChatPromptTemplate.from_messages([
     ("system", "你是严格的本地知识库助手。只能根据给定证据回答；不能补充外部知识；每项结论都要标记 [编号]。"),
     ("human", "{history}{question}\n\n证据：\n{evidence}"),
+])
+
+CHITCHAT_PROMPT = ChatPromptTemplate.from_messages([
+    (
+        "system",
+        "你是友好的本地知识库与企业业务助手。用户当前发送的是日常问候或礼貌寒暄，"
+        "请用一两句简洁自然的中文礼貌回应，并询问有什么可以帮忙；不要编造任何业务规则、数据或引用编号。",
+    ),
+    ("human", "{history}{question}"),
 ])
 
 
@@ -340,6 +354,102 @@ def build_graph():
     return graph.compile()
 
 
+async def _answer_chitchat_pipeline(question: str, prompt_history: str) -> QueryResponse:
+    client = OllamaClient()
+    model, error = await client.choose_chat_model()
+    if not model:
+        step = AgentStep(
+            round=1,
+            kind="status",
+            title="本地模型不可用",
+            evidence_total=0,
+            note=error or "ollama_unavailable",
+        )
+        await emit_stream_event({"type": "step", "step": step.model_dump()})
+        return QueryResponse(
+            status="unavailable",
+            answer="本地模型当前不可用。",
+            citations=[],
+            confidence="none",
+            reason=error or "ollama_unavailable",
+            mode="pipeline",
+            trace=[step],
+        )
+
+    history = prompt_history.strip()
+    messages = CHITCHAT_PROMPT.format_messages(
+        history=f"对话上下文：\n{history}\n\n" if history else "",
+        question=question.strip(),
+    )
+    await emit_stream_event({"type": "status", "stage": "generating", "message": "正在生成回答…"})
+    started = time.perf_counter()
+    callback = get_stream_callback()
+    try:
+        if callback is not None and hasattr(client, "chat_stream"):
+            stream_params = inspect.signature(client.chat_stream).parameters
+            stream_kwargs: dict[str, Any] = {
+                "on_delta": lambda delta: emit_stream_event({"type": "delta", "delta": delta}),
+            }
+            if "thinking" in stream_params:
+                stream_kwargs["thinking"] = False
+            text = await client.chat_stream(
+                model,
+                messages[0].content,
+                messages[1].content,
+                **stream_kwargs,
+            )
+        else:
+            chat_params = inspect.signature(client.chat).parameters
+            if "thinking" in chat_params:
+                text = await client.chat(model, messages[0].content, messages[1].content, thinking=False)
+            else:
+                text = await client.chat(model, messages[0].content, messages[1].content)
+    except Exception:
+        logger.warning("Chitchat LLM call failed in pipeline mode", exc_info=True)
+        step = AgentStep(
+            round=1,
+            kind="status",
+            title="本地模型不可用",
+            evidence_total=0,
+            note="ollama_unavailable",
+        )
+        await emit_stream_event({"type": "step", "step": step.model_dump()})
+        return QueryResponse(
+            status="unavailable",
+            answer="本地模型当前不可用。",
+            citations=[],
+            confidence="none",
+            reason="ollama_unavailable",
+            mode="pipeline",
+            trace=[step],
+        )
+
+    elapsed_ms = max(0, int((time.perf_counter() - started) * 1000))
+    raw_usage = getattr(client, "last_usage", None)
+    usage = raw_usage if isinstance(raw_usage, TokenUsage) else None
+    step = AgentStep(
+        round=1,
+        kind="llm_answer",
+        title="生成最终回答",
+        model=str(model),
+        duration_ms=elapsed_ms,
+        evidence_total=0,
+        usage=usage,
+        note=error,
+    )
+    await emit_stream_event({"type": "step", "step": step.model_dump()})
+    return QueryResponse(
+        status="answered",
+        answer=(text or "").strip() or "您好！有什么我可以帮您的吗？",
+        citations=[],
+        confidence="none",
+        model=model,
+        reason=error,
+        mode="pipeline",
+        trace=[step],
+    )
+
+
 async def _run_pipeline(
     question: str,
     owner_id: UUID,
@@ -349,6 +459,8 @@ async def _run_pipeline(
     prompt_history: str | None,
     knowledge_base_ids: list[str] | None = None,
 ) -> QueryResponse:
+    if is_chitchat_utterance(question):
+        return await _answer_chitchat_pipeline(question, prompt_history or "")
     result = await build_graph().ainvoke(
         {
             "question": question,
@@ -479,6 +591,20 @@ async def run_query(
                 ],
             )
         except Exception:
+            logger.warning("AgentRunner failed; falling back to RAG pipeline", exc_info=True)
+            fallback_step = AgentStep(
+                round=0,
+                kind="status",
+                title="Agent 异常，已降级为 RAG 流程",
+                note="pipeline_fallback",
+            )
+            await emit_stream_event({"type": "clear_delta"})
+            await emit_stream_event({
+                "type": "status",
+                "stage": "fallback",
+                "message": "Agent 异常，已降级为 RAG 流程…",
+            })
+            await emit_stream_event({"type": "step", "step": fallback_step.model_dump()})
             result = await _run_pipeline(
                 question,
                 owner_id,
@@ -489,12 +615,7 @@ async def run_query(
                 knowledge_base_ids,
             )
             result.trace = [
-                AgentStep(
-                    round=0,
-                    kind="status",
-                    title="Agent 异常，已降级为 RAG 流程",
-                    note="pipeline_fallback",
-                ),
+                fallback_step,
                 *result.trace,
             ]
             return result
