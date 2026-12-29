@@ -24,7 +24,13 @@ import {
   useExternalStoreRuntime,
   type AppendMessage,
   type AssistantRuntime,
+  type DataMessagePartComponent,
+  type DataMessagePartProps,
+  type EmptyMessagePartProps,
+  type ReasoningMessagePartProps,
+  type TextMessagePartProps,
   type ThreadMessageLike,
+  type ToolCallMessagePartProps,
 } from "@assistant-ui/react";
 import {
   Activity,
@@ -60,7 +66,7 @@ import { DocumentFilter, type FilterDocument } from "@/components/document-filte
 import { KnowledgeBaseFilter, type FilterKnowledgeBase } from "@/components/knowledge-base-filter";
 import { DocumentMarkdown } from "@/components/document-markdown";
 import { TraceDrawer } from "@/components/trace-drawer";
-import type { ChatMessage, LiveToolCall } from "@/lib/chat-state";
+import type { ChatMessage } from "@/lib/chat-state";
 import type { AgentProfile } from "@/lib/platform-api";
 import { evidenceBanner } from "@/lib/query-presentation";
 import {
@@ -98,6 +104,293 @@ function useChatPanelContext() {
   return value;
 }
 
+type ThreadMessageLikePart = Exclude<ThreadMessageLike["content"], string>[number];
+type ToolCallLikePart = Extract<ThreadMessageLikePart, { type: "tool-call" }>;
+type ToolCallArgs = NonNullable<ToolCallLikePart["args"]>;
+
+type ToolArtifactMeta = {
+  duration_ms?: number;
+  hits?: number;
+  round?: number;
+};
+
+type LegacyStepData = {
+  title: string;
+  queries: string[];
+  newEvidence: number;
+  noteText: string | null;
+};
+
+type PendingStatusData = {
+  label: string;
+};
+
+type TraceMetaData = {
+  messageId: string;
+  summaryLabel: string;
+  hasUsage: boolean;
+  totalTokens: number;
+  totalDurationMs: number;
+  hasSteps: boolean;
+};
+
+function isSearchToolName(name: string): boolean {
+  return (
+    name === "search_knowledge" ||
+    name.startsWith("rag_retrieve") ||
+    name === "rag_hybrid_search"
+  );
+}
+
+function formatInlineArgs(args: Record<string, unknown> | undefined): string {
+  if (!args || Object.keys(args).length === 0) return "{}";
+  try {
+    return JSON.stringify(args, null, 2);
+  } catch {
+    return String(args);
+  }
+}
+
+function summarizeReasoningPreview(text: string): string {
+  const firstLine =
+    text
+      .split(/\r?\n/)
+      .map(line => line.replace(/^[#>*\-\s]+/, "").trim())
+      .find(Boolean) ?? "";
+  const compact = firstLine || text.replace(/\s+/g, " ").trim();
+  return compact.length > 60 ? `${compact.slice(0, 60)}…` : compact;
+}
+
+function parseSearchSnippets(result: unknown): string[] {
+  const raw =
+    typeof result === "string"
+      ? result.trim()
+      : result == null
+        ? ""
+        : formatInlineArgs(result as Record<string, unknown>);
+  if (!raw) return [];
+
+  let segments = raw
+    .split(/\n{2,}/)
+    .map(part => part.trim())
+    .filter(Boolean);
+  if (segments.length <= 1) {
+    const numbered = raw
+      .split(/(?=\[\d+\]\s)/)
+      .map(part => part.trim())
+      .filter(Boolean);
+    if (numbered.length > 1) {
+      segments = numbered;
+    }
+  }
+  return segments.map(seg => (seg.length > 800 ? `${seg.slice(0, 800)}…` : seg));
+}
+
+export function buildAssistantMessageParts(
+  message: ChatMessage,
+): readonly ThreadMessageLikePart[] {
+  const parts: ThreadMessageLikePart[] = [];
+  const steps = message.trace ?? [];
+  const isPending = message.status === "pending";
+  const isFailed = message.status === "failed";
+  const hasText = message.content.trim().length > 0;
+  const completedRounds = new Set<number>();
+  const roundThinkCounts = new Map<number, number>();
+  let thinkingCount = 0;
+  const toolNames: string[] = [];
+
+  for (let i = 0; i < steps.length; i += 1) {
+    const step = steps[i];
+    if (typeof step.round === "number" && step.round > 0) {
+      completedRounds.add(step.round);
+    }
+    const thought = step.thought?.trim();
+    if (thought) {
+      const occ = (roundThinkCounts.get(step.round) ?? 0) + 1;
+      roundThinkCounts.set(step.round, occ);
+      thinkingCount += 1;
+      parts.push({
+        type: "reasoning",
+        id: occ === 1 ? `think-round-${step.round}` : `think-round-${step.round}-${occ}`,
+        text: thought,
+        status: { type: "complete" },
+      });
+    }
+    const toolCalls = step.tool_calls ?? [];
+    for (let j = 0; j < toolCalls.length; j += 1) {
+      const call = toolCalls[j];
+      toolNames.push(call.name);
+      parts.push({
+        type: "tool-call",
+        toolCallId: call.id || `tool-round-${step.round}-${call.name}-${j}`,
+        toolName: call.name,
+        args: (call.arguments ?? {}) as ToolCallArgs,
+        argsText: formatInlineArgs(call.arguments),
+        result: call.result ?? "",
+        isError: call.status === "error",
+        artifact: {
+          duration_ms: call.duration_ms,
+          hits: call.hits,
+          round: step.round,
+        } satisfies ToolArtifactMeta,
+      });
+    }
+    const noteText = step.note ? TRACE_NOTES[step.note] ?? null : null;
+    if (toolCalls.length === 0 && (step.queries.length > 0 || noteText)) {
+      parts.push({
+        type: "data-legacy_step",
+        id: `legacy-step-${step.round}-${i}`,
+        data: {
+          title: stepLabel(step),
+          queries: step.queries,
+          newEvidence: step.new_evidence,
+          noteText,
+        } satisfies LegacyStepData,
+      });
+    }
+  }
+
+  const hasUnpersistedLiveTrace =
+    steps.length === 0 &&
+    Boolean(
+      message.liveThinking?.trim() ||
+        Object.keys(message.liveThinkingByRound ?? {}).length > 0 ||
+        message.liveToolCalls?.length,
+    );
+
+  if (isPending || isFailed || hasUnpersistedLiveTrace) {
+    const liveByRound: Record<number, string> = { ...(message.liveThinkingByRound ?? {}) };
+    if (Object.keys(liveByRound).length === 0 && message.liveThinking?.trim()) {
+      const fallbackRound = steps.length + 1;
+      liveByRound[fallbackRound] = message.liveThinking;
+    }
+    const liveTools = message.liveToolCalls ?? [];
+    const activeRoundSet = new Set<number>();
+    for (const roundKey of Object.keys(liveByRound)) {
+      const roundNum = Number(roundKey);
+      if (Number.isFinite(roundNum) && !completedRounds.has(roundNum)) {
+        activeRoundSet.add(roundNum);
+      }
+    }
+    for (const call of liveTools) {
+      const roundNum = call.round ?? steps.length + 1;
+      if (!completedRounds.has(roundNum)) {
+        activeRoundSet.add(roundNum);
+      }
+    }
+
+    const activeRounds = Array.from(activeRoundSet).sort((a, b) => a - b);
+    const latestActiveRound = activeRounds[activeRounds.length - 1];
+
+    for (const roundNum of activeRounds) {
+      const roundTools = liveTools.filter(
+        call => (call.round ?? steps.length + 1) === roundNum,
+      );
+      const roundThinking = (liveByRound[roundNum] ?? "").trim();
+      if (roundThinking) {
+        const occ = (roundThinkCounts.get(roundNum) ?? 0) + 1;
+        roundThinkCounts.set(roundNum, occ);
+        thinkingCount += 1;
+        const stillThinking =
+          isPending &&
+          roundNum === latestActiveRound &&
+          roundTools.length === 0 &&
+          !hasText;
+        parts.push({
+          type: "reasoning",
+          id: occ === 1 ? `think-round-${roundNum}` : `think-round-${roundNum}-${occ}`,
+          text: roundThinking,
+          status: stillThinking
+            ? { type: "running" }
+            : isFailed
+              ? { type: "incomplete", reason: "cancelled" }
+              : { type: "complete" },
+        });
+      }
+      for (let j = 0; j < roundTools.length; j += 1) {
+        const call = roundTools[j];
+        const isToolRunning = isPending && Boolean(call.running);
+        toolNames.push(call.name);
+        parts.push({
+          type: "tool-call",
+          toolCallId: call.id || `tool-round-${roundNum}-${call.name}-${j}`,
+          toolName: call.name,
+          args: (call.arguments ?? {}) as ToolCallArgs,
+          argsText: formatInlineArgs(call.arguments),
+          ...(isToolRunning ? {} : { result: call.result ?? "" }),
+          isError: call.status === "error",
+          artifact: {
+            duration_ms: call.duration_ms,
+            hits: call.hits,
+            round: roundNum,
+          } satisfies ToolArtifactMeta,
+        });
+      }
+    }
+  }
+
+  const hasProcessParts = parts.length > 0;
+  const hasActivePart = parts.some(
+    part =>
+      (part.type === "reasoning" && part.status?.type === "running") ||
+      (part.type === "tool-call" && part.result === undefined),
+  );
+
+  if (isPending && !hasText && hasProcessParts && !hasActivePart) {
+    parts.push({
+      type: "data-pending_status",
+      id: "pending-status",
+      data: {
+        label: message.stage || "正在思考…",
+      } satisfies PendingStatusData,
+    });
+  }
+
+  if (!isPending && (hasProcessParts || steps.length > 0)) {
+    const summary = summarizeTrace(steps);
+    const isOnlySearch =
+      summary.totalSearches > 0 &&
+      (toolNames.length === 0 || toolNames.every(isSearchToolName));
+
+    let summaryLabel = "直接回答";
+    if (isOnlySearch) {
+      summaryLabel = `检索过程 · ${summary.totalSearches} 次检索`;
+    } else if (toolNames.length > 0 && thinkingCount > 0) {
+      summaryLabel = `执行过程 · ${thinkingCount} 段思考 · ${toolNames.length} 次工具调用`;
+    } else if (toolNames.length > 0) {
+      summaryLabel = `执行过程 · ${toolNames.length} 次工具调用`;
+    } else if (thinkingCount > 0) {
+      summaryLabel = isFailed ? "思考过程（已中断）" : "已深度思考";
+    } else if (isFailed) {
+      summaryLabel = "执行过程（已中断）";
+    }
+
+    parts.push({
+      type: "data-trace_meta",
+      id: "trace-meta",
+      data: {
+        messageId: message.id,
+        summaryLabel,
+        hasUsage: summary.hasUsage,
+        totalTokens: summary.totalTokens,
+        totalDurationMs: summary.totalDurationMs,
+        hasSteps: steps.length > 0,
+      } satisfies TraceMetaData,
+    });
+  }
+
+  if (hasText) {
+    parts.push({
+      type: "text",
+      id: "answer-text",
+      text: message.content,
+      status: isPending ? { type: "running" } : { type: "complete" },
+    });
+  }
+
+  return parts;
+}
+
 function convertChatMessage(message: ChatMessage): ThreadMessageLike {
   const status =
     message.role === "assistant"
@@ -116,7 +409,12 @@ function convertChatMessage(message: ChatMessage): ThreadMessageLike {
     id: message.id,
     role: message.role,
     createdAt: new Date(message.created_at),
-    content: message.content ? [{ type: "text", text: message.content }] : [],
+    content:
+      message.role === "assistant"
+        ? buildAssistantMessageParts(message)
+        : message.content
+          ? [{ type: "text", text: message.content }]
+          : [],
     status,
     metadata: {
       custom: {
@@ -749,7 +1047,6 @@ const AssistantMessageItem = memo(function AssistantMessageItem() {
     sending,
     forkingMessageId,
     activeConversationId,
-    onInspect,
     onRetry,
     onRegenerate,
     onFork,
@@ -761,11 +1058,6 @@ const AssistantMessageItem = memo(function AssistantMessageItem() {
   const isPending = chatMessage.status === "pending";
   const isFailed = chatMessage.status === "failed";
   const isCompleted = chatMessage.status === "completed";
-  const hasLiveProcess = Boolean(
-    chatMessage.liveThinking?.trim() ||
-      (chatMessage.liveToolCalls && chatMessage.liveToolCalls.length > 0) ||
-      (chatMessage.trace && chatMessage.trace.length > 0),
-  );
   const canForkHere = Boolean(
     onFork && activeConversationId && !chatMessage.optimistic && !isPending && !sending,
   );
@@ -776,63 +1068,12 @@ const AssistantMessageItem = memo(function AssistantMessageItem() {
       <article>
         <div className="mb-1.5 flex items-center gap-2">
           <p className="text-xs font-medium text-[#5b6e6a]">知见助手</p>
-          {isPending && (
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-[#e6f4f1] px-2 py-0.5 text-[11px] font-medium text-[#14554d]">
-              <Loader2
-                className="h-3 w-3 animate-spin motion-reduce:animate-none"
-                strokeWidth={2}
-              />
-              {chatMessage.content
-                ? "流式输出中"
-                : chatMessage.stage || "正在思考…"}
-            </span>
-          )}
         </div>
 
-        {(isPending || isCompleted || hasLiveProcess) && (
-          <AgentProcessPanel
-            message={chatMessage}
-            isPending={isPending}
-            onInspect={() => onInspect(chatMessage.id)}
-          />
-        )}
-
-        {!isFailed && (
-          <MessagePrimitive.Parts>
-            {({ part }) => {
-              if (part.type !== "text") return null;
-              if (isPending && !part.text) {
-                if (hasLiveProcess) return null;
-                return (
-                  <div
-                    role="status"
-                    className="space-y-2.5 rounded-xl border border-[#dfeae6] bg-[#f6faf8] px-4 py-3.5"
-                  >
-                    <p className="text-sm text-[#5b6e6a]">
-                      {chatMessage.stage || "正在思考…"}
-                    </p>
-                    <div className="space-y-2">
-                      <div className="h-3 w-11/12 rounded bg-[#e4f0ec] animate-pulse motion-reduce:animate-none" />
-                      <div className="h-3 w-4/5 rounded bg-[#e4f0ec]/80 animate-pulse motion-reduce:animate-none" />
-                      <div className="h-3 w-3/5 rounded bg-[#e4f0ec]/60 animate-pulse motion-reduce:animate-none" />
-                    </div>
-                  </div>
-                );
-              }
-              return (
-                <div>
-                  <MemoDocumentMarkdown markdown={part.text} />
-                  {isPending && (
-                    <span
-                      aria-hidden="true"
-                      className="mt-1 inline-block h-4 w-1.5 rounded-xs bg-[#187a6e] align-middle animate-pulse motion-reduce:animate-none"
-                    />
-                  )}
-                </div>
-              );
-            }}
-          </MessagePrimitive.Parts>
-        )}
+        <MessagePrimitive.Parts
+          components={ASSISTANT_PART_COMPONENTS}
+          unstable_showEmptyOnNonTextEnd={false}
+        />
 
         <MessagePrimitive.Error>
           <ErrorPrimitive.Root className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#f0cfd1] bg-[#fdf2f2] px-3.5 py-2.5 text-sm text-[#c4363c]">
@@ -989,7 +1230,7 @@ function ToolIcon({ name, running, isError }: { name: string; running?: boolean;
   if (isError) {
     return <AlertCircle className="h-3.5 w-3.5 shrink-0 text-[#c4363c]" strokeWidth={1.75} />;
   }
-  if (name === "search_knowledge" || name.startsWith("rag_retrieve")) {
+  if (isSearchToolName(name)) {
     return <Search className="h-3.5 w-3.5 shrink-0 text-[#187a6e]" strokeWidth={1.75} />;
   }
   if (name === "list_documents" || name === "write_report") {
@@ -998,185 +1239,86 @@ function ToolIcon({ name, running, isError }: { name: string; running?: boolean;
   return <Wrench className="h-3.5 w-3.5 shrink-0 text-[#187a6e]" strokeWidth={1.75} />;
 }
 
-function formatInlineArgs(args: Record<string, unknown> | undefined): string {
-  if (!args || Object.keys(args).length === 0) return "{}";
-  try {
-    return JSON.stringify(args, null, 2);
-  } catch {
-    return String(args);
-  }
-}
+const PendingStatusBar = memo(function PendingStatusBar({ label }: { label: string }) {
+  return (
+    <div
+      role="status"
+      data-part-type="pending-status"
+      className="mb-1.5 flex items-center gap-2 rounded-lg border border-[#e6efec] bg-[#f8fbfa] px-2.5 py-1.5 text-xs text-[#5b6e6a]"
+    >
+      <Loader2
+        className="h-3.5 w-3.5 shrink-0 animate-spin text-[#187a6e] motion-reduce:animate-none"
+        strokeWidth={2}
+      />
+      <span className="truncate font-medium">{label}</span>
+    </div>
+  );
+});
 
-type TimelineItem =
-  | {
-      type: "thinking";
-      key: string;
-      round: number;
-      text: string;
-      running: boolean;
-    }
-  | {
-      type: "tool";
-      key: string;
-      round: number;
-      invocation: LiveToolCall;
-    }
-  | {
-      type: "legacy_step";
-      key: string;
-      round: number;
-      title: string;
-      queries: string[];
-      newEvidence: number;
-      noteText: string | null;
-    };
+const AssistantEmptyPart = memo(function AssistantEmptyPart({
+  status,
+}: EmptyMessagePartProps) {
+  const { messagesById } = useChatPanelContext();
+  const messageId = useAuiState(({ message }) => message.id);
+  if (status.type !== "running") return null;
+  const stage = messagesById.get(messageId)?.stage || "正在思考…";
+  return <PendingStatusBar label={stage} />;
+});
 
-function buildChronologicalTimeline(message: ChatMessage, isPending: boolean): TimelineItem[] {
-  const items: TimelineItem[] = [];
-  const steps = message.trace ?? [];
-  const completedRounds = new Set<number>();
-
-  for (let i = 0; i < steps.length; i += 1) {
-    const step = steps[i];
-    if (typeof step.round === "number" && step.round > 0) {
-      completedRounds.add(step.round);
-    }
-    const thought = step.thought?.trim();
-    if (thought) {
-      items.push({
-        type: "thinking",
-        key: `think-step-${step.round}-${i}`,
-        round: step.round,
-        text: thought,
-        running: false,
-      });
-    }
-    const toolCalls = step.tool_calls ?? [];
-    for (let j = 0; j < toolCalls.length; j += 1) {
-      const call = toolCalls[j];
-      items.push({
-        type: "tool",
-        key: `tool-step-${step.round}-${call.id ?? `${call.name}-${j}`}`,
-        round: step.round,
-        invocation: { ...call, round: step.round, running: false },
-      });
-    }
-    const noteText = step.note ? TRACE_NOTES[step.note] ?? null : null;
-    if (toolCalls.length === 0 && (step.queries.length > 0 || noteText)) {
-      items.push({
-        type: "legacy_step",
-        key: `legacy-step-${step.round}-${i}`,
-        round: step.round,
-        title: stepLabel(step),
-        queries: step.queries,
-        newEvidence: step.new_evidence,
-        noteText,
-      });
-    }
-  }
-
-  const hasUnpersistedLiveTrace =
-    steps.length === 0 &&
-    Boolean(
-      message.liveThinking?.trim() ||
-        Object.keys(message.liveThinkingByRound ?? {}).length > 0 ||
-        message.liveToolCalls?.length,
-    );
-  if (!isPending && message.status !== "failed" && !hasUnpersistedLiveTrace) {
-    return items;
-  }
-
-  const liveByRound: Record<number, string> = { ...(message.liveThinkingByRound ?? {}) };
-  if (Object.keys(liveByRound).length === 0 && message.liveThinking?.trim()) {
-    const fallbackRound = steps.length + 1;
-    liveByRound[fallbackRound] = message.liveThinking;
-  }
-  const liveTools = message.liveToolCalls ?? [];
-  const activeRoundSet = new Set<number>();
-  for (const roundKey of Object.keys(liveByRound)) {
-    const roundNum = Number(roundKey);
-    if (Number.isFinite(roundNum) && !completedRounds.has(roundNum)) {
-      activeRoundSet.add(roundNum);
-    }
-  }
-  for (const call of liveTools) {
-    const roundNum = call.round ?? steps.length + 1;
-    if (!completedRounds.has(roundNum)) {
-      activeRoundSet.add(roundNum);
-    }
-  }
-
-  const activeRounds = Array.from(activeRoundSet).sort((a, b) => a - b);
-  const latestActiveRound = activeRounds[activeRounds.length - 1];
-
-  for (const roundNum of activeRounds) {
-    const roundTools = liveTools.filter(call => (call.round ?? steps.length + 1) === roundNum);
-    const roundThinking = (liveByRound[roundNum] ?? "").trim();
-    if (roundThinking) {
-      const stillThinking =
-        isPending &&
-        roundNum === latestActiveRound &&
-        roundTools.length === 0 &&
-        !message.content;
-      items.push({
-        type: "thinking",
-        key: `think-live-${roundNum}`,
-        round: roundNum,
-        text: roundThinking,
-        running: stillThinking,
-      });
-    }
-    for (let j = 0; j < roundTools.length; j += 1) {
-      const call = roundTools[j];
-      items.push({
-        type: "tool",
-        key: `tool-live-${roundNum}-${call.id ?? `${call.name}-${j}`}`,
-        round: roundNum,
-        invocation: isPending ? call : { ...call, running: false },
-      });
-    }
-  }
-
-  return items;
-}
-
-const ThinkingStepCard = memo(function ThinkingStepCard({
+const ReasoningPart = memo(function ReasoningPart({
   text,
-  running,
-}: {
-  text: string;
-  running: boolean;
-}) {
-  const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
+  status,
+}: ReasoningMessagePartProps) {
+  const [isOpen, setIsOpen] = useState(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const isOpen = userExpanded ?? running;
+  const stickyBottomRef = useRef(true);
+  const isRunning = status.type === "running";
+  const preview = useMemo(() => summarizeReasoningPreview(text), [text]);
 
   useEffect(() => {
-    if (!running) return;
+    if (!isRunning || !isOpen || !stickyBottomRef.current) return;
     const el = scrollRef.current;
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [running, text]);
+  }, [isRunning, isOpen, text]);
+
+  const handleToggle = () => {
+    setIsOpen(current => {
+      const next = !current;
+      if (next) {
+        stickyBottomRef.current = true;
+      }
+      return next;
+    });
+  };
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stickyBottomRef.current = distanceFromBottom <= 16;
+  };
 
   return (
     <div
+      data-part-type="reasoning"
       data-timeline-item="thinking"
-      className="rounded-lg border border-[#e3edea] bg-white px-2.5 py-1.5 text-xs"
+      className="mb-1.5 rounded-lg border border-[#e6efec] bg-[#f8fbfa] px-2.5 py-1.5 text-xs transition-colors hover:border-[#d5e5e0]"
     >
       <button
         type="button"
         aria-expanded={isOpen}
-        onClick={() => setUserExpanded(!isOpen)}
+        onClick={handleToggle}
         className="flex w-full items-center justify-between gap-2 text-left select-none"
       >
-        <div className="flex min-w-0 items-center gap-1.5">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
           {isOpen ? (
             <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#5b6e6a]" strokeWidth={1.75} />
           ) : (
             <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#5b6e6a]" strokeWidth={1.75} />
           )}
-          {running ? (
+          {isRunning ? (
             <Loader2
               className="h-3.5 w-3.5 shrink-0 animate-spin text-[#187a6e] motion-reduce:animate-none"
               strokeWidth={2}
@@ -1184,25 +1326,24 @@ const ThinkingStepCard = memo(function ThinkingStepCard({
           ) : (
             <Brain className="h-3.5 w-3.5 shrink-0 text-[#187a6e]" strokeWidth={1.75} />
           )}
-          <span className="font-medium text-[#162422]">
-            {running ? "思考中…" : "思考过程"}
+          <span className="shrink-0 whitespace-nowrap font-medium text-[#162422]">
+            {isRunning ? "思考中…" : "思考过程"}
           </span>
-          {!isOpen && (
-            <span className="truncate text-[#849994]">
-              {text.replace(/\s+/g, " ").slice(0, 48)}
-            </span>
+          {!isOpen && preview && (
+            <span className="min-w-0 flex-1 truncate text-[#7b918c]">{preview}</span>
           )}
         </div>
-        <span className="shrink-0 text-[11px] text-[#5b6e6a]">
-          {running ? "流式思考" : isOpen ? "收起" : "展开"}
+        <span className="shrink-0 whitespace-nowrap text-[11px] text-[#7b918c]">
+          {isOpen ? "收起" : "展开"}
         </span>
       </button>
 
       {isOpen && (
-        <div className="mt-2 border-t border-[#ebf2ef] pt-2">
+        <div className="mt-2 border-t border-[#e8f0ed] pt-2">
           <div
             ref={scrollRef}
-            className="max-h-56 overflow-y-auto border-l-2 border-[#187a6e]/35 pl-2.5 whitespace-pre-wrap text-xs leading-relaxed text-[#475b57]"
+            onScroll={handleScroll}
+            className="max-h-60 overflow-y-auto border-l-2 border-[#187a6e]/30 pl-2.5 whitespace-pre-wrap text-xs leading-relaxed text-[#475b57]"
           >
             {text}
           </div>
@@ -1212,19 +1353,38 @@ const ThinkingStepCard = memo(function ThinkingStepCard({
   );
 });
 
-const InlineToolCallRow = memo(function InlineToolCallRow({ invocation }: { invocation: LiveToolCall }) {
+const SearchKnowledgeToolUI = memo(function SearchKnowledgeToolUI({
+  toolName,
+  args,
+  argsText,
+  result,
+  isError,
+  status,
+  artifact,
+}: ToolCallMessagePartProps) {
   const [expanded, setExpanded] = useState(false);
-  const isError = invocation.status === "error";
-  const preview = summarizeToolArgs(invocation.name, invocation.arguments);
-  const resultPreview =
-    invocation.result && invocation.result.length > 420
-      ? `${invocation.result.slice(0, 420)}…`
-      : invocation.result;
+  const isRunning = result === undefined && status.type === "running";
+  const meta = (artifact ?? {}) as ToolArtifactMeta;
+  const typedArgs = (args ?? {}) as Record<string, unknown>;
+  const queryText = typeof typedArgs.query === "string" ? typedArgs.query.trim() : "";
+  const topK = typeof typedArgs.top_k === "number" ? typedArgs.top_k : null;
+  const snippets = useMemo(
+    () => (isRunning ? [] : parseSearchSnippets(result)),
+    [isRunning, result],
+  );
+  const hitCount =
+    typeof meta.hits === "number"
+      ? meta.hits
+      : snippets.length > 0
+        ? snippets.length
+        : null;
 
   return (
     <div
+      data-part-type="tool-call"
+      data-tool-ui="search"
       data-timeline-item="tool"
-      className="rounded-lg border border-[#e3edea] bg-white px-2.5 py-1.5 text-xs"
+      className="mb-1.5 rounded-lg border border-[#e6efec] bg-[#f8fbfa] px-2.5 py-1.5 text-xs transition-colors hover:border-[#d5e5e0]"
     >
       <button
         type="button"
@@ -1232,20 +1392,145 @@ const InlineToolCallRow = memo(function InlineToolCallRow({ invocation }: { invo
         onClick={() => setExpanded(current => !current)}
         className="flex w-full items-center justify-between gap-2 text-left select-none"
       >
-        <div className="flex min-w-0 items-center gap-1.5">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
           {expanded ? (
             <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#5b6e6a]" strokeWidth={1.75} />
           ) : (
             <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#5b6e6a]" strokeWidth={1.75} />
           )}
-          <ToolIcon name={invocation.name} running={invocation.running} isError={isError} />
-          <span className="font-medium text-[#162422]">{friendlyToolName(invocation.name)}</span>
-          {preview && (
-            <span className="truncate text-[#5b6e6a]">{preview}</span>
+          <ToolIcon name={toolName} running={isRunning} isError={isError} />
+          <span className="shrink-0 whitespace-nowrap font-medium text-[#162422]">
+            {friendlyToolName(toolName)}
+          </span>
+          {queryText && (
+            <span className="min-w-0 flex-1 truncate text-[#5b6e6a]">
+              “{queryText.slice(0, 48)}”
+            </span>
           )}
         </div>
         <div className="flex shrink-0 items-center gap-2 text-[11px] tabular-nums text-[#5b6e6a]">
-          {invocation.running ? (
+          {isRunning ? (
+            <span className="text-[#187a6e]">检索中…</span>
+          ) : (
+            <>
+              {isError ? (
+                <span className="text-[#c4363c]">失败</span>
+              ) : (
+                <span className="inline-flex items-center gap-0.5 text-[#16794f]">
+                  <CheckCircle2 className="h-3 w-3" strokeWidth={1.75} />
+                  {hitCount !== null ? `命中 ${hitCount} 条` : "完成"}
+                </span>
+              )}
+              {typeof meta.duration_ms === "number" && meta.duration_ms > 0 && (
+                <span>{formatDuration(meta.duration_ms)}</span>
+              )}
+            </>
+          )}
+        </div>
+      </button>
+
+      {expanded && (
+        <div className="mt-2 space-y-2 border-t border-[#e8f0ed] pt-2">
+          {queryText && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
+              <p className="font-medium text-[#162422]">
+                检索词：<span className="font-normal text-[#475b57]">{queryText}</span>
+              </p>
+              {topK !== null && (
+                <span className="text-[#7b918c]">top_k: {topK}</span>
+              )}
+            </div>
+          )}
+
+          {!isRunning && (
+            <div>
+              <p className="mb-1 text-[10px] font-medium text-[#5b6e6a]">命中片段</p>
+              {snippets.length > 0 ? (
+                <div className="max-h-56 space-y-1.5 overflow-y-auto">
+                  {snippets.map((snippet, index) => (
+                    <div
+                      key={index}
+                      className="rounded border border-[#edf3f1] border-l-2 border-l-[#187a6e]/40 bg-white px-2.5 py-1.5 text-[11px] leading-5 text-[#162422] whitespace-pre-wrap break-words"
+                    >
+                      {snippet}
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="rounded border border-[#edf3f1] bg-white px-2.5 py-1.5 text-[11px] text-[#7b918c]">
+                  （无命中片段）
+                </p>
+              )}
+            </div>
+          )}
+
+          <div>
+            <p className="mb-0.5 flex items-center gap-1 font-mono text-[10px] text-[#5b6e6a]">
+              <Terminal className="h-3 w-3" strokeWidth={1.75} />
+              {toolName} · 原始参数
+            </p>
+            <pre className="overflow-x-auto rounded border border-[#edf3f1] bg-white px-2 py-1.5 font-mono text-[11px] leading-4 text-[#162422] whitespace-pre-wrap break-all">
+              {argsText || formatInlineArgs(typedArgs)}
+            </pre>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+});
+
+const GenericToolFallback = memo(function GenericToolFallback(
+  props: ToolCallMessagePartProps,
+) {
+  const [expanded, setExpanded] = useState(false);
+
+  if (isSearchToolName(props.toolName)) {
+    return <SearchKnowledgeToolUI {...props} />;
+  }
+
+  const { toolName, args, argsText, result, isError, status, artifact } = props;
+  const isRunning = result === undefined && status.type === "running";
+  const meta = (artifact ?? {}) as ToolArtifactMeta;
+  const typedArgs = (args ?? {}) as Record<string, unknown>;
+  const preview = summarizeToolArgs(toolName, typedArgs);
+  const rawResult =
+    typeof result === "string"
+      ? result
+      : result == null
+        ? ""
+        : formatInlineArgs(result as Record<string, unknown>);
+  const resultPreview =
+    rawResult && rawResult.length > 800 ? `${rawResult.slice(0, 800)}…` : rawResult;
+
+  return (
+    <div
+      data-part-type="tool-call"
+      data-tool-ui="fallback"
+      data-timeline-item="tool"
+      className="mb-1.5 rounded-lg border border-[#e6efec] bg-[#f8fbfa] px-2.5 py-1.5 text-xs transition-colors hover:border-[#d5e5e0]"
+    >
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={() => setExpanded(current => !current)}
+        className="flex w-full items-center justify-between gap-2 text-left select-none"
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          {expanded ? (
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#5b6e6a]" strokeWidth={1.75} />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#5b6e6a]" strokeWidth={1.75} />
+          )}
+          <ToolIcon name={toolName} running={isRunning} isError={isError} />
+          <span className="shrink-0 whitespace-nowrap font-medium text-[#162422]">
+            {friendlyToolName(toolName)}
+          </span>
+          {preview && (
+            <span className="min-w-0 flex-1 truncate text-[#5b6e6a]">{preview}</span>
+          )}
+        </div>
+        <div className="flex shrink-0 items-center gap-2 text-[11px] tabular-nums text-[#5b6e6a]">
+          {isRunning ? (
             <span className="text-[#187a6e]">执行中…</span>
           ) : (
             <>
@@ -1254,14 +1539,11 @@ const InlineToolCallRow = memo(function InlineToolCallRow({ invocation }: { invo
               ) : (
                 <span className="inline-flex items-center gap-0.5 text-[#16794f]">
                   <CheckCircle2 className="h-3 w-3" strokeWidth={1.75} />
-                  {typeof invocation.hits === "number" &&
-                  (invocation.name === "search_knowledge" || invocation.name.startsWith("rag_retrieve"))
-                    ? `命中 ${invocation.hits} 条`
-                    : "完成"}
+                  完成
                 </span>
               )}
-              {typeof invocation.duration_ms === "number" && invocation.duration_ms > 0 && (
-                <span>{formatDuration(invocation.duration_ms)}</span>
+              {typeof meta.duration_ms === "number" && meta.duration_ms > 0 && (
+                <span>{formatDuration(meta.duration_ms)}</span>
               )}
             </>
           )}
@@ -1269,20 +1551,20 @@ const InlineToolCallRow = memo(function InlineToolCallRow({ invocation }: { invo
       </button>
 
       {expanded && (
-        <div className="mt-2 space-y-1.5 border-t border-[#ebf2ef] pt-2">
+        <div className="mt-2 space-y-2 border-t border-[#e8f0ed] pt-2">
           <div>
             <p className="mb-0.5 flex items-center gap-1 font-mono text-[10px] text-[#5b6e6a]">
               <Terminal className="h-3 w-3" strokeWidth={1.75} />
-              {invocation.name} · 参数
+              {toolName} · 参数
             </p>
-            <pre className="overflow-x-auto rounded bg-[#f6faf8] px-2 py-1.5 font-mono text-[11px] leading-4 text-[#162422] whitespace-pre-wrap break-all">
-              {formatInlineArgs(invocation.arguments)}
+            <pre className="overflow-x-auto rounded border border-[#edf3f1] bg-white px-2 py-1.5 font-mono text-[11px] leading-4 text-[#162422] whitespace-pre-wrap break-all">
+              {argsText || formatInlineArgs(typedArgs)}
             </pre>
           </div>
-          {!invocation.running && (
+          {!isRunning && (
             <div>
               <p className="mb-0.5 text-[10px] font-medium text-[#5b6e6a]">返回结果</p>
-              <pre className="max-h-40 overflow-y-auto rounded bg-[#f6faf8] px-2 py-1.5 font-mono text-[11px] leading-4 text-[#162422] whitespace-pre-wrap break-words">
+              <pre className="max-h-48 overflow-y-auto rounded border border-[#edf3f1] bg-white px-2 py-1.5 font-mono text-[11px] leading-4 text-[#162422] whitespace-pre-wrap break-words">
                 {resultPreview || "（无返回内容）"}
               </pre>
             </div>
@@ -1293,149 +1575,107 @@ const InlineToolCallRow = memo(function InlineToolCallRow({ invocation }: { invo
   );
 });
 
-const AgentProcessPanel = memo(function AgentProcessPanel({
-  message,
-  isPending,
-  onInspect,
-}: {
-  message: ChatMessage;
-  isPending: boolean;
-  onInspect: () => void;
-}) {
-  const steps = message.trace ?? [];
-  const summary = useMemo(() => summarizeTrace(steps), [steps]);
-  const timeline = useMemo(
-    () => buildChronologicalTimeline(message, isPending),
-    [message, isPending],
+const LegacyStepPart = memo(function LegacyStepPart({
+  data,
+}: DataMessagePartProps<LegacyStepData>) {
+  return (
+    <div
+      data-part-type="legacy-step"
+      data-timeline-item="legacy_step"
+      className="mb-1.5 rounded-lg border border-[#e6efec] bg-[#f8fbfa] px-2.5 py-1.5 text-xs"
+    >
+      <p className="font-medium text-[#162422]">
+        {data.title}
+        {data.newEvidence ? ` · 新增 ${data.newEvidence} 条证据` : ""}
+      </p>
+      {data.queries.length > 0 && (
+        <p className="mt-1 text-[#5b6e6a]">查询：{data.queries.join("；")}</p>
+      )}
+      {data.noteText && <p className="mt-1 text-[#9a5b13]">{data.noteText}</p>}
+    </div>
   );
+});
 
-  if (!isPending && timeline.length === 0 && steps.length === 0) return null;
-  if (isPending && timeline.length === 0 && Boolean(message.content)) return null;
+const PendingStatusPart = memo(function PendingStatusPart({
+  data,
+}: DataMessagePartProps<PendingStatusData>) {
+  return <PendingStatusBar label={data.label} />;
+});
 
-  const toolItems = timeline.filter(
-    (item): item is Extract<TimelineItem, { type: "tool" }> => item.type === "tool",
-  );
-  const thinkingCount = timeline.filter(item => item.type === "thinking").length;
-  const isOnlySearch =
-    summary.totalSearches > 0 &&
-    (toolItems.length === 0 ||
-      toolItems.every(
-        item =>
-          item.invocation.name === "search_knowledge" ||
-          item.invocation.name.startsWith("rag_retrieve"),
-      ));
-
-  let summaryLabel: string;
-  if (isPending) {
-    const runningTool = toolItems.find(item => item.invocation.running);
-    if (runningTool) {
-      summaryLabel = `正在调用 ${friendlyToolName(runningTool.invocation.name)}…`;
-    } else if (timeline.some(item => item.type === "thinking" && item.running)) {
-      summaryLabel = "思考中…";
-    } else if (message.content) {
-      summaryLabel = "正在生成回答…";
-    } else {
-      summaryLabel = message.stage || "正在思考…";
-    }
-  } else if (isOnlySearch) {
-    summaryLabel = `检索过程 · ${summary.totalSearches} 次检索`;
-  } else if (toolItems.length > 0 && thinkingCount > 0) {
-    summaryLabel = `执行过程 · ${thinkingCount} 段思考 · ${toolItems.length} 次工具调用`;
-  } else if (toolItems.length > 0) {
-    summaryLabel = `执行过程 · ${toolItems.length} 次工具调用`;
-  } else if (thinkingCount > 0) {
-    summaryLabel = message.status === "failed" ? "思考过程（已中断）" : "已深度思考";
-  } else if (message.status === "failed") {
-    summaryLabel = "执行过程（已中断）";
-  } else {
-    summaryLabel = "直接回答";
-  }
+const TraceMetaPart = memo(function TraceMetaPart({
+  data,
+}: DataMessagePartProps<TraceMetaData>) {
+  const { onInspect } = useChatPanelContext();
 
   return (
     <div
-      data-agent-process="true"
-      className="mb-3 space-y-1.5 rounded-xl border border-[#dfeae6] bg-[#f6faf8] p-2.5 text-xs"
+      data-part-type="trace-meta"
+      className="mb-2 flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px] text-[#6d827e]"
     >
-      {timeline.length > 0 && (
-        <div className="space-y-1.5">
-          {timeline.map(item => {
-            if (item.type === "thinking") {
-              return (
-                <ThinkingStepCard
-                  key={item.key}
-                  text={item.text}
-                  running={item.running}
-                />
-              );
-            }
-            if (item.type === "tool") {
-              return <InlineToolCallRow key={item.key} invocation={item.invocation} />;
-            }
-            return (
-              <div
-                key={item.key}
-                data-timeline-item="legacy_step"
-                className="rounded-lg border border-[#e3edea] bg-white px-2.5 py-1.5 text-xs"
-              >
-                <p className="font-medium text-[#162422]">
-                  {item.title}
-                  {item.newEvidence ? ` · 新增 ${item.newEvidence} 条证据` : ""}
-                </p>
-                {item.queries.length > 0 && (
-                  <p className="mt-1 text-[#5b6e6a]">查询：{item.queries.join("；")}</p>
-                )}
-                {item.noteText && (
-                  <p className="mt-1 text-[#9a5b13]">{item.noteText}</p>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      )}
+      <span className="truncate font-medium">{data.summaryLabel}</span>
 
-      <div
-        className={`flex flex-wrap items-center justify-between gap-2 ${
-          timeline.length > 0 ? "border-t border-[#e4efeb] pt-2" : ""
-        }`}
-      >
-        <div className="inline-flex min-w-0 items-center gap-1.5 font-medium text-[#5b6e6a]">
-          {isPending ? (
-            <Loader2
-              className="h-3.5 w-3.5 shrink-0 animate-spin text-[#187a6e] motion-reduce:animate-none"
-              strokeWidth={2}
-            />
-          ) : (
-            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#187a6e]" strokeWidth={1.75} />
-          )}
-          <span className="truncate">{summaryLabel}</span>
-        </div>
-
-        {!isPending && (
-          <div className="flex shrink-0 items-center gap-2.5">
-            {(summary.hasUsage || summary.totalDurationMs > 0) && (
-              <span className="inline-flex items-center gap-1.5 text-[11px] tabular-nums text-[#5b6e6a]">
-                {summary.hasUsage && <span>{formatTokens(summary.totalTokens)} tokens</span>}
-                {summary.hasUsage && summary.totalDurationMs > 0 && (
-                  <span className="text-[#c7ddd7]">·</span>
-                )}
-                {summary.totalDurationMs > 0 && (
-                  <span>{formatDuration(summary.totalDurationMs)}</span>
-                )}
-              </span>
+      <div className="flex shrink-0 items-center gap-2.5">
+        {(data.hasUsage || data.totalDurationMs > 0) && (
+          <span className="inline-flex items-center gap-1.5 tabular-nums">
+            {data.hasUsage && <span>{formatTokens(data.totalTokens)} tokens</span>}
+            {data.hasUsage && data.totalDurationMs > 0 && (
+              <span className="text-[#c7ddd7]">·</span>
             )}
-            {steps.length > 0 && (
-              <button
-                type="button"
-                onClick={onInspect}
-                className="inline-flex items-center gap-1 rounded-lg border border-[#d7e5e0] bg-white px-2 py-0.5 text-[11px] font-medium text-[#187a6e] transition-colors hover:border-[#187a6e]/40 hover:bg-[#e6f4f1] hover:text-[#14554d]"
-              >
-                <Activity className="h-3 w-3" strokeWidth={1.75} />
-                查看执行详情
-              </button>
+            {data.totalDurationMs > 0 && (
+              <span>{formatDuration(data.totalDurationMs)}</span>
             )}
-          </div>
+          </span>
+        )}
+        {data.hasSteps && (
+          <button
+            type="button"
+            onClick={() => onInspect(data.messageId)}
+            className="inline-flex items-center gap-1 rounded-md border border-[#d7e5e0] bg-white px-2 py-0.5 text-[11px] font-medium text-[#187a6e] transition-colors hover:border-[#187a6e]/40 hover:bg-[#e6f4f1] hover:text-[#14554d]"
+          >
+            <Activity className="h-3 w-3" strokeWidth={1.75} />
+            查看执行详情
+          </button>
         )}
       </div>
     </div>
   );
 });
+
+const AssistantTextPart = memo(function AssistantTextPart({
+  text,
+  status,
+}: TextMessagePartProps) {
+  return (
+    <div data-part-type="text">
+      <MemoDocumentMarkdown markdown={text} />
+      {status.type === "running" && (
+        <span
+          data-streaming-cursor="true"
+          aria-hidden="true"
+          className="mt-1 inline-block h-4 w-1.5 rounded-xs bg-[#187a6e] align-middle animate-pulse motion-reduce:animate-none"
+        />
+      )}
+    </div>
+  );
+});
+
+const ASSISTANT_PART_COMPONENTS = {
+  Empty: AssistantEmptyPart,
+  Reasoning: ReasoningPart,
+  Text: AssistantTextPart,
+  tools: {
+    by_name: {
+      search_knowledge: SearchKnowledgeToolUI,
+      rag_retrieve: SearchKnowledgeToolUI,
+      rag_hybrid_search: SearchKnowledgeToolUI,
+    },
+    Fallback: GenericToolFallback,
+  },
+  data: {
+    by_name: {
+      legacy_step: LegacyStepPart as DataMessagePartComponent,
+      pending_status: PendingStatusPart as DataMessagePartComponent,
+      trace_meta: TraceMetaPart as DataMessagePartComponent,
+    },
+  },
+};

@@ -428,7 +428,10 @@ describe("ChatPanel evidence confidence", () => {
       />,
     ));
 
-    expect(container.textContent).toContain("流式输出中");
+    expect(container.textContent).not.toContain("流式输出中");
+    expect(container.querySelector('[data-part-type="pending-status"]')).toBeNull();
+    expect(container.querySelector('[data-part-type="trace-meta"]')).toBeNull();
+    expect(container.querySelector('[data-streaming-cursor="true"]')).not.toBeNull();
     expect(container.textContent).toContain("正在输出的片段");
     expect(container.textContent).toContain("停止");
 
@@ -531,7 +534,7 @@ describe("ChatPanel evidence confidence", () => {
     const onToggleThinking = vi.fn();
     const root = createRoot(container);
 
-    // 1. While pending: live thinking and running tool call expand automatically above body.
+    // 1. While pending: thinking and tool rows stay collapsed by default and can be expanded on click.
     act(() => root.render(
       <ChatPanel
         messages={[
@@ -575,11 +578,30 @@ describe("ChatPanel evidence confidence", () => {
       />,
     ));
 
-    const processPanel = container.querySelector('[data-agent-process="true"]');
-    expect(processPanel).not.toBeNull();
-    expect(processPanel?.textContent).toContain("正在调用 知识库检索");
-    expect(processPanel?.textContent).toContain("先查看用户的知识库文档");
-    expect(processPanel?.textContent).toContain("执行中…");
+    const reasoningPart = container.querySelector('[data-part-type="reasoning"]');
+    const searchPart = container.querySelector('[data-part-type="tool-call"][data-tool-ui="search"]');
+    expect(reasoningPart).not.toBeNull();
+    expect(searchPart).not.toBeNull();
+    expect(container.textContent).not.toContain("正在调用 知识库检索");
+    expect(searchPart?.textContent).toContain("知识库检索");
+    expect(searchPart?.textContent).toContain("“发布规范”");
+    expect(searchPart?.textContent).toContain("检索中…");
+
+    const thinkingBtn = reasoningPart?.querySelector<HTMLButtonElement>("button[aria-expanded]");
+    expect(thinkingBtn?.getAttribute("aria-expanded")).toBe("false");
+    act(() => {
+      thinkingBtn?.click();
+    });
+    expect(thinkingBtn?.getAttribute("aria-expanded")).toBe("true");
+    expect(reasoningPart?.textContent).toContain("先查看用户的知识库文档");
+
+    const toolBtn = searchPart?.querySelector<HTMLButtonElement>("button[aria-expanded]");
+    expect(toolBtn?.getAttribute("aria-expanded")).toBe("false");
+    act(() => {
+      toolBtn?.click();
+    });
+    expect(toolBtn?.getAttribute("aria-expanded")).toBe("true");
+    expect(searchPart?.textContent).toContain("检索词：发布规范");
 
     const thinkingToggle = Array.from(container.querySelectorAll("button")).find(
       button => button.textContent?.includes("深度思考"),
@@ -634,16 +656,17 @@ describe("ChatPanel evidence confidence", () => {
       />,
     ));
 
-    const completedPanel = container.querySelector('[data-agent-process="true"]');
-    expect(completedPanel?.textContent).toContain("已深度思考");
-    expect(completedPanel?.textContent).not.toContain("检索过程 · 0 次检索");
-    const toggleBtn = completedPanel?.querySelector<HTMLButtonElement>("button[aria-expanded]");
+    const completedReasoning = container.querySelector('[data-part-type="reasoning"]');
+    const completedMeta = container.querySelector('[data-part-type="trace-meta"]');
+    expect(completedMeta?.textContent).toContain("已深度思考");
+    expect(completedMeta?.textContent).not.toContain("检索过程 · 0 次检索");
+    const toggleBtn = completedReasoning?.querySelector<HTMLButtonElement>("button[aria-expanded]");
     expect(toggleBtn?.getAttribute("aria-expanded")).toBe("false");
     act(() => {
       toggleBtn?.click();
     });
     expect(toggleBtn?.getAttribute("aria-expanded")).toBe("true");
-    expect(completedPanel?.textContent).toContain("用户只是打招呼，直接礼貌回复。");
+    expect(completedReasoning?.textContent).toContain("用户只是打招呼，直接礼貌回复。");
 
     act(() => root.unmount());
   });
@@ -794,10 +817,16 @@ describe("ChatPanel evidence confidence", () => {
       />,
     ));
 
-    const panel = container.querySelector('[data-agent-process="true"]');
-    expect(panel).not.toBeNull();
-    expect(panel?.textContent).toContain("中断前的思考摘要");
-    expect(panel?.textContent).toContain("思考过程（已中断）");
+    const reasoningPart = container.querySelector('[data-part-type="reasoning"]');
+    const metaPart = container.querySelector('[data-part-type="trace-meta"]');
+    expect(reasoningPart).not.toBeNull();
+    const toggleBtn = reasoningPart?.querySelector<HTMLButtonElement>("button[aria-expanded]");
+    expect(toggleBtn?.getAttribute("aria-expanded")).toBe("false");
+    act(() => {
+      toggleBtn?.click();
+    });
+    expect(reasoningPart?.textContent).toContain("中断前的思考摘要");
+    expect(metaPart?.textContent).toContain("思考过程（已中断）");
     expect(container.textContent).toContain("已停止生成");
     act(() => root.unmount());
   });
@@ -910,6 +939,410 @@ describe("ChatPanel evidence confidence", () => {
     });
 
     expect(onSelectAgent).toHaveBeenCalledWith("agent-ops");
+    act(() => root.unmount());
+  });
+
+  it("renders Typed Message Parts with sticky scroll override, search Tool UI, and live-to-persisted parity", () => {
+    const root = createRoot(container);
+
+    // 1. Initial waiting state: Empty renders single compact status bar, no skeleton card and no header pill.
+    act(() => root.render(
+      <ChatPanel
+        messages={[
+          {
+            id: "u-1",
+            conversation_id: "conv-1",
+            role: "user",
+            content: "介绍一下发布规范",
+            status: "completed",
+            citations: [],
+            created_at: "2026-08-17T00:00:00Z",
+          },
+          {
+            id: "a-1",
+            conversation_id: "conv-1",
+            role: "assistant",
+            content: "",
+            status: "pending",
+            stage: "正在思考…",
+            citations: [],
+            created_at: "2026-08-17T00:00:01Z",
+          },
+        ]}
+        sending={true}
+        documents={[]}
+        selectedDocumentIds={[]}
+        filterSaving={false}
+        onFilter={() => undefined}
+      />,
+    ));
+
+    expect(container.textContent?.match(/正在思考…/g) ?? []).toHaveLength(1);
+    expect(container.querySelector('[role="status"]')).not.toBeNull();
+    expect(container.querySelectorAll(".animate-pulse")).toHaveLength(0);
+    expect(container.querySelectorAll(".animate-spin")).toHaveLength(1);
+
+    // 2. Empty status trace step without queries/tools/thinking still shows the single compact status bar.
+    act(() => root.render(
+      <ChatPanel
+        messages={[
+          {
+            id: "u-1",
+            conversation_id: "conv-1",
+            role: "user",
+            content: "介绍一下发布规范",
+            status: "completed",
+            citations: [],
+            created_at: "2026-08-17T00:00:00Z",
+          },
+          {
+            id: "a-1",
+            conversation_id: "conv-1",
+            role: "assistant",
+            content: "",
+            status: "pending",
+            stage: "正在思考…",
+            trace: [
+              {
+                round: 1,
+                kind: "status",
+                queries: [],
+                new_evidence: 0,
+                evidence_total: 0,
+              },
+            ],
+            citations: [],
+            created_at: "2026-08-17T00:00:01Z",
+          },
+        ]}
+        sending={true}
+        documents={[]}
+        selectedDocumentIds={[]}
+        filterSaving={false}
+        onFilter={() => undefined}
+      />,
+    ));
+
+    expect(container.querySelector('[role="status"]')).not.toBeNull();
+    expect(container.querySelectorAll(".animate-pulse")).toHaveLength(0);
+    expect(container.querySelectorAll(".animate-spin")).toHaveLength(1);
+
+    // 3. Active thinking: collapsed by default; when opened, auto-scrolls unless user scrolls up or collapses.
+    act(() => root.render(
+      <ChatPanel
+        messages={[
+          {
+            id: "u-1",
+            conversation_id: "conv-1",
+            role: "user",
+            content: "介绍一下发布规范",
+            status: "completed",
+            citations: [],
+            created_at: "2026-08-17T00:00:00Z",
+          },
+          {
+            id: "a-1",
+            conversation_id: "conv-1",
+            role: "assistant",
+            content: "",
+            status: "pending",
+            stage: "深度思考中…",
+            liveThinkingByRound: { 1: "第一段详细推理内容" },
+            citations: [],
+            created_at: "2026-08-17T00:00:01Z",
+          },
+        ]}
+        sending={true}
+        documents={[]}
+        selectedDocumentIds={[]}
+        filterSaving={false}
+        onFilter={() => undefined}
+      />,
+    ));
+
+    expect(container.querySelector('[role="status"]')).toBeNull();
+    expect(container.querySelectorAll(".animate-spin")).toHaveLength(1);
+    const thinkingCard = container.querySelector('[data-part-type="reasoning"]');
+    expect(thinkingCard?.textContent).toContain("思考中…");
+    const thinkingToggle = thinkingCard?.querySelector<HTMLButtonElement>("button[aria-expanded]");
+    expect(thinkingToggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(thinkingCard?.querySelector(".whitespace-pre-wrap")).toBeNull();
+
+    // Expand and verify sticky auto-scroll tracks new streaming deltas.
+    act(() => {
+      thinkingToggle?.click();
+    });
+    expect(thinkingToggle?.getAttribute("aria-expanded")).toBe("true");
+    const scrollBox = thinkingCard?.querySelector<HTMLDivElement>(".overflow-y-auto");
+    expect(scrollBox).not.toBeNull();
+    if (scrollBox) {
+      Object.defineProperty(scrollBox, "scrollHeight", { value: 400, configurable: true });
+      Object.defineProperty(scrollBox, "clientHeight", { value: 120, configurable: true });
+      scrollBox.scrollTop = 0;
+    }
+
+    act(() => root.render(
+      <ChatPanel
+        messages={[
+          {
+            id: "u-1",
+            conversation_id: "conv-1",
+            role: "user",
+            content: "介绍一下发布规范",
+            status: "completed",
+            citations: [],
+            created_at: "2026-08-17T00:00:00Z",
+          },
+          {
+            id: "a-1",
+            conversation_id: "conv-1",
+            role: "assistant",
+            content: "",
+            status: "pending",
+            stage: "深度思考中…",
+            liveThinkingByRound: { 1: "第一段详细推理内容\n第二段推理细节" },
+            citations: [],
+            created_at: "2026-08-17T00:00:01Z",
+          },
+        ]}
+        sending={true}
+        documents={[]}
+        selectedDocumentIds={[]}
+        filterSaving={false}
+        onFilter={() => undefined}
+      />,
+    ));
+    expect(scrollBox?.scrollTop).toBe(400);
+
+    // User scrolls up manually -> subsequent deltas must not yank scrollTop back down.
+    if (scrollBox) {
+      scrollBox.scrollTop = 40;
+      act(() => {
+        scrollBox.dispatchEvent(new Event("scroll", { bubbles: false }));
+      });
+    }
+    act(() => root.render(
+      <ChatPanel
+        messages={[
+          {
+            id: "u-1",
+            conversation_id: "conv-1",
+            role: "user",
+            content: "介绍一下发布规范",
+            status: "completed",
+            citations: [],
+            created_at: "2026-08-17T00:00:00Z",
+          },
+          {
+            id: "a-1",
+            conversation_id: "conv-1",
+            role: "assistant",
+            content: "",
+            status: "pending",
+            stage: "深度思考中…",
+            liveThinkingByRound: { 1: "第一段详细推理内容\n第二段推理细节\n第三段新增内容" },
+            citations: [],
+            created_at: "2026-08-17T00:00:01Z",
+          },
+        ]}
+        sending={true}
+        documents={[]}
+        selectedDocumentIds={[]}
+        filterSaving={false}
+        onFilter={() => undefined}
+      />,
+    ));
+    expect(scrollBox?.scrollTop).toBe(40);
+
+    // User manually collapses -> subsequent deltas keep it collapsed.
+    act(() => {
+      thinkingToggle?.click();
+    });
+    expect(thinkingToggle?.getAttribute("aria-expanded")).toBe("false");
+    act(() => root.render(
+      <ChatPanel
+        messages={[
+          {
+            id: "u-1",
+            conversation_id: "conv-1",
+            role: "user",
+            content: "介绍一下发布规范",
+            status: "completed",
+            citations: [],
+            created_at: "2026-08-17T00:00:00Z",
+          },
+          {
+            id: "a-1",
+            conversation_id: "conv-1",
+            role: "assistant",
+            content: "",
+            status: "pending",
+            stage: "深度思考中…",
+            liveThinkingByRound: { 1: "第一段详细推理内容\n第二段推理细节\n第三段新增内容\n第四段" },
+            citations: [],
+            created_at: "2026-08-17T00:00:01Z",
+          },
+        ]}
+        sending={true}
+        documents={[]}
+        selectedDocumentIds={[]}
+        filterSaving={false}
+        onFilter={() => undefined}
+      />,
+    ));
+    expect(thinkingToggle?.getAttribute("aria-expanded")).toBe("false");
+
+    // 4. Retrieval Tool UI vs. generic ToolFallback + gap pending_status when tools finish before answer.
+    act(() => root.render(
+      <ChatPanel
+        messages={[
+          {
+            id: "u-1",
+            conversation_id: "conv-1",
+            role: "user",
+            content: "介绍一下发布规范",
+            status: "completed",
+            citations: [],
+            created_at: "2026-08-17T00:00:00Z",
+          },
+          {
+            id: "a-1",
+            conversation_id: "conv-1",
+            role: "assistant",
+            content: "",
+            status: "pending",
+            stage: "正在汇总答案…",
+            liveThinkingByRound: { 1: "先检索发布规范文档" },
+            liveToolCalls: [
+              {
+                id: "tc-search",
+                round: 1,
+                name: "rag_retrieve_hybrid",
+                arguments: { query: "发布规范", top_k: 4 },
+                result: "[1] 灰度发布前需完成回归测试。\n\n[2] 生产变更须双人复核。",
+                status: "ok",
+                hits: 2,
+                duration_ms: 95,
+                running: false,
+              },
+              {
+                id: "tc-list",
+                round: 1,
+                name: "list_documents",
+                arguments: { keyword: "规范" },
+                result: "共 2 份文档",
+                status: "ok",
+                duration_ms: 30,
+                running: false,
+              },
+            ],
+            citations: [],
+            created_at: "2026-08-17T00:00:01Z",
+          },
+        ]}
+        sending={true}
+        documents={[]}
+        selectedDocumentIds={[]}
+        filterSaving={false}
+        onFilter={() => undefined}
+      />,
+    ));
+
+    expect(container.querySelectorAll('[role="status"]')).toHaveLength(1);
+    expect(container.querySelector('[data-part-type="pending-status"]')?.textContent).toContain("正在汇总答案…");
+    expect(container.querySelectorAll(".animate-spin")).toHaveLength(1);
+
+    const searchTool = container.querySelector('[data-tool-ui="search"]');
+    const fallbackTool = container.querySelector('[data-tool-ui="fallback"]');
+    expect(searchTool?.textContent).toContain("知识库检索");
+    expect(searchTool?.textContent).toContain("命中 2 条");
+    expect(fallbackTool?.textContent).toContain("查看文档清单");
+
+    const searchToggle = searchTool?.querySelector<HTMLButtonElement>("button[aria-expanded]");
+    act(() => {
+      searchToggle?.click();
+    });
+    expect(searchTool?.textContent).toContain("检索词：发布规范");
+    expect(searchTool?.textContent).toContain("命中片段");
+    expect(searchTool?.textContent).toContain("[1] 灰度发布前需完成回归测试。");
+    expect(searchTool?.textContent).toContain("[2] 生产变更须双人复核。");
+
+    // 5. Transition from live round 1 to persisted trace keeps expanded tool row state intact and shows streaming/done body.
+    act(() => root.render(
+      <ChatPanel
+        messages={[
+          {
+            id: "u-1",
+            conversation_id: "conv-1",
+            role: "user",
+            content: "介绍一下发布规范",
+            status: "completed",
+            citations: [],
+            created_at: "2026-08-17T00:00:00Z",
+          },
+          {
+            id: "a-1",
+            conversation_id: "conv-1",
+            role: "assistant",
+            content: "## 发布规范\n\n灰度前完成回归测试。",
+            status: "completed",
+            trace: [
+              {
+                round: 1,
+                kind: "agent_round",
+                title: "第 1 轮检索",
+                thought: "先检索发布规范文档",
+                queries: ["发布规范"],
+                new_evidence: 2,
+                evidence_total: 2,
+                duration_ms: 420,
+                usage: { input_tokens: 300, output_tokens: 120, total_tokens: 420 },
+                tool_calls: [
+                  {
+                    id: "tc-search",
+                    name: "rag_retrieve_hybrid",
+                    arguments: { query: "发布规范", top_k: 4 },
+                    result: "[1] 灰度发布前需完成回归测试。\n\n[2] 生产变更须双人复核。",
+                    status: "ok",
+                    hits: 2,
+                    duration_ms: 95,
+                  },
+                  {
+                    id: "tc-list",
+                    name: "list_documents",
+                    arguments: { keyword: "规范" },
+                    result: "共 2 份文档",
+                    status: "ok",
+                    duration_ms: 30,
+                  },
+                ],
+              },
+            ],
+            citations: [],
+            created_at: "2026-08-17T00:00:01Z",
+          },
+        ]}
+        sending={false}
+        documents={[]}
+        selectedDocumentIds={[]}
+        filterSaving={false}
+        onFilter={() => undefined}
+      />,
+    ));
+
+    expect(container.querySelector('[data-part-type="pending-status"]')).toBeNull();
+    expect(container.querySelector('[data-streaming-cursor="true"]')).toBeNull();
+    expect(container.querySelector("h2")?.textContent).toBe("发布规范");
+    expect(
+      container
+        .querySelector('[data-tool-ui="search"] button[aria-expanded]')
+        ?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    const traceMeta = container.querySelector('[data-part-type="trace-meta"]');
+    expect(traceMeta?.textContent).toContain("执行过程 · 1 段思考 · 2 次工具调用");
+    expect(traceMeta?.textContent).toContain("420 tokens");
+    expect(traceMeta?.textContent).toContain("查看执行详情");
+
     act(() => root.unmount());
   });
 });
